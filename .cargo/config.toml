@@ -1,0 +1,5 @@
+# Cross-building for the player (TempoTec Variations V1, Ingenic X1600E).
+# The target is Tier 3, so it needs a nightly toolchain and -Zbuild-std;
+# os/build-mips.sh has the full command. Nothing here affects Mac builds.
+[target.mipsel-unknown-linux-gnu]
+linker = "os/toolchain/zig-cc-mipsel"

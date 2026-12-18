@@ -6,5 +6,6 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+dacos-events.workspace = true
 dacos-rec.workspace = true
 lofty = "0.26"

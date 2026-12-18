@@ -686,6 +686,11 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 [[package]]
 name = "dacos"
 version = "0.1.0"
+dependencies = [
+ "dacos-daily",
+ "dacos-ui",
+ "dacos-ui-model",
+]
 
 [[package]]
 name = "dacos-daily"
@@ -705,6 +710,7 @@ version = "0.1.0"
 name = "dacos-library"
 version = "0.1.0"
 dependencies = [
+ "dacos-events",
  "dacos-rec",
  "lofty",
 ]
@@ -749,6 +755,7 @@ name = "dacos-ui"
 version = "0.1.0"
 dependencies = [
  "dacos-ui-model",
+ "fontique",
  "png",
  "slint",
  "slint-build",

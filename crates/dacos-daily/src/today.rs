@@ -41,6 +41,9 @@ pub enum Why {
     KnownArtist,
     /// Barely played, and close to `seed`, a track that defines this mix.
     SimilarTo { seed: TrackId },
+    /// Never played, in a mix that has no played track to compare it with
+    /// (a library with no listening history yet).
+    New,
     /// Fits the mix; nothing more specific.
     Fits,
 }
@@ -184,6 +187,7 @@ impl Today {
                     Why::Rediscover { last_played } => format!("rediscover\t{last_played}"),
                     Why::KnownArtist => "artist".to_string(),
                     Why::SimilarTo { seed } => format!("similar\t{seed}"),
+                    Why::New => "new".to_string(),
                     Why::Fits => "fits".to_string(),
                 };
                 let _ = writeln!(
@@ -256,6 +260,7 @@ impl Today {
                             seed: num(5)? as u32,
                         },
                         // A reason from a newer version still plays.
+                        Some("new") => Why::New,
                         _ => Why::Fits,
                     };
                     let mix = today
@@ -349,6 +354,11 @@ mod tests {
                             track: 79,
                             pool: Pool::Unheard,
                             why: Why::SimilarTo { seed: 41 },
+                        },
+                        SavedPick {
+                            track: 81,
+                            pool: Pool::Unheard,
+                            why: Why::New,
                         },
                         SavedPick {
                             track: 80,

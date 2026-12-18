@@ -4,9 +4,9 @@
 |---|---|
 | **What this is** | The living record of what is built, what is not, and what is planned. The [PRD](PRD.md) says what DACOS should be; this file says where it actually stands. |
 | **Last updated** | 2026-12-18 |
-| **Code state described** | commit `67c757e` on `main`, plus the change this update is committed with (real mixes in the simulator; similarity from what is played together) |
-| **Tests** | 225 passing, 2 ignored (timing runs), 0 failing |
-| **Runs on the player?** | **No.** Nothing here has touched the TempoTec Variations V1 yet. |
+| **Code state described** | commit `8183727` on `main`, plus the change this update is committed with (first build for the player's processor; first scan of the owner's own music; songs stored twice and self-naming reasons fixed) |
+| **Tests** | 235 passing, 2 ignored (timing runs), 0 failing |
+| **Runs on the player?** | **Not known.** A MIPS executable of the whole stack now builds and links on the Mac, but nothing has executed it. The Mac has read the music on the player's memory card over USB (storage mode, 2026-12-18); nothing has run on the player and its system has not been looked at. |
 
 ---
 
@@ -43,17 +43,18 @@ This file is only useful if it is true. The rules:
 | Event log format | Done | Frozen as version 1, guarded by a byte-for-byte test. |
 | Recommender v0 (tags + history) | Done on synthetic data | Scores, similarity from tags and from what is played together, album clustering, three-pool mixes. Never run on real listening. |
 | Daily job, mix names, saved mixes | Done on synthetic data | Builds the day's named mixes from a library index and an event log, keeps them until tomorrow, carries clusters and recent mixes forward. Runs on the Mac; nothing schedules it on the player. |
-| Library scanner and index | Done on generated files | Stable ids across rescans, moves and missing files. Never run on a real collection. |
+| Library scanner and index | Done; run once on real music | Stable ids across rescans, moves and missing files. First real run 2026-12-18: the owner's card, 199 files, every one read. A song stored twice is recognised and listed once. |
 | History import (4 sources) | Done on synthetic exports | Spotify, ListenBrainz, Last.fm, Music.app. Never run on a real export. |
 | Replay harness and report | Done on synthetic data | Compares mixes with four baselines; checks valuation; reports mix structure. |
 | UI screens and simulator | Partial | Home, lists, Now Playing, mini player, status bar, slide transitions. Shows the recommender's real mixes, over an invented library or your own, with the reason for each pick on Now Playing. Lists of any length. No Queue or Discover screen. |
 | Button input | Mostly done | Mapping and short / long / repeat detection. No double press, no remapping. |
 | Audio analysis (embeddings, styles) | Not started | Needed for sound-based similarity and style names. |
 | Discovery | Not started | Only the event kinds are reserved in the log format. |
-| Anything on the device | Not started | No backup, no toolchain test, no audio, no framebuffer host. |
+| Build for the player's processor | Done on the Mac, never run | Every on-device crate compiles for MIPS, and `dacos` links as a 7.5 MB hard-float MIPS32r2 executable needing nothing newer than glibc 2.18. Whether it runs is unknown. |
+| Anything on the device | Not started | No backup, no audio, no framebuffer host. `dacos selftest` is ready to be the first thing run there. |
 | Bluetooth, Wi-Fi, own system image | Not started | Late stages. |
 
-**Lines of Rust:** about 17,900 across nine crates, plus 737 lines of Slint.
+**Lines of Rust:** about 18,200 across nine crates, plus 737 lines of Slint.
 
 ---
 
@@ -65,7 +66,7 @@ This file is only useful if it is true. The rules:
 |---|---|
 | **Status** | Done |
 | **Tests** | 10 unit |
-| **Size** | 769 lines |
+| **Size** | 789 lines |
 
 **Built**
 - A 16-byte record and a 16-byte file header (`DCEV`, version 1, record size).
@@ -84,7 +85,7 @@ This file is only useful if it is true. The rules:
 |---|---|
 | **Status** | Done on synthetic data |
 | **Tests** | 61 unit, 17 end-to-end, 1 doc test, 1 ignored timing run |
-| **Size** | 5,231 lines, no dependencies beyond `std` and `dacos-events` |
+| **Size** | 5,258 lines, no dependencies beyond `std` and `dacos-events` |
 
 **Built**
 - **Rewards** (`reward.rs`): each play becomes positive, negative or neutral. Completed (≥ 80% or ≥ 240 s), partial, early skip. Skip weights by context: flick (< 2 s), streak (3 skips in 60 s), replaced, shuffle. Passive plays (auto-advance in a mix, radio, shuffle) and imported plays count half. Scrobbles count for activation only. The classifier streams the log with a five-play window.
@@ -112,19 +113,22 @@ This file is only useful if it is true. The rules:
 | | |
 |---|---|
 | **Status** | Done on generated files |
-| **Tests** | 14 unit, 9 scan tests |
-| **Size** | 1,548 lines; depends on `lofty` for tags |
+| **Tests** | 20 unit, 9 scan tests |
+| **Size** | 1,796 lines; depends on `lofty` for tags |
 
 **Built**
 - **Library index** (`libindex.rs`): a tab-separated file, one line per track: id, artist, album artist, album, title, disc, track, duration, year, genres, ISRC, MusicBrainz recording id, path, size, mtime, missing flag. A `next_id` line so ids are never reused. Written atomically. Converts to the recommender's library (two spellings of an artist or genre become one; missing tracks are hidden), and gives the genre names and each track's album identity (album artist + title) to whatever needs to show or name them.
 - **Scanner** (`scan.rs`): walks a folder in name order, skips hidden files and folders and symbolic links, reads only files whose size or modification time changed. A known path keeps its id; a file at a new path whose tags match a vanished track takes over its id; a vanished track is kept as missing and gets its id back if the file returns; `forget_missing` drops it.
 - **Tag reading** (`tags.rs`): artist, album artist, album, title, disc, track, duration, year (from several date fields), genres (split on `;`), ISRC, MusicBrainz recording id. Untagged files take their title from the file name and "Unknown Artist". 15 file extensions.
 - **Name normalisation** (`normalize.rs`): strict (case, accents, punctuation) and loose (edition notes, "feat."), plus edit-distance similarity.
+- **Copies** (`copies.rs`): the same song stored twice (the same file in two folders, or one album track in two formats) is recognised: same artist, title, album, disc and track number, and either the same length to within two seconds or the same size to the byte. The copy with the lowest id whose file is present is kept and stands for the others. The recommender gets each song once, a play of either file counts for it, and the lists show it once. Both files keep their lines and ids in the index. The same song on another album, a cut of another length and a cover are kept apart.
 
-**Evidence:** scan tests cover first scan, unchanged rescan, retagging, moving, missing and returning files, forgotten ids, untagged and broken files, duplicate recordings, empty and absent folders.
+**Evidence:** scan tests cover first scan, unchanged rescan, retagging, moving, missing and returning files, forgotten ids, untagged and broken files, duplicate recordings, empty and absent folders. Copies: six unit tests (two folders, two formats, different recordings kept apart, unknown lengths, a missing file, plays of a copy), two end-to-end tests in `dacos-daily`, and the owner's card (41 copies recognised, 100 picks, 100 distinct songs).
 
 **Not built**
-- Never run on a real collection. Test files were tagged by the same library that reads them, so other programs' tagging habits are untested.
+- Run once on a real collection (2026-12-18): the card in the owner's player, read over USB. 199 files (105 FLAC, 94 MP3) in 7.5 s, none failed; artist, title, album and year on 100%, genre on 99%, ISRC and MusicBrainz id on none. One small collection tagged by one program, so other tagging habits are still untested.
+- Recognising the same song across albums (an album track and the same recording on a compilation or single still count as two).
+- Splitting an artist field that names several artists ("Stan Getz, João Gilberto" is its own artist).
 - Album art (embedded or folder), and scaling it to the panel.
 - A browsable database with search (SQLite was planned for the player).
 - Running on the player against the microSD.
@@ -189,6 +193,7 @@ This file is only useful if it is true. The rules:
 - **Each level's scroll position is kept** while you are deeper in the stack, so going back shows the list exactly where it was.
 - Now Playing's header shows the reason for a track started from a mix, and the queue position ("3 of 11") otherwise.
 - Inter Variable embedded (SIL OFL 1.1), all weights from one file.
+- Builds for the player: on Linux the system font library is looked for at start-up rather than linked, so the cross-build needs no copy of it and a player without it still shows the embedded font (the second half read from source, not yet seen running).
 
 **Not built or different from the plan** (also in [software-architecture.md §10.6](software-architecture.md#106-the-simulator-and-what-the-first-cut-does))
 - Scrolling uses Slint's flickable: no iOS-style bounce.
@@ -196,7 +201,7 @@ This file is only useful if it is true. The rules:
 - No swipe-back; no mini player rising as a sheet; no collapsing large title.
 - Album art is a coloured placeholder; Now Playing has a gradient, not blurred art.
 - Icons are six simple shapes drawn in the Slint file, not an icon set.
-- Glyphs are rasterised at run time, not pre-rendered.
+- Glyphs are rasterised at run time, not pre-rendered. The pre-rendered fallback does not build as things stand: Slint in that mode has no vector paths, and the six icons are paths.
 - Non-Latin text is untested (Slint's software renderer documents western scripts only).
 - The device host (framebuffer and evdev) does not exist.
 
@@ -231,17 +236,30 @@ A window showing the panel's exact pixels (`--scale true|1|2|4`); keyboard as th
 
 | | |
 |---|---|
-| **Status** | Stub (34 lines) |
+| **Status** | The four applets are stubs; `selftest` is done on the Mac and builds for the player |
+| **Tests** | 2 unit |
+| **Size** | 343 lines |
 
 Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). None is implemented.
+
+**`dacos selftest`** is the first thing to run on the player. It needs no hardware: no framebuffer, no input, no audio, and no files unless asked to save a frame.
+- Runs the daily job on the invented library and listener (fastest of three runs).
+- Starts the interface off-screen, draws the home screen, slides into the first mix frame by frame, and walks 30 rows down it, timing each.
+- Reports peak memory where the system gives it (Linux does; the Mac does not).
+- Prints three checksums: the mixes, the home frame, the mix frame. Equal frame checksums on the Mac and the player mean the simulator shows the player's exact pixels. The mixes may differ in a tie, since float maths goes through each platform's library.
+- `--raw <file>` also writes the home screen as 240×320 RGB565.
+
+**On the Mac:** daily job 11 ms, start and first frame 49 ms, 0.1 ms per slide frame, 0.3 ms per list step. These say nothing about the player.
+
+**Built for the player** with `os/build-mips.sh`: ELF 32-bit little-endian, MIPS32r2, O32, hard-float (FP32), legacy NaN, position-independent, 7.5 MB stripped; needs `libc`, `libm`, `libpthread`, `libdl` at symbol versions up to glibc 2.18. **Never executed.**
 
 ### 2.9 `dacos-daily`: the daily job and what the screens list
 
 | | |
 |---|---|
 | **Status** | Done on synthetic data |
-| **Tests** | 24 unit, 10 end-to-end |
-| **Size** | 2,691 lines with tests; depends only on the other DACOS crates |
+| **Tests** | 24 unit, 12 end-to-end |
+| **Size** | 2,825 lines with tests; depends only on the other DACOS crates |
 
 The part around the recommender that every host needs: the simulator and the companion use it now, and the player's `rec` applet will be a thin wrapper around it.
 
@@ -250,7 +268,7 @@ The part around the recommender that every host needs: the simulator and the com
 - **Carrying state forward:** yesterday's clusters keep each mix in its slot; the last three mixes of each slot limit repeats. Clusters are saved as one track per album, because album numbers change when the library changes and track ids do not.
 - **The saved file** (`today.rs`, `today.tsv`): a small tab-separated file with the day, the clusters, each mix's title, subtitle and picks with pool and reason, and the recent mixes. Written atomically. Unknown lines and unknown reasons are tolerated.
 - **Mix names** (`names.rs`): the title is the genre tag that most sets a cluster apart from the others (its share of the cluster's listening times how much more common it is there), plus a second genre if it scores at least half as much and both fit in 18 characters. A genre must be on a quarter of the cluster's listening, counting untagged albums against it. Two clusters of one genre are told apart by decade ("Rock · 70s"). With no usable tags: "Daily Mix N", or "Library Mix N" before there is a history. A slot keeps its title between weekly clusterings. The subtitle names the artists with the most picks.
-- **The catalogue** (`view.rs`): artists, albums and songs from the library index, sorted by name; compilations under their album artist and under each guest; missing files left out; a placeholder colour per album derived from its name; a fixed colour per mix slot; a short reason for every pick ("On repeat lately", "Not played since Mar", "New · artist you play", "New · like *track*", "Fits this mix").
+- **The catalogue** (`view.rs`): artists, albums and songs from the library index, sorted by name; compilations under their album artist and under each guest; missing files left out; a placeholder colour per album derived from its name; a fixed colour per mix slot; a short reason for every pick ("On repeat lately", "Not played since Mar", "New · artist you play", "New · like *track*", "New to you", "Fits this mix"); a song stored twice listed once, and a saved pick that names the other file shown as the kept one.
 - **An invented library and listener** (`demo.rs`): 48 artists in eight styles, about 140 albums and 1,400 tracks; a listener with three long-standing tastes, one recent interest, one old favourite not played for four months, and three styles never played. About 3,000 plays over 300 days, generated relative to the date asked for.
 
 **Evidence:** on the invented listener the five tastes become five named mixes of 50 (Hard Bop, Dream Pop, Trip Hop, Folk, Soul) with nothing from the three unplayed styles; the old favourite comes back as rediscoveries with nothing "familiar" in it; the same day gives the same mixes at any hour and after more listening; the next day differs within the repeat limit; ten days carried through the saved file keep every slot and its genre; no history gives Library Mixes; with every genre and year removed the same five tastes still come out, each mix at least 95% one taste, as numbered mixes; the clusters survive an artist's files vanishing, an album being retitled and new music arriving; `refresh` loads, rebuilds, previews and replaces a damaged file as described.
@@ -296,11 +314,11 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
-| FR-LIB-1 | Index the microSD; incremental rescans; stable ids | P0 | Partial | Scanner with stable ids and incremental rescans is done on the Mac (generated files only). Not run on a real collection or on the player. |
+| FR-LIB-1 | Index the microSD; incremental rescans; stable ids | P0 | Partial | Scanner with stable ids and incremental rescans is done on the Mac and has read the owner's card over USB (199 files). Not run on the player. A song stored twice keeps both ids and is listed once. |
 | FR-LIB-2 | Browse by artist, album, genre, folder; diacritics-blind prefix search | P0 | Partial | The UI browses artists, albums and songs of a real library index (or the invented one), with a compilation listed under each guest artist too. No genre or folder browsing, no search. Diacritics folding exists in `normalize`. |
 | FR-LIB-3 | Tags incl. MusicBrainz ids; art, pre-scaled | P0 | Partial | Tags, ISRC and MusicBrainz recording id are read. No album art at all. |
 | FR-LIB-4 | Favourites; hide a track or artist | P0 | Partial | The recommender obeys like and hide records. No UI action creates them. |
-| FR-LIB-5 | Non-Latin tags displayed correctly | P1 | Not started | Untested, and a known risk of the UI toolkit. |
+| FR-LIB-5 | Non-Latin tags displayed correctly | P1 | Not started | Nothing built for it. Seen 2026-12-18 on the owner's library (66 of 199 tracks have Hebrew tags, 2 Cyrillic): in the simulator Hebrew draws right to left, but only because macOS lends a font. The embedded font has no Hebrew letters, and the player has no system fonts. Titles that mix Hebrew and Latin are cut off in the wrong place, and Hebrew rows are left-aligned. |
 | FR-LIB-6 | USB mass-storage transfer | P0 | Not started | Device work. |
 | FR-LIB-7 | Playlists (M3U8) | P2 | Not started | |
 
@@ -341,7 +359,7 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 | FR-MIX-7 | Feedback shapes the next refresh; hide and not-for-this-mix act at once | P0 | Partial | The next refresh obeys skips, likes, hides and not-for-this-mix. Acting at once needs the player and UI. |
 | FR-MIX-8 | Audio similarity, style names, tempo/energy/key sequencing | P1 | Not started | Needs `analyze`. |
 | FR-MIX-9 | Mixes keep slot and name | P1 | Done (synthetic) | Slots are stable and a slot keeps its title between weekly clusterings (tested over ten days). Titles come from genre tags for now; style names are FR-MIX-8. The "stable on 80% of days" target needs real use. |
-| FR-MIX-10 | "Why this track?" | P1 | Done (simulator) | Now Playing shows the stored reason for a track started from a mix. Weak spot: with tag-only similarity, "New · like *track*" names the mix's strongest track for most same-genre picks, so it says little until audio similarity exists. |
+| FR-MIX-10 | "Why this track?" | P1 | Done (simulator) | Now Playing shows the stored reason for a track started from a mix. Weak spot: with tag-only similarity, "New · like *track*" names the mix's strongest track for most same-genre picks, so it says little until audio similarity exists. The track named is always one that has been played, never the pick itself; with no history the line is "New to you" (fixed 2026-12-18). |
 | FR-MIX-11 | On Repeat, Rewind, Deep Cuts, Track Radio | P2 | Not started | |
 
 ### 3.7 Mac companion
@@ -462,7 +480,7 @@ From [PRD §8](PRD.md#8-release-plan).
 - Core screens navigable with six keys: **met** in the simulator.
 - Replay beats the baselines: **not met, and not yet testable.** It has only run on an invented listener. There the mixes beat Random (38% recall against 14%) and trail Activation only (77%), Most recent (74%) and Top played (78%). For a listener who replays a few favourites that is expected, because replay cannot credit the unheard picks, but it is not a pass. Artist-level recall was 99.7% for every method, so it decided nothing.
 
-### Stage 2: Spikes on the stock system — Not started
+### Stage 2: Spikes on the stock system — Started on the Mac (S2); nothing on the device
 
 See §7.
 
@@ -507,10 +525,10 @@ From [PRD §8.1](PRD.md#81-first-spikes).
 | # | Spike | Status | Detail |
 |---|---|---|---|
 | S1 | Identity and backup | Not started | Waiting on the owner having the device, and on the backup kit. |
-| S2 | Toolchain: hard-float MIPS hello-world, then compile-check the crates | Not started | Nothing has been cross-compiled. Not even a 32-bit build has been tried. |
+| S2 | Toolchain: hard-float MIPS hello-world, then compile-check the crates | Partial: the Mac half is done | With a pinned nightly and `-Zbuild-std`, all seven on-device crates compile for `mipsel-unknown-linux-gnu`, test code included, and `dacos` links with `zig cc` against glibc 2.22. Left: run it. `symphonia`, `rusqlite`, `alsa` and `rustls` are not in the tree yet, so they are not checked. |
 | S3 | Hardware interfaces: framebuffer, input, ALSA without the stock player | Not started | |
 | S4 | Budgets: decode CPU, dot-product speed, card read speed, log scan time | Not started | |
-| S5 | UI stack on the device: redraw time, slide frame rate, tearing, scripts, memory | Not started | The Mac half is done: Slint's software renderer works at 240×320 with a custom platform. |
+| S5 | UI stack on the device: redraw time, slide frame rate, tearing, scripts, memory | Not started | The Mac half is done: Slint's software renderer works at 240×320 with a custom platform, and it builds and links for MIPS. `dacos selftest` will give the first redraw, slide and memory figures on the unit. |
 | S6 | Embeddings: Discogs-EffNet through `ort`, golden test, recall test | Not started | |
 | S7 | History: import the owner's exports, match rate, replay | Partial | The tooling is built and tested on synthetic exports. Waiting on real exports. |
 | S8 | Radios: BlueZ on the 4.4 kernel; an HTTPS call from the device | Not started | |
@@ -580,6 +598,9 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Pool quotas must not be tuned on replay | Standing rule (replay cannot credit unheard picks). |
 | A library with no genre tags got arbitrary clusters (one mix of 50 from 20 albums, three of 8 from 2 each) | **Fixed for listening that has a pattern.** With all tags removed, the invented listener's five tastes come out as five mixes, each one taste. Limits: a listener who picks styles at random in every sitting still gets arbitrary (though even-sized) mixes, as the synthetic stand-in data shows; music by artists never played cannot be reached without tags; untagged mixes are only numbered. How much pattern real listening has is unknown. |
 | On the invented listener each mix is about 40–55% new-to-you tracks | Same cause as the first finding: four known artists per taste and the artist cap. To be re-read on real history. |
+| A song stored twice is offered twice | **Fixed 2026-12-18** (found on the first real library: 40 of 139 picks were the second copy of a song already in the same mix). Copies are recognised in `dacos-library`. On the same card afterwards: 41 copies recognised, 100 picks, 100 distinct songs. Tests: `a_song_stored_twice_is_listed_and_offered_once`, `mixes_saved_before_copies_were_recognised_still_show_each_song_once`. Not covered: the same song on two albums. |
+| With no listening history, the reason line names the song itself | **Fixed 2026-12-18** (found on the owner's card: 56 of 139 picks read "New · like X" on X itself, and 37 more named their own copy). "Like X" is now given only when X has been played and is not the pick; otherwise the line is "New to you". On the card afterwards all 100 picks read "New to you". Tests: `with_no_history_the_library_itself_is_clustered`, `every_mix_explores_what_is_owned_but_unplayed`, `no_history_gives_library_mixes_over_the_whole_collection`. |
+| Library Mixes on a small library are not coherent | Open; cause not investigated (unchanged by the two fixes above). 62 albums, 47 of them with one or two tracks: "Israeli Rock" holds Nina Simone, Tiësto and Stan Getz; "Alternative" holds Tool, Idan Raichel and Jobim. Genre tags here are one coarse word per track. |
 
 ---
 
@@ -630,14 +651,15 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 |---|---|---|
 | Event log format | Byte-exact tests | Written by a real audio engine |
 | Recommender | Synthetic libraries and listeners | Real listening; the player's CPU and memory; a 32-bit build |
-| Scanner | Generated WAV and FLAC files tagged by the same library | A real collection; other programs' tags; exFAT cards |
+| Scanner | Generated WAV and FLAC files tagged by the same library; one run on the owner's exFAT card over USB (199 FLAC and MP3 files tagged by another program, all read; 41 second copies recognised) | A large collection; more tagging programs; the player reading its own card |
 | History import | Synthetic exports in all four formats | Any real export |
 | Replay and report | Synthetic data | Real history |
 | Daily job, mix names, saved mixes | An invented library and listener; ten days carried through the saved file; a changed library | Real listening; a real library; the player |
 | Co-play similarity | Invented listeners whose sittings keep to a taste, with and without tags; a before-and-after replay on the synthetic tagged library (unchanged) | Real listening, where sittings are messier; a library of real size |
-| UI frames | 14 golden images, pixel for pixel; real mixes checked through the rendered interface and looked at by eye | The device's panel; real fonts for non-Latin text |
+| UI frames | 14 golden images, pixel for pixel; real mixes checked through the rendered interface and looked at by eye; the owner's library, Hebrew titles included, looked at by eye on the Mac | The device's panel; non-Latin text without a borrowed system font |
 | Simulator window | Opens and exits cleanly in every mode (invented data, own files, another date, no history); captured and measured for scaling (no smoothing; true-pixel mode is one to one) | Driven by hand |
 | Device facts in [hardware.md](hardware.md) | Read from other people's repositories | The owner's own unit |
+| Build for the player | Compiles, generates code and links on the Mac; the executable's header, libraries and glibc versions were read | Running it: on the unit or in an emulator |
 | Anything on the player | — | Everything |
 
 ---
@@ -647,8 +669,9 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | What | Why it matters |
 |---|---|
 | Request the listening-history exports and put them in `data/` (Spotify can take up to 30 days) | Unblocks spike S7 and the Stage 1 exit. |
-| Have the player in hand, charged, with its firmware version noted | Unblocks Stage 0. |
-| Point `scan` at real music files when there are some | First real test of the scanner; gives the recommender genres and years. |
+| Have the player in hand, charged, with its firmware version noted | Unblocks Stage 0. After the backup, the first DACOS code to try is `dacos selftest` (it touches no hardware); its checksums are compared with the Mac's. |
+| Point `scan` at real music files when there are some | Done 2026-12-18 for the card in the player (199 files, index in `data/library.tsv`). A larger collection would be a harder test. |
+| Say what the folders under `Playlists/` on the card are for | Their 44 files are copies of songs under `Artists/` (41 of them exact). DACOS now lists each such song once. Still to decide: whether those folders should show up as playlists (FR-LIB-7). |
 | Try the simulator by hand (`cargo run --release -p dacos-sim`) | The window has not been driven by a person, and it now shows real mixes to judge. |
 | Once history is imported, look at your own mixes: `dacos-sim --library data/library.tsv --events data/history.log` | The first look at the recommender on real listening, and the first real test of grouping by what is played together (a stand-in library has no tags). |
 | Decide whether mixes that are about 45% unheard are acceptable for a narrow listener | Governs the artist cap. |
@@ -660,8 +683,8 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 |---|---|---|
 | Q1 | Is the default button mapping comfortable? | Open; needs the device or at least the simulator tried by hand. |
 | Q2 | Will DACOS ever be published? | Open. Decides whether GPLv3 (Slint), CC BY-NC-SA (Essentia models) and vendor modules matter. |
-| Q3 | Which non-Latin scripts are in the library's tags? | Open. May decide Slint against LVGL. |
-| Q4 | Which history exports exist? | Answered 2026-12-18: all four (Spotify, Last.fm, ListenBrainz, Music.app). No music files yet. |
+| Q3 | Which non-Latin scripts are in the library's tags? | Answered 2026-12-18 from the card: Hebrew (66 of 199 tracks) and a little Cyrillic (2); no CJK, no Arabic. Cyrillic is in the embedded font; Hebrew is not and needs a font shipped plus right-to-left layout that works without system fonts. |
+| Q4 | Which history exports exist? | Answered 2026-12-18: all four (Spotify, Last.fm, ListenBrainz, Music.app). Music files: 199 on the player's card as of 2026-12-18. The stock system also keeps play counts on the card (`.temp/most_played.db`: a count per song, no dates); no importer reads it. |
 | Q5 | ListenBrainz: token only, or submit listens? | Open. |
 | Q6 | Stay on the stock kernel? | Open; not urgent. |
 | Q7 | Does the player keep time across power-off? | Open; a Stage 0 check. |
@@ -678,9 +701,9 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | USB boot-ROM unbrick unverified; its tool has no macOS build | Open. |
 | Firmware 1.3's recovery refuses the published 1.2 file | Open until the rescue package is built. |
 | Closed audio stack (codec set-up, 8 MiB contiguous buffer, no jack detect) | Open until spike S3. |
-| Rust Tier 3 on an unmaintained LLVM backend | Open until spike S2. Nothing has been cross-compiled. |
+| Rust Tier 3 on an unmaintained LLVM backend | Half answered: with a pinned nightly the standard library and all on-device code compile, generate code and link. Whether that code is correct and fast on the unit is open until it runs there. |
 | 64 MB of RAM with radios on | Open. |
-| Slint unproven on MIPS; western-script text only | Half answered: it works on the Mac. Open on the device and for non-Latin text. |
+| Slint unproven on MIPS; western-script text only | Mostly answered for building: it works on the Mac and compiles and links for MIPS (once the system font library is loaded at run time instead of linked). Open: running on the device and its speed there. Non-Latin text is now a known gap, not an unknown: a third of the owner's library is Hebrew, it draws on the Mac only through a macOS font, and the player will have none (see FR-LIB-5). The pre-rendered-glyph fallback would need the icons redone as images. |
 | Tearing-effect signal unknown | Open until spike S5. |
 | Bluetooth on a 4.4 kernel | Open until spike S8. |
 | Battery life and suspend | Open. |
@@ -693,7 +716,10 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | Risk | Status |
 |---|---|
 | The parsers for Last.fm, ListenBrainz and Music.app were written from documentation | Open until run on real exports. |
-| Tag reading tested only on files this project generated | Open until run on a real collection. |
+| Tag reading tested only on files this project generated | Answered for one collection (the owner's card, 199 files, all read, 2026-12-18). Open for larger collections and other tagging programs. |
+| The stock system's glibc (2.22) is older than the floor Rust documents for this target (2.23) | Answered for the current binary: it needs symbol versions up to 2.18 only. Re-check with `os/build-mips.sh` as dependencies are added. |
+| The MIPS build's float ABI or NaN encoding may not match the stock system's | Open until the stock binaries' ELF flags are read from the dump. The build is O32, hard-float FP32, legacy NaN. |
+| A pinned nightly toolchain will age | Accepted. It is pinned because MIPS gets little upstream testing; moving it is a change to verify. |
 
 ---
 
@@ -705,6 +731,9 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | `minifb` 0.29 | `dacos-sim` | MIT or Apache-2.0 | Mac only. |
 | `png` 0.18 | `dacos-sim`, `dacos-ui` tests | MIT or Apache-2.0 | |
 | `libc` | `dacos-sim` | MIT or Apache-2.0 | Local time and the UTC offset. |
+| `fontique` 0.12 (already a Slint dependency; named directly for one feature) | `dacos-ui`, Linux targets only | MIT or Apache-2.0 | Loads the system font library at run time instead of linking it. |
+| Rust `nightly-2026-12-17` with `rust-src` | MIPS builds only | MIT or Apache-2.0 | Pinned. Mac builds and tests stay on stable. |
+| `zig` 0.17 | MIPS builds only, as the linker | MIT | Was already installed. |
 | `lofty` 0.26 | `dacos-library` | MIT or Apache-2.0 | Tag reading. |
 | `serde`, `serde_json`, `plist` | `dacos-sync` | MIT or Apache-2.0 / MIT | |
 | Inter Variable font | `dacos-ui` | SIL OFL 1.1 | Licence file beside the font. |
@@ -724,5 +753,8 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | 2026-12-18 | `f517a71` | `dacos-library`: library index with stable ids, folder scanner, tag reading. `dacos-sync scan`. |
 | 2026-12-18 | `fc77698` | This status tracker and `CLAUDE.md` added. |
 | 2026-12-18 | `67c757e` | Simulator: checked the live window for smoothing (none); added `--scale true` for a one-to-one view on a Retina display; first frames are always sent to work around a blank first frame. |
-| 2026-12-18 | (this change) | Real mixes in the simulator. New crate `dacos-daily`: the daily job (day from 04:00, scored as of its start), state carried between days, the saved `today.tsv`, mix names from genre tags, the catalogue built from a library index, an invented library and listener. Simulator: `--library`, `--events`, `--state`, `--date`, `--rebuild`. `dacos-sync mixes`. UI: reason on Now Playing, lists of any length (48-row window), scroll position kept per level; one golden image re-accepted (Home after going back by touch now returns to where it was). Found: a library without genre tags gets arbitrary clusters. |
-| 2026-12-18 | (this change) | Mixes for libraries without tags. Recommender: similarity from what artists are played together (`coplay.rs`), blended with tags where there are tags; the number of clusters is scored without same-artist album pairs. Used by the daily job and by replay. With all tags removed the invented listener's five tastes are recovered; a tagged library and the synthetic replay are unchanged. |
+| 2026-12-18 | `8183727` | Real mixes in the simulator. New crate `dacos-daily`: the daily job (day from 04:00, scored as of its start), state carried between days, the saved `today.tsv`, mix names from genre tags, the catalogue built from a library index, an invented library and listener. Simulator: `--library`, `--events`, `--state`, `--date`, `--rebuild`. `dacos-sync mixes`. UI: reason on Now Playing, lists of any length (48-row window), scroll position kept per level; one golden image re-accepted (Home after going back by touch now returns to where it was). Found: a library without genre tags gets arbitrary clusters. |
+| 2026-12-18 | `8183727` | Mixes for libraries without tags. Recommender: similarity from what artists are played together (`coplay.rs`), blended with tags where there are tags; the number of clusters is scored without same-artist album pairs. Used by the daily job and by replay. With all tags removed the invented listener's five tastes are recovered; a tagged library and the synthetic replay are unchanged. |
+| 2026-12-18 | (this change) | First build for the player's processor (spike S2, the Mac half). Pinned nightly and `-Zbuild-std`; `os/build-mips.sh`; `zig cc` as the linker. All seven on-device crates compile for MIPS and `dacos` links (7.5 MB, hard-float MIPS32r2, glibc ≤ 2.18). `dacos selftest` added as the first thing to run on the unit. Slint needed its system font library loaded at run time instead of linked. Found: the pre-rendered-glyph fallback does not build without redoing the icons. Nothing has been executed on MIPS. |
+| 2026-12-18 | (this change) | No code changed. First scan of real music: the card in the owner's player, read over USB in storage mode (199 files, all read). Mixes built from it and looked at on screen. Found: songs stored twice are indexed and offered twice; reasons that name the song itself; incoherent Library Mixes on a small library; Hebrew in a third of the tags, drawn only through a macOS font. Q3 answered. |
+| 2026-12-18 | (this change) | Two faults found on the owner's card, fixed. A song stored twice is recognised (`dacos-library`: `copies.rs`), given to the recommender once, counted once whichever file was played, and listed once; `scan` reports how many copies it saw. A reason no longer names the pick itself or an unplayed track: new reason "New to you" (`Reason::Unheard`, saved as `new` in `today.tsv`). `Kind::subject_is_track` in `dacos-events`. 8 new tests. The player build still compiles; the self-test checksums are unchanged. |

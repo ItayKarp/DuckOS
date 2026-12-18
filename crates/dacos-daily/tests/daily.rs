@@ -282,6 +282,108 @@ fn no_history_gives_library_mixes_over_the_whole_collection() {
             .iter()
             .all(|m| !m.title.is_empty() && !m.picks.is_empty())
     );
+    // With nothing played there is no "like X" to offer, least of all the
+    // track itself.
+    let shown = catalog(&index, Some(&today), NOON, 0);
+    for mix in shown.mixes() {
+        assert!(
+            mix.reasons.iter().all(|r| r == "New to you"),
+            "{:?}",
+            mix.reasons
+        );
+    }
+}
+
+/// The demo library with a second file for every third track, as a card has
+/// when songs are also copied into playlist folders. Returns the index and
+/// (kept id, copy id) for each.
+fn with_copies() -> (LibIndex, Vec<(u32, u32)>) {
+    let mut index = demo::library();
+    let originals: Vec<_> = index.tracks.iter().step_by(3).cloned().collect();
+    let mut pairs = Vec::new();
+    for mut track in originals {
+        let kept = track.id;
+        track.id = index.allocate_id();
+        track.path = format!("Playlists/Copies/{}", track.path.replace('/', " - "));
+        pairs.push((kept, track.id));
+        index.tracks.push(track);
+    }
+    (index, pairs)
+}
+
+#[test]
+fn a_song_stored_twice_is_listed_and_offered_once() {
+    let plain = demo::library();
+    let (index, pairs) = with_copies();
+    assert!(pairs.len() > 400);
+    let copy_ids: HashSet<u32> = pairs.iter().map(|&(_, copy)| copy).collect();
+    let events = demo::history(&plain, NOON);
+
+    // The copies change nothing: the mixes are those of the library without them.
+    let params = Params::default();
+    let expected = build(&plain, &events, None, NOON, 0, &params);
+    let today = build(&index, &events, None, NOON, 0, &params);
+    assert_eq!(all_tracks(&today), all_tracks(&expected));
+    assert!(all_tracks(&today).iter().all(|t| !copy_ids.contains(t)));
+
+    // Nor does it matter which of the two files was played.
+    let copy_of: std::collections::HashMap<u32, u32> = pairs.iter().copied().collect();
+    let through_copies: Vec<Event> = events
+        .iter()
+        .map(|&e| Event {
+            subject: copy_of.get(&e.subject).copied().unwrap_or(e.subject),
+            ..e
+        })
+        .collect();
+    assert_ne!(through_copies, events, "some plays went through a copy");
+    let same = build(&index, &through_copies, None, NOON, 0, &params);
+    assert_eq!(same.mixes, today.mixes);
+    assert_eq!(same.clusters, today.clusters);
+
+    // With no history either: no song twice in the Library Mixes.
+    let cold = build(&index, &[], None, NOON, 0, &params);
+    let picked = all_tracks(&cold);
+    assert!(picked.iter().all(|t| !copy_ids.contains(t)));
+    assert_eq!(picked.iter().collect::<HashSet<_>>().len(), picked.len());
+
+    // The lists show each song once.
+    let shown = catalog(&index, Some(&today), NOON, 0);
+    assert_eq!(shown.tracks().len(), plain.tracks.len());
+    assert!(shown.tracks().iter().all(|t| !copy_ids.contains(&t.id)));
+    assert_eq!(
+        shown.albums().len(),
+        catalog(&plain, None, NOON, 0).albums().len()
+    );
+}
+
+#[test]
+fn mixes_saved_before_copies_were_recognised_still_show_each_song_once() {
+    let (index, pairs) = with_copies();
+    let events = demo::history(&demo::library(), NOON);
+    let today = build(&index, &events, None, NOON, 0, &Params::default());
+    let copy_of: std::collections::HashMap<u32, u32> = pairs.iter().copied().collect();
+
+    // A saved file that names the second file of a song, and also names a
+    // song through both of its files.
+    let mut old = today.clone();
+    let picks = &mut old.mixes[0].picks;
+    let at = picks
+        .iter()
+        .position(|p| copy_of.contains_key(&p.track))
+        .expect("a pick that has a copy");
+    let kept = picks[at].track;
+    picks[at].track = copy_of[&kept];
+    let mut twice = picks[at];
+    twice.track = kept;
+    picks.push(twice);
+
+    let shown = catalog(&index, Some(&old), NOON, 0);
+    let before = catalog(&index, Some(&today), NOON, 0);
+    assert_eq!(shown.mixes()[0].tracks, before.mixes()[0].tracks);
+    assert_eq!(
+        shown.mixes()[0].reasons.len(),
+        shown.mixes()[0].tracks.len()
+    );
 }
 
 #[test]

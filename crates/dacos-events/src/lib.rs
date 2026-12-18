@@ -93,6 +93,26 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Whether `subject` is a track id for this kind of record (it is an
+    /// artist id or a discovery item id for the others). An unknown kind is
+    /// not taken for a track.
+    pub const fn subject_is_track(self) -> bool {
+        matches!(
+            self,
+            Kind::Finished
+                | Kind::Skipped
+                | Kind::Replaced
+                | Kind::Stopped
+                | Kind::Failed
+                | Kind::Scrobbled
+                | Kind::Like
+                | Kind::Unlike
+                | Kind::HideTrack
+                | Kind::UnhideTrack
+                | Kind::NotForMix
+        )
+    }
+
     pub const fn to_u8(self) -> u8 {
         match self {
             Kind::Finished => 0x00,

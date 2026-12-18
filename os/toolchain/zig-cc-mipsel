@@ -1,0 +1,18 @@
+#!/bin/sh
+# Linker for the player's processor, used by cargo (see .cargo/config.toml).
+#
+# zig's bundled clang and C library stubs stand in for a MIPS GCC toolchain:
+# MIPS32r2, little-endian, hard-float, linked against the glibc version the
+# stock firmware ships (2.22), so the result runs under the stock system.
+#
+# rustc asks for libgcc_s, which GCC toolchains provide for stack unwinding
+# (std uses it to print a backtrace). zig has no libgcc_s; it builds LLVM's
+# libunwind for the target instead, so the request is redirected to that.
+for arg do
+  shift
+  case "$arg" in
+    -lgcc_s) set -- "$@" -lunwind ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec zig cc -target mipsel-linux-gnueabihf.2.22 -mcpu=mips32r2 "$@"

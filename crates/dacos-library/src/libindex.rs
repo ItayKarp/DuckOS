@@ -27,6 +27,7 @@ use std::path::Path;
 use dacos_rec::library::MAX_GENRES;
 use dacos_rec::{Library, Track};
 
+use crate::copies::Copies;
 use crate::normalize::strict;
 
 pub const COLUMNS: [&str; 16] = [
@@ -260,6 +261,11 @@ impl LibIndex {
             .collect()
     }
 
+    /// Which tracks are the same song stored twice; see [`crate::copies`].
+    pub fn copies(&self) -> Copies {
+        Copies::find(self)
+    }
+
     /// The recommender's view of this library.
     ///
     /// Artists, albums and genres get dense numeric ids from their normalised
@@ -267,7 +273,13 @@ impl LibIndex {
     /// identified by its album artist (or track artist) and title. A track
     /// whose file is missing is hidden: it keeps its history but cannot be
     /// put in a mix.
+    ///
+    /// A song stored twice appears once, as the track that is kept (see
+    /// [`copies`](Self::copies)). Pass every event through
+    /// [`Copies::settle`] before scoring, so that a play of either file
+    /// counts for it.
     pub fn to_rec(&self) -> Library {
+        let copies = self.copies();
         let mut artists: BTreeMap<String, u32> = BTreeMap::new();
         let mut albums: BTreeMap<(String, String), u32> = BTreeMap::new();
         let mut genres: BTreeMap<String, u16> = BTreeMap::new();
@@ -290,6 +302,7 @@ impl LibIndex {
         Library::new(
             self.tracks
                 .iter()
+                .filter(|t| !copies.is_copy(t.id))
                 .map(|t| {
                     let mut tags = [0u16; MAX_GENRES];
                     for (slot, g) in tags.iter_mut().zip(&t.genres) {

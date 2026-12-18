@@ -64,17 +64,37 @@ For a long time the only flash write the project needs is installing the run-fro
 | Item | Choice | Why |
 |---|---|---|
 | Target | **`mipsel-unknown-linux-gnu`** (MIPS32r2, hard-float, glibc) | Rust's built-in `mipsel-unknown-linux-musl` is soft-float. On the same SoC the HiBy R1 project measured MP3 decoding at **16.5× real time hard-float vs 1.9× soft-float**. |
-| Compiler | Pinned nightly + `-Zbuild-std=std,panic_abort` | All MIPS targets are Tier 3: no prebuilt `std`, no upstream testing |
+| Compiler | Pinned nightly (`nightly-2026-12-17`: rustc 1.102, LLVM 23.1.8) + `-Zbuild-std=std,panic_abort` | All MIPS targets are Tier 3: no prebuilt `std`, no upstream testing |
 | C library | Stock glibc 2.22 while running under the stock rootfs; DACOS's own newer glibc once it ships its own rootfs | Rust documents its floor for this target as kernel 4.4 / glibc 2.23, so the stock system sits at the edge |
-| Linker / sysroot | A `mipsel-linux-gnu` GCC toolchain in a Linux container | Kernel and rootfs builds need a case-sensitive filesystem; Rust binaries are built with plain `cargo` and copied in |
+| Linker / sysroot | For Rust binaries: **`zig cc`** on the Mac, targeting `mipsel-linux-gnueabihf` with glibc 2.22 (`os/toolchain/zig-cc-mipsel`). For the kernel and rootfs later: a `mipsel-linux-gnu` GCC toolchain in a Linux container | zig brings its own C library stubs for any glibc version, so no sysroot or container is needed to link. Kernel and rootfs builds still need a case-sensitive filesystem |
 | Profile | `panic = "abort"`, LTO, `codegen-units = 1`; `opt-level = "s"` by default, `3` for decoder, DSP, renderer and dot-product hot paths | Size and speed where each matters |
+
+**The first build (2026-12-18, spike S2, the Mac half).** `os/build-mips.sh` builds everything meant for the player; `os/build-mips.sh check` only compile-checks it.
+
+| Question | Answer |
+|---|---|
+| Does `std` build for the target? | Yes, from source with `-Zbuild-std`. |
+| Do the DACOS crates compile? | All seven on-device crates do, test code included: event log, recommender, library scanner (with `lofty`), daily job, view models, the Slint interface, the `dacos` binary. No 64-bit-atomics problem appeared in this dependency set. |
+| Does LLVM generate MIPS code for them? | Yes, optimised, with LTO. |
+| Does it link? | Yes: `dacos` is a 7.5 MB stripped executable (ELF 32-bit little-endian, MIPS32r2, O32, position-independent, hard-float FP32, legacy NaN). |
+| Which C library does it need? | `libc`, `libm`, `libpthread`, `libdl`, with symbol versions up to **glibc 2.18**. The stock system has 2.22, so the documented floor of 2.23 for this Rust target does not bite this binary. |
+| Does it run? | **Not known.** Nothing has executed it. A build that links can still crash, compute wrongly or be too slow. |
+
+Three things had to be worked out:
+
+- **Slint wants fontconfig on Linux.** Its run-time text rendering looks up system fonts through that C library, and the cross-build has no copy of it for MIPS. `dacos-ui` now turns on the font crate's `fontconfig-dlopen` feature for Linux targets, so the library is looked for when the program starts. Read from the source, not yet seen running: if it is absent, the system font list is empty and the embedded Inter is the only font, which is all DACOS uses.
+- **The fallback of pre-rendered glyphs does not build as the interface stands.** Slint without its `std` feature (bitmap glyphs made at build time, no system fonts at all) has no vector `Path` element, and the six icons are drawn as paths. Taking that route would mean shipping the icons as images.
+- **rustc asks the linker for `libgcc_s`,** which zig does not have. The wrapper redirects that to zig's `libunwind`.
+
+`dacos selftest` exists to be the first thing run on the player. It needs no hardware: it runs the daily job on the invented listener, renders the interface off-screen, times a slide and a list step, reports peak memory, and prints three checksums to compare with the same command on the Mac.
 
 **Known friction**
 
 - **No 64-bit atomics** on 32-bit MIPS. Crates using `AtomicU64` need `portable-atomic`.
 - **LLVM's MIPS backend had no maintainer** as of a 2024 review. Pin the toolchain and keep an on-device test suite; a miscompilation can arrive in any nightly.
 - **No SIMD.** All DSP and dot products are scalar.
-- **Unconfirmed on this target:** `symphonia`, bundled `rusqlite`, `alsa`, `rustls`, Slint. `ring` 0.17.7 is reported to compile for `mipsel`. Spike 2 compile-checks all of them before any design is trusted.
+- **Compile and link for this target (not yet run):** Slint 1.19 with its software renderer, `lofty`.
+- **Unconfirmed on this target:** `symphonia`, bundled `rusqlite`, `alsa`, `rustls`. `ring` 0.17.7 is reported to compile for `mipsel`. Each is compile-checked with `os/build-mips.sh check` when it is first added.
 
 ---
 
@@ -380,7 +400,7 @@ Today's mixes are reused until 04:00 tomorrow, or until the library or the event
 
 | Plan | First cut | Why / what is left |
 |---|---|---|
-| Glyphs pre-rendered into atlases | Inter Variable is embedded in the binary and rasterised at run time by Slint (with its glyph cache) | It works with one font file and all weights. Whether run-time rasterising is affordable on the player is part of spike S5; pre-rendering stays the fallback. |
+| Glyphs pre-rendered into atlases | Inter Variable is embedded in the binary and rasterised at run time by Slint (with its glyph cache) | It works with one font file and all weights. Whether run-time rasterising is affordable on the player is part of spike S5. Pre-rendering stays the fallback, at a cost found in the first MIPS build: Slint in that mode has no vector paths, so the icons would have to become images (§4). |
 | Lucide or Phosphor icons | Six icons drawn as simple vector paths in `app.slint` | No icon set was downloaded. They are original shapes; swap in an open set later if wanted. |
 | Momentum scrolling with rubber-band overscroll | Slint's built-in flickable list | It scrolls by touch and follows the button focus, but has no iOS-style bounce. Moving the list into the compositor is the planned fix. |
 | Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
@@ -480,12 +500,12 @@ Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), 
 DACOS/
 ├── Cargo.toml                # [workspace]
 ├── crates/
-│   ├── dacos/                # the multi-call binary: audiod | shell | rec | init
+│   ├── dacos/                # the multi-call binary: audiod | shell | rec | init (planned), selftest (exists)
 │   ├── dacos-ipc/            # message schema + socket transport + Action enum
 │   ├── dacos-audio/          # reader / decoder / output threads, ALSA, gapless, volume
 │   ├── dacos-events/         # the 16-byte event log format: write + scan (shared by player and Mac)
 │   ├── dacos-rec/            # recommender: pure Rust, no OS dependencies (runs on player and Mac)
-│   ├── dacos-library/        # library index with stable ids, folder scanner, tag reading (SQLite browsing and art cache planned)
+│   ├── dacos-library/        # library index with stable ids, folder scanner, tag reading, copies of a song recognised (SQLite browsing and art cache planned)
 │   ├── dacos-daily/          # the daily job: index + event log → today's named mixes, saved between runs; catalogue for the UI
 │   ├── dacos-ui-model/       # renderer-agnostic view models
 │   ├── dacos-ui/             # Slint screens, off-screen renderer, slide compositor, golden-image tests
@@ -494,7 +514,8 @@ DACOS/
 │   ├── dacos-net/            # wpa_supplicant control, time sync, HTTP
 │   ├── dacos-bt/             # BlueZ / BlueALSA control over D-Bus
 │   └── dacos-sync/           # Mac companion CLI: scan | library-from-history | import | replay | report | mixes (analyze, discover planned)
-├── os/                       # microSD hook, rootfs build, .upt packer, partition-dump scripts
+├── .cargo/config.toml        # names the linker for the player's target; nothing else
+├── os/                       # build-mips.sh and toolchain/ (exist); microSD hook, rootfs build, .upt packer, partition-dump scripts (planned)
 ├── docs/
 ├── reports/ · research_notes/
 ```

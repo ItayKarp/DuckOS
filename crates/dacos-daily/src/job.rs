@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use dacos_events::Event;
-use dacos_library::{LibIndex, LibTrack};
+use dacos_library::{Copies, LibIndex, LibTrack};
 use dacos_rec::{
     AlbumId, BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, DailyParams, Library, Reason,
     ScoreParams, Scores, Slot, TrackId, build_daily,
@@ -81,18 +81,27 @@ pub fn build(
 ) -> Today {
     let day = local_day(now, utc_offset_s);
     let lib = index.to_rec();
+    // A song stored twice is one track to the recommender, and a play of
+    // either file is a play of it.
+    let copies = index.copies();
+    let settled = || events.iter().map(|&e| copies.settle(e));
     let as_of = day_start(day, utc_offset_s).min(now);
-    let scores = Scores::compute(&lib, events.iter().copied(), as_of, &params.score);
+    let scores = Scores::compute(&lib, settled(), as_of, &params.score);
     // Tags where there are tags, and what is played together everywhere:
     // a library built from a streaming history has only the second.
-    let coplay = CoPlay::compute(&lib, &scores, events.iter().copied(), &params.coplay);
+    let coplay = CoPlay::compute(&lib, &scores, settled(), &params.coplay);
     let sim = BlendedSimilarity::new(&lib, &coplay);
 
     // A saved result from a later day (the clock went back, or a preview of
     // another date) is not history.
     let prev = prev.filter(|p| p.day <= day);
-    let prev_state = prev.and_then(|p| cluster_state(p, &lib));
-    let past = prev.map_or(Vec::new(), |p| earlier_mixes(p, day, params.recent_mixes));
+    let prev_state = prev.and_then(|p| cluster_state(p, &lib, &copies));
+    let mut past = prev.map_or(Vec::new(), |p| earlier_mixes(p, day, params.recent_mixes));
+    for mix in &mut past {
+        for track in &mut mix.tracks {
+            *track = copies.kept(*track);
+        }
+    }
     let recent = per_slot(&past);
 
     let daily = build_daily(
@@ -155,6 +164,7 @@ pub fn build(
                             Reason::Rediscover { last_played } => Why::Rediscover { last_played },
                             Reason::UnheardArtist { .. } => Why::KnownArtist,
                             Reason::UnheardSimilar { seed } => Why::SimilarTo { seed },
+                            Reason::Unheard => Why::New,
                             Reason::Fits => Why::Fits,
                         },
                     })
@@ -197,7 +207,7 @@ pub fn build(
 /// Yesterday's clusters in today's album numbers. An album is found through
 /// the track that was saved for it, so this survives tracks being added,
 /// removed or retagged. `None` if nothing of the old clusters is left.
-fn cluster_state(prev: &Today, lib: &Library) -> Option<ClusterState> {
+fn cluster_state(prev: &Today, lib: &Library, copies: &Copies) -> Option<ClusterState> {
     let mut taken: HashSet<AlbumId> = HashSet::new();
     let slots: Vec<Slot> = prev
         .clusters
@@ -206,7 +216,7 @@ fn cluster_state(prev: &Today, lib: &Library) -> Option<ClusterState> {
             let mut albums: Vec<AlbumId> = c
                 .anchors
                 .iter()
-                .filter_map(|&track| lib.track_ix(track))
+                .filter_map(|&track| lib.track_ix(copies.kept(track)))
                 .map(|ix| lib.albums()[lib.album_of(ix)].id)
                 // Two old albums can have merged into one; it stays in the first slot.
                 .filter(|&album| taken.insert(album))

@@ -273,6 +273,14 @@ fn run_scan(args: &Args) -> Result<(), String> {
             println!("    … and {} more", report.unreadable.len() - 10);
         }
     }
+    let copies = index.copies();
+    if !copies.is_empty() {
+        println!(
+            "\n{} of the files are second copies of a song (same tags and length, another folder\n\
+             or format). Each such song is listed and offered once.",
+            copies.len()
+        );
+    }
     let c = report.coverage;
     if c.tracks > 0 {
         let pct = |n: usize| format!("{:.0}%", n as f64 * 100.0 / c.tracks as f64);
@@ -382,7 +390,12 @@ fn run_import(args: &Args) -> Result<(), String> {
 
 fn run_replay(args: &Args) -> Result<(), String> {
     let index = LibIndex::read(need(&args.library, "--library")?)?;
-    let events = read_events(&args.events)?;
+    // A song stored twice is one track; a play of either file counts for it.
+    let copies = index.copies();
+    let events: Vec<_> = read_events(&args.events)?
+        .into_iter()
+        .map(|e| copies.settle(e))
+        .collect();
     if let Some(json) = &args.json {
         writable(json, args.force)?;
     }

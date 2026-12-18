@@ -149,8 +149,12 @@ pub enum Reason {
     Rediscover { last_played: u32 },
     /// "Unplayed, from an artist you play a lot"
     UnheardArtist { artist: ArtistId },
-    /// "Close to *track*", the seed that contributed most to its taste score
+    /// "Close to *track*", the seed that contributed most to its taste score.
+    /// The seed is always a track that has been played.
     UnheardSimilar { seed: TrackId },
+    /// "New to you": unplayed, in a cluster where nothing has been played, so
+    /// there is no played track to compare it with (a cold start).
+    Unheard,
     /// "Fits this mix"
     Fits,
 }
@@ -561,9 +565,18 @@ fn build_one<S: Similarity>(
                 Pool::Unheard if scores.artist_act[artist_ix] > 0.0 => Reason::UnheardArtist {
                     artist: lib.artists()[artist_ix],
                 },
-                Pool::Unheard => Reason::UnheardSimilar {
-                    seed: lib.tracks()[cand.best_seed as usize].id,
-                },
+                // Naming a seed only says something if the listener knows
+                // it. On a cold start the seeds are a sample of unplayed
+                // tracks, the pick itself often among them.
+                Pool::Unheard
+                    if cand.best_seed as usize != ix
+                        && scores.tracks[cand.best_seed as usize].act > 0.0 =>
+                {
+                    Reason::UnheardSimilar {
+                        seed: lib.tracks()[cand.best_seed as usize].id,
+                    }
+                }
+                Pool::Unheard => Reason::Unheard,
                 Pool::Filler => Reason::Fits,
             };
             Chosen {

@@ -14,3 +14,11 @@ slint-build = "1.19"
 
 [dev-dependencies]
 png = "0.18"
+
+# On Linux, Slint's run-time text rendering looks up system fonts through
+# fontconfig, a C library. Linking it would need a copy built for the player
+# at build time. With this feature it is looked for when the program starts
+# instead, and if the player has none the embedded font is simply the only
+# font, which is all DACOS uses. (docs/software-architecture.md §4)
+[target.'cfg(target_os = "linux")'.dependencies]
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }

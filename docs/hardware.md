@@ -132,6 +132,15 @@ A sibling TempoTec V3 was reported hard-bricked in October 2025 with no working 
 - [ ] Whether the USB-C port supplies 5 V in host mode
 - [ ] Suspend-to-RAM reliability under a custom userspace
 - [ ] Whether there is a vibration motor (none reported)
+- [ ] The float ABI and NaN encoding of the stock binaries (read the ELF flags of `hiby_player` and `libc.so.6` from the dump). The DACOS build is O32, hard-float (FP32), legacy NaN; they must agree.
+- [ ] That `/lib/ld.so.1`, `libm.so.6`, `libpthread.so.0` and `libdl.so.2` exist in the stock rootfs at glibc 2.22, and whether `libfontconfig` does (DACOS runs without it)
+- [ ] Whether `dacos selftest` runs at all: the first DACOS code on the unit, and it touches no hardware ([software-architecture.md §4](software-architecture.md#4-toolchain))
+
+**Seen on the owner's unit so far (2026-12-18, from the Mac, nothing run on the player):**
+
+- In the stock system's storage mode the player is a plain USB mass-storage device: vendor `0x22e1`, product `0x0101`, named "V1 U-DISK", one interface (class 8), high speed (480 Mb/s). Only the memory card is exposed; there is no ADB interface in this mode.
+- With a USB-C to USB-C cable and the wrong mode, the Mac and the player only charge each other and no USB device appears.
+- The card is 256 GB, exFAT. The stock system keeps a play-count database on it at `.temp/most_played.db` (SQLite; one table, `most_played`: path, name, a count and two numbers that look like positions in the track, no dates).
 
 ---
 

@@ -6,14 +6,17 @@
 //!   date, keeping the id of every track it has seen before.
 //! * [`tags`]: reading one file's tags.
 //! * [`normalize`]: making two spellings of a name compare equal.
+//! * [`copies`]: recognising the same song stored twice.
 //!
 //! The Mac companion uses this today. The player will use the same code to
 //! index its microSD card.
 
+pub mod copies;
 pub mod libindex;
 pub mod normalize;
 pub mod scan;
 pub mod tags;
 
+pub use copies::Copies;
 pub use libindex::{LibIndex, LibTrack};
 pub use scan::{ScanOptions, ScanReport, scan};

@@ -5,7 +5,7 @@
 //! derived from its name, and every mix slot has a fixed colour that stays
 //! with the slot.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dacos_library::LibIndex;
 use dacos_library::normalize::strict;
@@ -91,19 +91,28 @@ pub fn reason_text(
             Some(title) => format!("New · like {title}"),
             None => "New to you".to_string(),
         },
+        Why::New => "New to you".to_string(),
         Why::Fits => "Fits this mix".to_string(),
     }
 }
 
 /// Builds the catalogue. Tracks whose files are missing are left out, and so
-/// are picks that refer to them.
+/// are picks that refer to them. A song stored twice is listed once, as the
+/// track that is kept ([`LibIndex::copies`]); a pick saved under the other
+/// file's id shows as the kept one.
 ///
 /// Artists are listed by name; albums by title; songs by title (something
 /// with no name sorts under the name it is shown with, such as "Unknown
 /// Artist"). An album belongs to its album artist. `now` and `utc_offset_s` only shape the
 /// wording of reasons ("Not played since Mar").
 pub fn catalog(index: &LibIndex, today: Option<&Today>, now: u32, utc_offset_s: i32) -> Catalog {
-    let visible = || index.tracks.iter().filter(|t| !t.missing);
+    let copies = index.copies();
+    let visible = || {
+        index
+            .tracks
+            .iter()
+            .filter(|t| !t.missing && !copies.is_copy(t.id))
+    };
 
     // Artists: everyone who owns an album or performs a track.
     let mut artist_names: BTreeMap<String, &str> = BTreeMap::new();
@@ -195,13 +204,15 @@ pub fn catalog(index: &LibIndex, today: Option<&Today>, now: u32, utc_offset_s: 
             .mixes
             .iter()
             .filter_map(|mix| {
+                let mut listed: HashSet<u32> = HashSet::new();
                 let (ids, reasons): (Vec<u32>, Vec<String>) = mix
                     .picks
                     .iter()
-                    .filter(|p| titles.contains_key(&p.track))
-                    .map(|p| {
-                        let title_of = |id| titles.get(&id).map(|t| t.to_string());
-                        (p.track, reason_text(p.why, title_of, now, utc_offset_s))
+                    .map(|p| (copies.kept(p.track), p.why))
+                    .filter(|(track, _)| titles.contains_key(track) && listed.insert(*track))
+                    .map(|(track, why)| {
+                        let title_of = |id| titles.get(&copies.kept(id)).map(|t| t.to_string());
+                        (track, reason_text(why, title_of, now, utc_offset_s))
                     })
                     .unzip();
                 (!ids.is_empty()).then(|| MixInfo {
@@ -378,6 +389,7 @@ mod tests {
             "New to you"
         );
         assert_eq!(reason_text(Why::Fits, none, now, 0), "Fits this mix");
+        assert_eq!(reason_text(Why::New, none, now, 0), "New to you");
         // Late on 31 December UTC is already January two hours east.
         let late = at(2025, 12, 31) + 22 * 3600;
         assert_eq!(

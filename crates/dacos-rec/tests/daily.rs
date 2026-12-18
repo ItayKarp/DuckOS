@@ -10,7 +10,7 @@ use dacos_events::{Context, Event, Kind, Reader, Writer};
 use dacos_rec::rng::Rng;
 use dacos_rec::{
     BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, Daily, DailyParams, Library,
-    MetadataSimilarity, Mix, Pool, ScoreParams, Scores, Track, build_daily,
+    MetadataSimilarity, Mix, Pool, Reason, ScoreParams, Scores, Track, build_daily,
 };
 
 const NOW: u32 = 1_800_000_000;
@@ -251,6 +251,14 @@ fn every_mix_explores_what_is_owned_but_unplayed() {
             "slot {}: only {never_played} never-played tracks",
             mix.slot
         );
+        // "New · like X" names something the listener knows, never the
+        // pick itself.
+        for pick in &mix.picks {
+            if let Reason::UnheardSimilar { seed } = pick.reason {
+                assert_ne!(seed, pick.track);
+                assert!(played.contains(&seed), "seed {seed} was never played");
+            }
+        }
     }
 }
 
@@ -443,6 +451,8 @@ fn with_no_history_the_library_itself_is_clustered() {
     for mix in &daily.mixes {
         assert_eq!(mix.picks.len(), 50);
         assert!(mix.picks.iter().all(|p| p.pool == Pool::Unheard));
+        // Nothing has been played, so there is nothing to say a pick is like.
+        assert!(mix.picks.iter().all(|p| p.reason == Reason::Unheard));
         assert!(
             dominant_genre(mix).1 >= 0.9,
             "library mixes still hang together"
