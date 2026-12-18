@@ -13,6 +13,8 @@
 
 mod compositor;
 
+mod fit;
+
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -139,6 +141,10 @@ pub struct Ui {
     show_focus: bool,
     /// Sizes read once from the Slint theme, so they are defined in one place.
     metrics: Metrics,
+    /// Cuts right-to-left text to fit its box; see `fit.rs`.
+    fitter: fit::Fitter,
+    /// The track whose texts the player's two screens were last given.
+    shown_track: Option<[String; 4]>,
 }
 
 struct Metrics {
@@ -147,6 +153,38 @@ struct Metrics {
     large_title_h: f32,
     mini_h: f32,
     margin: f32,
+    /// The width of a list row's text, by [has art][has chevron].
+    row_text_w: [[f32; 2]; 2],
+    mini_text_w: f32,
+    page_text_w: f32,
+    nav_text_w: f32,
+}
+
+// How each piece of text from tags is drawn. These repeat what `app.slint`
+// says for the element, and must: a text is measured as it will be drawn.
+const ROW_TITLE: fit::Style = fit::Style::new(17.0, 400);
+const ROW_TITLE_PLAYING: fit::Style = fit::Style::new(17.0, 600);
+const ROW_SUBTITLE: fit::Style = fit::Style::new(13.0, 400);
+const LARGE_TITLE: fit::Style = fit::Style {
+    size: 28.0,
+    weight: 700,
+    spacing: -0.4,
+};
+const NAV_TITLE: fit::Style = fit::Style::new(17.0, 600);
+const MINI_TITLE: fit::Style = fit::Style::new(15.0, 600);
+const MINI_ARTIST: fit::Style = fit::Style::new(12.0, 400);
+const NOW_TITLE: fit::Style = fit::Style::new(17.0, 600);
+const NOW_BYLINE: fit::Style = fit::Style::new(13.0, 400);
+const NOW_HEADER: fit::Style = fit::Style::new(12.0, 600);
+
+/// The width `text` takes when drawn in `style`, from the toolkit's own text
+/// engine, by way of a hidden text element in the window.
+fn measure(view: &AppWindow, text: &str, style: fit::Style) -> f32 {
+    view.set_measure_size(style.size);
+    view.set_measure_weight(style.weight);
+    view.set_measure_spacing(style.spacing);
+    view.set_measure_text(text.into());
+    view.get_measure_width()
 }
 
 /// Hebrew letters, which the interface's own font (Inter) does not have.
@@ -237,6 +275,11 @@ impl Ui {
             large_title_h: theme.get_large_title_h(),
             mini_h: theme.get_mini_h(),
             margin: theme.get_margin(),
+            row_text_w: [false, true]
+                .map(|art| [false, true].map(|chevron| theme.invoke_row_text_w(art, chevron))),
+            mini_text_w: theme.get_mini_text_w(),
+            page_text_w: theme.get_page_text_w(),
+            nav_text_w: theme.get_nav_text_w(),
         };
 
         let mut ui = Ui {
@@ -254,6 +297,8 @@ impl Ui {
             transition: None,
             show_focus: true,
             metrics,
+            fitter: fit::Fitter::default(),
+            shown_track: None,
         };
         ui.sync_page(true);
         ui.sync_player();
@@ -478,16 +523,31 @@ impl Ui {
         }
 
         let playing = self.app.player_state().track;
+        let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
         let entry = |r: usize| {
             let row = &list.rows[r];
+            let has_art = row.tint.is_some();
+            let playing = row.track.is_some() && row.track == playing;
+            let width = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)];
+            // The playing row is drawn heavier, so wider, unless it has the
+            // focus bar; measured heavy either way, it fits both.
+            let title_style = if playing {
+                ROW_TITLE_PLAYING
+            } else {
+                ROW_TITLE
+            };
+            let fit =
+                |text: &str, style| fitter.fit(text, style, width, |t, s| measure(view, t, s));
             RowData {
                 index: r as i32,
-                title: row.title.as_str().into(),
-                subtitle: row.subtitle.as_str().into(),
+                title: fit(&row.title, title_style),
+                subtitle: fit(&row.subtitle, ROW_SUBTITLE),
+                title_rtl: fit::reads_rtl(&row.title),
+                subtitle_rtl: fit::reads_rtl(&row.subtitle),
                 chevron: row.chevron,
-                has_art: row.tint.is_some(),
+                has_art,
                 art: color(row.tint.unwrap_or([0, 0, 0])),
-                playing: row.track.is_some() && row.track == playing,
+                playing,
             }
         };
         if self.rows.row_count() == len {
@@ -517,7 +577,14 @@ impl Ui {
             Page::NowPlaying => self.view.set_screen(1),
             Page::List(list) => {
                 self.view.set_screen(0);
-                self.view.set_list_title(list.title.as_str().into());
+                let (style, width) = if list.large_title {
+                    (LARGE_TITLE, self.metrics.page_text_w)
+                } else {
+                    (NAV_TITLE, self.metrics.nav_text_w)
+                };
+                self.view
+                    .set_list_title(self.fit(&list.title, style, width));
+                self.view.set_list_title_rtl(fit::reads_rtl(&list.title));
                 self.view.set_list_large_title(list.large_title);
                 self.view.set_list_can_go_back(self.app.depth() > 1);
                 let two_line = list.rows.iter().any(|r| !r.subtitle.is_empty());
@@ -557,10 +624,42 @@ impl Ui {
         let state = &np.state;
         self.view.set_has_track(true);
         self.view.set_playing(state.playing);
-        self.view.set_track_title(np.title.as_str().into());
-        self.view.set_track_artist(np.artist.as_str().into());
-        self.view.set_track_album(np.album.as_str().into());
         self.view.set_track_tint(color(np.tint));
+        // From a mix, the header says why the track is there; otherwise where
+        // it is in the queue.
+        let header = if np.reason.is_empty() {
+            format!("{} of {}", state.queue_index + 1, state.queue_len)
+        } else {
+            np.reason.clone()
+        };
+        // This runs every frame; the texts are only worked out again when
+        // they are different ones.
+        let texts = [&np.title, &np.artist, &np.album, &header];
+        let same = self
+            .shown_track
+            .as_ref()
+            .is_some_and(|shown| shown.iter().eq(texts));
+        if !same {
+            let (mini, page, nav) = (
+                self.metrics.mini_text_w,
+                self.metrics.page_text_w,
+                self.metrics.nav_text_w,
+            );
+            let byline = format!("{} — {}", np.artist, np.album);
+            self.view
+                .set_track_title(self.fit(&np.title, MINI_TITLE, mini));
+            self.view
+                .set_track_artist(self.fit(&np.artist, MINI_ARTIST, mini));
+            self.view
+                .set_now_title(self.fit(&np.title, NOW_TITLE, page));
+            self.view
+                .set_now_byline(self.fit(&byline, NOW_BYLINE, page));
+            self.view.set_queue_text(self.fit(&header, NOW_HEADER, nav));
+            self.view.set_track_title_rtl(fit::reads_rtl(&np.title));
+            self.view.set_track_artist_rtl(fit::reads_rtl(&np.artist));
+            self.view.set_now_byline_rtl(fit::reads_rtl(&byline));
+            self.shown_track = Some(texts.map(String::clone));
+        }
 
         let bar_width = WIDTH as f32 - 2.0 * self.metrics.margin;
         let fraction = if state.duration_ms == 0 {
@@ -573,14 +672,37 @@ impl Ui {
         let left = state.duration_ms.saturating_sub(state.position_ms);
         self.view
             .set_remaining(format!("-{}", clock_text(left)).into());
-        // From a mix, the header says why the track is there; otherwise where
-        // it is in the queue.
-        let header = if np.reason.is_empty() {
-            format!("{} of {}", state.queue_index + 1, state.queue_len)
-        } else {
-            np.reason.clone()
-        };
-        self.view.set_queue_text(header.into());
+    }
+
+    /// `text` as it should be given to the toolkit for a box `width` wide:
+    /// unchanged unless it has right-to-left letters and is too long, in
+    /// which case its end is replaced by "…". See `fit.rs`.
+    fn fit(&self, text: &str, style: fit::Style, width: f32) -> slint::SharedString {
+        self.fitter
+            .fit(text, style, width, |t, s| measure(&self.view, t, s))
+    }
+
+    /// What a list row's title is cut to, for a row with art and no chevron
+    /// (a row of Songs). For tests.
+    pub fn fitted_row_title(&self, title: &str) -> String {
+        self.fit(title, ROW_TITLE, self.row_title_box()).to_string()
+    }
+
+    /// The width `text` takes as a list row's title, in pixels. For tests.
+    pub fn row_title_width(&self, text: &str) -> f32 {
+        measure(&self.view, text, ROW_TITLE)
+    }
+
+    /// The width of the box the title of a row of Songs is drawn in. For tests.
+    pub fn row_title_box(&self) -> f32 {
+        self.metrics.row_text_w[1][0]
+    }
+
+    /// How many times a text has been measured to see whether it fits. A
+    /// text is measured the first time it is shown, not on every frame. For
+    /// tests and tuning.
+    pub fn text_measurements(&self) -> u64 {
+        self.fitter.measured()
     }
 
     /// The height of the list's visible part and how far it can scroll, for

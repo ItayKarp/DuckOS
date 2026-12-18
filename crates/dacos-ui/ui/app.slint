@@ -14,6 +14,10 @@ export struct RowData {
     index: int,
     title: string,
     subtitle: string,
+    // The line reads right to left (Hebrew, Arabic) and is set against the
+    // right edge of its box.
+    title-rtl: bool,
+    subtitle-rtl: bool,
     chevron: bool,
     has-art: bool,
     art: color,
@@ -39,6 +43,21 @@ export global Theme {
     out property <length> large-title-h: 46px;
     out property <length> mini-h: 48px;
     out property <length> thumb: 36px;
+
+    // The widths of the boxes that hold text from tags. They are here, not
+    // in the elements, because Rust needs them too: it cuts right-to-left
+    // text to fit before handing it over (see `fit` in lib.rs).
+    out property <length> screen-w: 240px;
+    out property <length> mini-text-x: self.margin + self.thumb + 10px;
+    out property <length> mini-text-w: self.screen-w - self.mini-text-x - 48px;
+    out property <length> page-text-w: self.screen-w - 2 * self.margin;
+    out property <length> nav-text-w: self.screen-w - 88px;
+    pure public function row-text-x(has-art: bool) -> length {
+        has-art ? self.margin + self.thumb + 10px : self.margin
+    }
+    pure public function row-text-w(has-art: bool, chevron: bool) -> length {
+        self.screen-w - self.row-text-x(has-art) - (chevron ? 27px : self.margin)
+    }
 }
 
 component Chevron inherits Path {
@@ -163,8 +182,8 @@ component ListRow inherits Rectangle {
     in property <bool> focused;
     callback tapped();
 
-    property <length> text-x: data.has-art ? Theme.margin + Theme.thumb + 10px : Theme.margin;
-    property <length> text-w: self.width - self.text-x - (data.chevron ? 27px : Theme.margin);
+    property <length> text-x: Theme.row-text-x(data.has-art);
+    property <length> text-w: Theme.row-text-w(data.has-art, data.chevron);
     property <bool> two-line: data.subtitle != "";
     property <color> ink: self.focused ? Theme.on-accent : data.playing ? Theme.accent : Theme.label;
     property <color> ink-2: self.focused ? Theme.on-accent-2 : Theme.label-2;
@@ -188,6 +207,7 @@ component ListRow inherits Rectangle {
         height: root.two-line ? 22px : parent.height;
         vertical-alignment: center;
         text: data.title;
+        horizontal-alignment: data.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 17px;
         font-weight: data.playing && !root.focused ? 600 : 400;
         color: root.ink;
@@ -201,6 +221,7 @@ component ListRow inherits Rectangle {
         height: 16px;
         vertical-alignment: center;
         text: data.subtitle;
+        horizontal-alignment: data.subtitle-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 13px;
         color: root.ink-2;
         overflow: elide;
@@ -231,6 +252,8 @@ component ListRow inherits Rectangle {
 component MiniPlayer inherits Rectangle {
     in property <string> title;
     in property <string> artist;
+    in property <bool> title-rtl;
+    in property <bool> artist-rtl;
     in property <color> tint;
     in property <bool> playing;
     callback open();
@@ -261,12 +284,13 @@ component MiniPlayer inherits Rectangle {
     }
 
     Text {
-        x: Theme.margin + Theme.thumb + 10px;
+        x: Theme.mini-text-x;
         y: 7px;
-        width: parent.width - self.x - 48px;
+        width: Theme.mini-text-w;
         height: 19px;
         vertical-alignment: center;
         text: root.title;
+        horizontal-alignment: root.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 15px;
         font-weight: 600;
         color: Theme.label;
@@ -274,12 +298,13 @@ component MiniPlayer inherits Rectangle {
     }
 
     Text {
-        x: Theme.margin + Theme.thumb + 10px;
+        x: Theme.mini-text-x;
         y: 26px;
-        width: parent.width - self.x - 48px;
+        width: Theme.mini-text-w;
         height: 15px;
         vertical-alignment: center;
         text: root.artist;
+        horizontal-alignment: root.artist-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 12px;
         color: Theme.label-2;
         overflow: elide;
@@ -311,6 +336,7 @@ component MiniPlayer inherits Rectangle {
 
 component ListScreen inherits Rectangle {
     in property <string> title;
+    in property <bool> title-rtl;
     in property <bool> large-title;
     in property <bool> can-go-back;
     // Only the rows near the screen are given, out of a list of `row-count`.
@@ -332,10 +358,11 @@ component ListScreen inherits Rectangle {
     if root.large-title: Text {
         x: Theme.margin;
         y: 2px;
-        width: parent.width - 2 * Theme.margin;
+        width: Theme.page-text-w;
         height: root.header-h - 4px;
         vertical-alignment: center;
         text: root.title;
+        horizontal-alignment: root.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 28px;
         font-weight: 700;
         letter-spacing: -0.4px;
@@ -349,7 +376,7 @@ component ListScreen inherits Rectangle {
 
         Text {
             x: 44px;
-            width: parent.width - 88px;
+            width: Theme.nav-text-w;
             height: parent.height;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -407,8 +434,10 @@ component ListScreen inherits Rectangle {
 
 component NowPlayingScreen inherits Rectangle {
     in property <string> title;
-    in property <string> artist;
-    in property <string> album;
+    // Artist and album on one line.
+    in property <string> byline;
+    in property <bool> title-rtl;
+    in property <bool> byline-rtl;
     in property <color> tint;
     in property <bool> playing;
     in property <length> progress-px;
@@ -448,7 +477,7 @@ component NowPlayingScreen inherits Rectangle {
 
         Text {
             x: 44px;
-            width: parent.width - 88px;
+            width: Theme.nav-text-w;
             height: parent.height;
             horizontal-alignment: center;
             vertical-alignment: center;
@@ -482,10 +511,11 @@ component NowPlayingScreen inherits Rectangle {
     Text {
         x: Theme.margin;
         y: 184px;
-        width: parent.width - 2 * Theme.margin;
+        width: Theme.page-text-w;
         height: 22px;
         vertical-alignment: center;
         text: root.title;
+        horizontal-alignment: root.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 17px;
         font-weight: 600;
         color: Theme.label;
@@ -495,10 +525,11 @@ component NowPlayingScreen inherits Rectangle {
     Text {
         x: Theme.margin;
         y: 206px;
-        width: parent.width - 2 * Theme.margin;
+        width: Theme.page-text-w;
         height: 17px;
         vertical-alignment: center;
-        text: root.artist + " — " + root.album;
+        text: root.byline;
+        horizontal-alignment: root.byline-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 13px;
         color: Theme.label-2;
         overflow: elide;
@@ -612,7 +643,7 @@ component NowPlayingScreen inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    width: 240px;
+    width: Theme.screen-w;
     height: 320px;
     background: Theme.bg;
     default-font-family: "Inter Variable";
@@ -628,6 +659,7 @@ export component AppWindow inherits Window {
 
     // List screen
     in property <string> list-title;
+    in property <bool> list-title-rtl;
     in property <bool> list-large-title;
     in property <bool> list-can-go-back;
     in property <[RowData]> list-rows;
@@ -639,14 +671,38 @@ export component AppWindow inherits Window {
     // Player
     in property <bool> has-track;
     in property <bool> playing;
+    // The mini player's two lines, and Now Playing's two.
     in property <string> track-title;
     in property <string> track-artist;
-    in property <string> track-album;
+    in property <string> now-title;
+    in property <string> now-byline;
+    in property <bool> track-title-rtl;
+    in property <bool> track-artist-rtl;
+    in property <bool> now-byline-rtl;
     in property <color> track-tint;
     in property <length> progress-px;
     in property <string> elapsed;
     in property <string> remaining;
     in property <string> queue-text;
+
+    // A ruler for Rust: the width `measure-text` would take if drawn at this
+    // size and weight. Never shown.
+    in property <string> measure-text;
+    in property <length> measure-size: 17px;
+    in property <int> measure-weight: 400;
+    in property <length> measure-spacing: 0px;
+    out property <length> measure-width: ruler.preferred-width;
+    ruler := Text {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        visible: false;
+        text: root.measure-text;
+        font-size: root.measure-size;
+        font-weight: root.measure-weight;
+        letter-spacing: root.measure-spacing;
+    }
 
     callback row-tapped(int);
     callback back();
@@ -661,6 +717,7 @@ export component AppWindow inherits Window {
         width: parent.width;
         height: parent.height - Theme.status-h;
         title: root.list-title;
+        title-rtl: root.list-title-rtl;
         large-title: root.list-large-title;
         can-go-back: root.list-can-go-back;
         rows: root.list-rows;
@@ -683,6 +740,8 @@ export component AppWindow inherits Window {
         width: parent.width;
         title: root.track-title;
         artist: root.track-artist;
+        title-rtl: root.track-title-rtl;
+        artist-rtl: root.track-artist-rtl;
         tint: root.track-tint;
         playing: root.playing;
         open => {
@@ -698,9 +757,10 @@ export component AppWindow inherits Window {
         y: Theme.status-h;
         width: parent.width;
         height: parent.height - Theme.status-h;
-        title: root.track-title;
-        artist: root.track-artist;
-        album: root.track-album;
+        title: root.now-title;
+        byline: root.now-byline;
+        title-rtl: root.track-title-rtl;
+        byline-rtl: root.now-byline-rtl;
         tint: root.track-tint;
         playing: root.playing;
         progress-px: root.progress-px;

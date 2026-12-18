@@ -51,14 +51,25 @@ fn rgb(ui: &Ui) -> Vec<u8> {
         .collect()
 }
 
+/// The first and last column that the title of row `row` of the list has
+/// ink in. Rows here are 54 pixels high under a 56-pixel header, the title
+/// is in the 22 pixels from 8 down, and its box starts right of the art.
+fn title_ink(frame: &[u16], row: usize) -> (usize, usize) {
+    let top = 56 + 54 * row + 8;
+    let inked = |x: usize| (top..top + 22).any(|y| frame[y * WIDTH + x] != frame[y * WIDTH + 52]);
+    let columns: Vec<usize> = (58..WIDTH).filter(|&x| inked(x)).collect();
+    (columns[0], *columns.last().unwrap())
+}
+
 #[test]
 fn hebrew_titles_are_drawn_with_the_font_dacos_carries() {
     let titles = [
         "עומס יתר",
-        "שלוש תנועות",
-        "אל תלכי מכאן (Live at TEDER)",
-        "ה' יברך אותך",
         "Yellow",
+        "אל תלכי מכאן (Live at TEDER)",
+        "Live at TEDER: אל תלכי מכאן הלילה",
+        "שיר ארוך מאוד שלא נכנס בשורה אחת",
+        "שלוש תנועות",
         "Feeling Good (из фильма)",
     ];
     let app = App::new(catalog(&titles), Box::new(FakePlayer::new()));
@@ -79,6 +90,60 @@ fn hebrew_titles_are_drawn_with_the_font_dacos_carries() {
     // The font really was handed to the toolkit.
     let fonts = std::env::var_os("SLINT_FONT_PATH").expect("the font folder was set");
     assert!(Path::new(&fonts).join("NotoSansHebrew.ttf").exists());
+
+    // A line that reads right to left is set against the right edge of its
+    // box, and one that reads left to right against the left edge. Which way
+    // a mixed line reads is decided by its first letter.
+    let (left, right) = (58, 228);
+    let (hebrew, english) = (title_ink(ui.frame(), 0), title_ink(ui.frame(), 1));
+    assert!(hebrew.1 >= right - 3, "ends at {}", hebrew.1);
+    assert!(hebrew.0 > left + 40, "starts at {}", hebrew.0);
+    assert!(english.0 <= left + 3, "starts at {}", english.0);
+    assert!(english.1 < right - 40, "ends at {}", english.1);
+    let hebrew_first = title_ink(ui.frame(), 2);
+    assert!(hebrew_first.1 >= right - 3, "ends at {}", hebrew_first.1);
+    let english_first = title_ink(ui.frame(), 3);
+    assert!(english_first.0 <= left + 3, "starts at {}", english_first.0);
+
+    // A title too long for its row loses its end, in reading order, whichever
+    // way its letters run. (The toolkit's own cut takes the left or right of
+    // the picture, which for a mixed title is the middle of the text.)
+    let room = ui.row_title_box();
+    for title in &titles[2..5] {
+        assert!(
+            ui.row_title_width(title) > room,
+            "{title} is meant not to fit"
+        );
+        let shown = ui.fitted_row_title(title);
+        let kept = shown.trim_end_matches(['…', '\u{200E}', '\u{200F}']);
+        assert!(shown.contains('…'), "{shown}");
+        assert!(
+            kept.len() < title.len() && title.starts_with(kept),
+            "{shown}"
+        );
+        assert!(
+            ui.row_title_width(&shown) <= room,
+            "{shown} still does not fit"
+        );
+        // And it is the longest beginning that fits: one more letter is too many.
+        let rest = &title[kept.len()..];
+        let more = rest.trim_start().chars().next().unwrap();
+        let gap = &rest[..rest.len() - rest.trim_start().len()];
+        let longer = format!("{kept}{gap}{more}…");
+        assert!(
+            ui.row_title_width(&longer) > room,
+            "{shown} could be longer"
+        );
+    }
+    assert_eq!(ui.fitted_row_title("עומס יתר"), "עומס יתר");
+    let english = "A long English title that the toolkit shortens by itself";
+    assert_eq!(ui.fitted_row_title(english), english);
+    // Drawing more frames measures nothing more.
+    let measured = ui.text_measurements();
+    for _ in 0..30 {
+        ui.advance(33);
+    }
+    assert_eq!(ui.text_measurements(), measured);
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/hebrew_songs.png");
     if std::env::var_os("DACOS_BLESS").is_some() || !path.exists() {
