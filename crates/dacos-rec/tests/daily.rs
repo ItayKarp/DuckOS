@@ -182,9 +182,21 @@ fn mixes_respect_every_hard_rule() {
             per_artist.values().all(|&n| n <= 7),
             "artist cap: {per_artist:?}"
         );
+        // Known albums may give up to twice the cap when the familiar quota
+        // could not be filled otherwise; unheard albums never do.
         assert!(
-            per_album.values().all(|&n| n <= params.max_per_album),
-            "album cap"
+            per_album.values().all(|&n| n <= 2 * params.max_per_album),
+            "album cap: {per_album:?}"
+        );
+        let mut per_unheard_album: HashMap<u32, usize> = HashMap::new();
+        for p in mix.picks.iter().filter(|p| p.pool == Pool::Unheard) {
+            *per_unheard_album.entry(album_of(p.track)).or_default() += 1;
+        }
+        assert!(
+            per_unheard_album
+                .values()
+                .all(|&n| n <= params.max_per_album),
+            "unheard album cap: {per_unheard_album:?}"
         );
 
         for w in mix.picks.windows(params.artist_gap) {
@@ -512,13 +524,163 @@ fn a_thin_taste_is_never_padded_with_unrelated_music() {
         "only the genre that is actually played"
     );
     // Six albums at two tracks each would give 12; the caps loosen once, to four.
-    let per_album_max = (0..6u32)
-        .map(|album| tracks.iter().filter(|&&t| (t - 1) / 10 == album).count())
+    let per_album_max = daily
+        .mixes
+        .iter()
+        .flat_map(|mix| {
+            (0..6u32).map(move |album| {
+                mix.picks
+                    .iter()
+                    .filter(|p| (p.track - 1) / 10 == album)
+                    .count()
+            })
+        })
         .max()
         .unwrap();
     assert!(
         per_album_max > 2 && per_album_max <= 4,
         "caps loosened once: {per_album_max}"
+    );
+}
+
+/// Three genres of 20 albums (two per artist). The listener plays only the
+/// first eight albums of each genre, a lot; the rest is owned but unheard.
+fn narrow_listener() -> (Library, Vec<Event>) {
+    let mut tracks = Vec::new();
+    for id in 1..=600u32 {
+        let album = (id - 1) / 10;
+        tracks.push(Track {
+            id,
+            artist: album / 2,
+            album,
+            genres: [1 + (album / 20) as u16, 0, 0],
+            year: 1970 + 15 * (album / 20) as u16,
+            duration_s: 240,
+            added: 0,
+            hidden: false,
+        });
+    }
+    let mut rng = Rng::new(21);
+    let events = (0..3_000u32)
+        .map(|i| {
+            let genre = rng.below(3) as u32;
+            let track = 1 + genre * 200 + rng.below(80) as u32;
+            let mut e = Event::play(track, NOW - (2 + i / 20) * DAY, 240, 240, Kind::Finished);
+            e.context = Context::Album;
+            e
+        })
+        .collect();
+    (Library::new(tracks), events)
+}
+
+#[test]
+fn a_shortfall_is_made_up_from_known_music_before_more_unheard_music() {
+    // Two tracks from each of eight albums is 16 familiar tracks, well under
+    // the quota of 27.
+    let (lib, events) = narrow_listener();
+    let daily = run(&lib, events, None, TODAY);
+    let params = DailyParams::default().mix;
+    let (familiar_quota, _, unheard_quota) = params.quotas();
+
+    assert_eq!(daily.mixes.len(), 3);
+    for mix in &daily.mixes {
+        assert_eq!(mix.picks.len(), 50);
+        let unheard: Vec<u32> = mix
+            .picks
+            .iter()
+            .filter(|p| p.pool == Pool::Unheard)
+            .map(|p| p.track)
+            .collect();
+        let known = mix.picks.len() - unheard.len();
+        assert!(
+            known >= familiar_quota,
+            "slot {}: only {known} known tracks",
+            mix.slot
+        );
+        assert!(
+            unheard.len() >= unheard_quota,
+            "the unheard quota is still met: {}",
+            unheard.len()
+        );
+        assert!(
+            unheard.len() <= 23,
+            "slot {}: {} unheard",
+            mix.slot,
+            unheard.len()
+        );
+
+        let most = |tracks: &mut dyn Iterator<Item = u32>, per: u32| {
+            let mut counts: HashMap<u32, usize> = HashMap::new();
+            for t in tracks {
+                *counts.entry((t - 1) / per).or_default() += 1;
+            }
+            counts.into_values().max().unwrap_or(0)
+        };
+        let all = || mix.picks.iter().map(|p| p.track);
+        assert!(
+            most(&mut all(), 10) <= 2 * params.max_per_album,
+            "known albums may give up to twice the cap"
+        );
+        assert!(
+            most(&mut all(), 20) <= 7,
+            "the artist cap is not loosened for this"
+        );
+        assert!(
+            most(&mut unheard.iter().copied(), 10) <= params.max_per_album,
+            "unheard music keeps the normal cap"
+        );
+    }
+}
+
+#[test]
+fn tracks_that_fit_several_mixes_equally_are_shared_out() {
+    // Everything is tagged with one genre, so the clusters are groups of
+    // artists and every unplayed album is exactly as close to each of them.
+    let mut tracks = Vec::new();
+    for id in 1..=600u32 {
+        let album = (id - 1) / 10;
+        tracks.push(Track {
+            id,
+            artist: album / 2,
+            album,
+            genres: [1, 0, 0],
+            year: 1990,
+            duration_s: 240,
+            added: 0,
+            hidden: false,
+        });
+    }
+    let lib = Library::new(tracks);
+    let mut rng = Rng::new(22);
+    let events: Vec<Event> = (0..2_000u32)
+        .map(|i| {
+            let mut e = Event::play(
+                1 + rng.below(120) as u32,
+                NOW - (2 + i / 12) * DAY,
+                240,
+                240,
+                Kind::Finished,
+            );
+            e.context = Context::Album;
+            e
+        })
+        .collect();
+    let daily = run(&lib, events, None, TODAY);
+    assert!(daily.mixes.len() >= 3);
+    for mix in &daily.mixes {
+        let unheard = mix.picks.iter().filter(|p| p.pool == Pool::Unheard).count();
+        assert!(
+            unheard >= 8,
+            "slot {}: only {unheard} unheard tracks",
+            mix.slot
+        );
+        assert_eq!(mix.picks.len(), 50, "slot {}", mix.slot);
+    }
+    let tracks = all_tracks(&daily.mixes);
+    assert_eq!(
+        tracks.iter().collect::<HashSet<_>>().len(),
+        tracks.len(),
+        "still no track in two mixes"
     );
 }
 

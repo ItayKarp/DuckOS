@@ -1,2 +1,4 @@
 /target
 /dacos-screenshot-*.png
+# Personal listening history and anything derived from it stays out of the repository.
+/data/

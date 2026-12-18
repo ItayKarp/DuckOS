@@ -19,7 +19,9 @@
 //!   4..8    time           u32  Unix seconds (UTC) when the play started / the action happened
 //!   8..10   listened_s     u16  seconds actually heard, saturating
 //!   10..12  duration_s     u16  track duration in seconds, saturating
-//!   12      kind           u8   how the play ended, or which feedback action
+//!   12      kind           u8   how the play ended (0x00 finished, 0x01 skipped, 0x02 replaced,
+//!                               0x03 stopped, 0x04 failed, 0x05 scrobbled), or which
+//!                               feedback action (0x10 and up)
 //!   13      context        u8   low nibble: context kind; high nibble: experiment variant (0 = none)
 //!   14      env            u8   bits 0-1 output route · bits 2-3 daypart · bit 4 weekend
 //!                               bit 5 clock untrusted · bit 6 imported · bit 7 user started
@@ -64,6 +66,10 @@ pub enum Kind {
     Stopped,
     /// Decode or I/O error.
     Failed,
+    /// Heard, according to a scrobble imported from another service. It says
+    /// the track was wanted. It says nothing about whether it would have been
+    /// finished, because skipped plays are never scrobbled.
+    Scrobbled,
     Like,
     Unlike,
     HideTrack,
@@ -94,6 +100,7 @@ impl Kind {
             Kind::Replaced => 0x02,
             Kind::Stopped => 0x03,
             Kind::Failed => 0x04,
+            Kind::Scrobbled => 0x05,
             Kind::Like => 0x10,
             Kind::Unlike => 0x11,
             Kind::HideTrack => 0x12,
@@ -116,6 +123,7 @@ impl Kind {
             0x02 => Kind::Replaced,
             0x03 => Kind::Stopped,
             0x04 => Kind::Failed,
+            0x05 => Kind::Scrobbled,
             0x10 => Kind::Like,
             0x11 => Kind::Unlike,
             0x12 => Kind::HideTrack,
@@ -655,6 +663,8 @@ mod tests {
     #[test]
     fn unknown_values_are_preserved_not_rejected() {
         assert_eq!(Kind::from_u8(0x7f), Kind::Unknown(0x7f));
+        assert_eq!(Kind::from_u8(0x05), Kind::Scrobbled);
+        assert!(Kind::Scrobbled.is_play());
         assert!(Kind::from_u8(0x0e).is_play());
         assert!(!Kind::Like.is_play());
         assert_eq!(Context::from_u8(13), Context::Unknown(13));

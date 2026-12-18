@@ -94,7 +94,7 @@ subject      u32   track id (stable: assigned once by the library, never reused)
 time         u32   Unix seconds (UTC) when the play started
 listened_s   u16   seconds actually heard
 duration_s   u16   track duration in seconds
-kind         u8    how the play ended: finished | skipped | replaced | stopped | failed
+kind         u8    how the play ended: finished | skipped | replaced | stopped | failed | scrobbled
                    or the feedback action: like | hide | not-for-mix | discover-save | …
 context      u8    low 4 bits: mix | album | artist | search | shuffle-all | playlist |
                    discover | radio | folder | queue; high 4 bits: experiment variant (0 = none)
@@ -105,6 +105,7 @@ context_id   u8    mix slot, playlist number, …
 
 - **Seconds, not a fraction.** The skip rules need "under 2 s" and "under 30 s", and storing the duration beside the listened time keeps the record meaningful after a track leaves the library.
 - **"Replaced" is its own ending:** the user started something else. It is weaker evidence than pressing next.
+- **"Scrobbled" is its own ending,** used only for history imported from Last.fm and ListenBrainz. A scrobble exists because the track was heard; a skipped play would not have been scrobbled. So it counts towards activation and never towards valuation (§3.3).
 - **"User started"** separates a track the user picked from one that auto-advanced, which is what the intent multiplier needs.
 - **Derived at scan time, not stored:** sessions, skip streaks, and what happened next.
 - **Compatibility:** unknown kinds and contexts are preserved, never rejected. A later version may append fields; readers take the record size from the header. A partial record left by a power cut is cut off when the log is next opened.
@@ -187,6 +188,8 @@ completed      r ≥ 0.8 or L ≥ 240 s                → positive, weight 1.0
 partial        0.3 ≤ r < 0.8                        → positive, weight 0.3
 early skip     r < 0.3 and L < 30 s                 → negative, weight c(e)
 session end    stop/pause with nothing after it     → ignored (censored, not a skip)
+scrobble       imported, listening time unknown     → positive for activation only, weight 1.0;
+                                                      says nothing about finishing (§3.3)
 
 intent multiplier on positives:   manual pick / album / search   1.0
                                   auto-advance inside a mix      0.5
@@ -220,6 +223,8 @@ hide     excluded everywhere
 ```
 
 A never-played track with no artist or album history takes its prior from the similarity-weighted mean `q` of its audio neighbours that have at least 3 exposures.
+
+**Only plays that could have been skipped count here.** Scrobbles are left out of `α`: counting them as "finished" made valuation overconfident in replay (it predicted 97% where 86% was observed), because nothing in a scrobble log could ever contradict it. A track known only from scrobbles keeps its prior.
 
 ### 3.4 How the scores are used
 
@@ -291,7 +296,9 @@ for each cluster c, largest activation mass first:
 ```
 
 - **Kernel density instead of centroid distance** follows the real shape of the taste and stops the same "average" tracks winning daily.
-- **A candidate must resemble at least one seed** (similarity to its closest seed ≥ 0.2 on tag similarity). Unrelated music is never used as padding: if a taste is thin, the artist and album caps are loosened once (doubled), and after that the mix is simply shorter.
+- **A candidate must resemble at least one seed** (similarity to its closest seed ≥ 0.2 on tag similarity). Unrelated music is never used as padding.
+- **A pool that cannot fill its quota is made up from known music first.** The shortfall is filled from the Familiar, Filler and Rediscover pools under the normal caps, then with twice as many tracks allowed per album (the artist cap stays). Only what is still missing comes from Unheard beyond its quota. For a thin taste the artist cap is doubled too, as a last resort, and after that the mix is simply shorter.
+- **Tracks that fit several clusters equally well are shared out between them** by track id. With tag-only similarity such ties are common: where everything is tagged "Rock", an unplayed album is exactly as close to every rock cluster, and giving them all to one cluster left the other mixes with nothing unheard.
 - **Heard and unheard tracks are shortlisted separately** (1,500 each). One shared shortlist fills with the tracks nearest the seeds, which are the ones already played, and starves the Unheard pool in a large library.
 - **Date-seeded Gumbel noise** gives daily variety while staying reproducible: every random draw uses a generator seeded by `hash(date, slot, track)`, so regenerating after a reboot gives the identical mix.
 - **Calibration** (Steck's re-ranking) keeps sub-styles in proportion to how much of each you play.
@@ -470,6 +477,8 @@ Assumptions: 100–200 M scalar int8 multiply-adds per second and 10 MB/s sequen
 
 ## 7. Evaluation
 
+> **Implementation status (2026-12-18).** `dacos-sync` has `library-from-history`, `import`, `replay` and `report`. They are tested end to end on synthetic exports in all four formats. **They have not been run on a real export**, and the Last.fm, ListenBrainz and Music.app parsers follow those formats as documented, not as checked against real files. §7.5 has the commands and what the first synthetic replay showed.
+
 ### 7.1 Importing history (`dacos-sync import`)
 
 | Source | Gives | Limits |
@@ -479,6 +488,15 @@ Assumptions: 100–200 M scalar int8 multiply-adds per second and 10 MB/s sequen
 | Music.app library | Play count, skip count, last played | Aggregates; one pseudo-event at "last played" |
 
 Map to local files by ISRC and MBID, then normalised artist + title with duration within ±3 s, then fuzzy match. Unmatched events become "ghost" plays that still feed artist-level activation and are ground truth for Discover. **Report the match rate; below about 60% replay means little.**
+
+As built:
+
+- **Matching order:** identifier (ISRC or MusicBrainz recording id) → exact normalised artist + title → loose (edition notes such as "Remastered 2011" and "feat. X" dropped, leading "The" ignored) → fuzzy (same artist, title within a few typos). Several candidates are settled by album, then length, then lowest id.
+- **Spotify has no ISRC in its export**, so Spotify plays match by name only. Looking ISRCs up needs the Web API and is not built.
+- **What each source can say.** Spotify: listening time, why a stream ended, shuffle, and whether you picked the track. Last.fm and ListenBrainz: only that a track was heard, so each scrobble is imported as heard through. Music.app: totals only; each count becomes one play at its last date, or with `--spread-play-counts` that many plays spaced evenly since the track was added (which invents timestamps).
+- **Ghosts** are written to a separate file (`--ghosts`), not to the event log, which can only refer to library tracks. They are not yet fed into artist-level activation.
+- **No music files yet?** `library-from-history` builds a stand-in library from the plays themselves, so replay can run on real listening today. It contains only what was played (nothing owned-but-unheard), and has genre tags only where Music.app supplied them, so its mixes' themes are arbitrary.
+- **The library index** is a tab-separated file (`id, artist, album_artist, album, title, duration_s, year, genres, isrc, mb_recording, path`). The library scanner will write it; until then any tool can.
 
 ### 7.2 Offline replay: a regression test, not a taste test
 
@@ -507,6 +525,41 @@ for each week D in the last 12 months of history:
 4. Unheard-pool completion: is exploration finding music you finish?
 5. Mix stability and library coverage.
 6. Discover: save rate and acquired rate.
+
+### 7.5 Running it
+
+Keep exports and everything derived from them in `data/`, which git ignores.
+
+```bash
+# No music files yet: build a stand-in library from the history itself
+cargo run --release -p dacos-sync -- library-from-history --out data/library.tsv \
+    --spotify data/spotify --lastfm data/lastfm.csv --listenbrainz data/listenbrainz --apple-music data/Library.xml
+
+# Match history to the library and write an event log
+cargo run --release -p dacos-sync -- import --library data/library.tsv --out data/history.log \
+    --ghosts data/ghosts.tsv --utc-offset 2 --spotify data/spotify
+
+# Replay the last year, weekly, and keep the numbers
+cargo run --release -p dacos-sync -- replay --library data/library.tsv --events data/history.log --json data/replay.json
+
+# Skip rates and listening time from any event log (later: the player's own)
+cargo run --release -p dacos-sync -- report --events data/history.log
+```
+
+`replay` prints three tables: how well the mixes and four baselines (activation only, most recent, top played, random) predicted the following week at track and artist level; how well valuation predicted whether played tracks were finished; and the mixes' own structure (pool shares, diversity, slot stability, library coverage).
+
+**What the first synthetic replay showed, and what was changed.** The listener was invented (three genres, four known artists in each, a small set of favourites replayed for 300 days), so the numbers mean nothing about real listening. It still exposed two things about the engine.
+
+| Observation | Cause | What was done | Result on the same replay |
+|---|---|---|---|
+| Valuation predicted worse than always guessing the average finish rate (log-loss 0.585 against 0.399). It said 97% where 86% was observed. | Scrobbles from Last.fm and ListenBrainz contain no skips, so they counted as "finished" evidence that nothing could contradict. | Scrobbles got their own play ending. They count for activation and not for valuation, and replay no longer scores valuation against them. | Log-loss 0.539 against 0.514. The bias is gone: predictions now spread from 55% to 86% around an observed 77–80%. It still does not beat the constant, and here it cannot: the invented listener finishes every track at the same 80% rate, so there is nothing per-track to learn. |
+| Pools came out 39% familiar / 4% rediscover / 46% unheard / 12% filler, against a 55 / 20 / 25 target. | First reading: two tracks per album could not fill the Familiar quota. That was only part of it. | A shortfall is now made up from known music first, with twice as many tracks allowed per album, before Unheard goes past its quota. | **Unchanged**, because for this listener the limit is the artist cap: four known artists at seven tracks each is 28 known tracks in a mix of 50, whatever the album cap. A test with more known artists confirms the new order does fill the Familiar quota there. |
+
+Whether 46% unheard is a fault is a product question, not a bug: a listener who knows four artists in a taste gets a mix that is half other artists of that taste. Real history will show how often that happens. The artist cap (`artist_cap_share`, 15%) is the setting that governs it.
+
+A third change came out of writing the tests for these: tracks equally close to several clusters are now shared out between them (§4.2).
+
+Recall for the mixes was well above random (38% against 14%) and well below ranking by activation alone (77%). For a listener who replays a few favourites that is expected: the mixes spend much of their length on music not heard before, which replay cannot credit (§7.2).
 
 ---
 
@@ -556,15 +609,15 @@ for each week D in the last 12 months of history:
 
 ## 10. What v0 does and does not implement
 
-Built and tested in `crates/dacos-rec` (58 unit and end-to-end tests on synthetic libraries):
+Built and tested in `crates/dacos-rec` (62 unit and end-to-end tests on synthetic libraries):
 
 | Part | State in v0 |
 |---|---|
-| Event rewards (§3.1) | Implemented, including flick, streak, "replaced", shuffle and imported weights. The classifier streams the log with a five-play window. |
+| Event rewards (§3.1) | Implemented, including flick, streak, "replaced", shuffle and imported weights, and scrobbles as activation-only evidence. The classifier streams the log with a five-play window. |
 | Activation and valuation (§3.2–3.4) | Implemented. The intent multiplier applies to both. |
 | Similarity (§2.4) | Tag-only: same album 1.0, same artist 0.8, shared genre 0.3, same decade 0.1. Albums: 0.6 genre cosine + 0.3 same artist + 0.1 closeness in years. |
 | Clustering (§4.1) | Implemented with the separation criterion, the 8% mass rule, slot matching by permutation, daily re-assignment with hysteresis, weekly re-clustering, and early re-clustering when 25% of activation is in unseen albums. |
-| Mix building (§4.2) | Three pools with quotas, the 15% Unheard floor, Thompson sampling, date-seeded Gumbel noise, diversity penalty, artist/album caps, the recent-overlap cap, the valuation gate, satiation, "not for this mix", hide. |
+| Mix building (§4.2) | Three pools with quotas, the 15% Unheard floor, Thompson sampling, date-seeded Gumbel noise, diversity penalty, artist/album caps, shortfalls made up from known music first, ties shared between clusters, the recent-overlap cap, the valuation gate, satiation, "not for this mix", hide. |
 | Sequencing (§4.3) | Anchors, even spread of Unheard, artist spacing. No tempo, energy or key. |
 | Cold start (§4.6) | Library Mixes below 30 positive plays. The switch to personal mixes is all at once, not cluster by cluster. |
 | Reasons (§4.5) | Stored per pick: Familiar, Rediscover (last played), Unheard from a known artist, Unheard close to a seed, Fits. |

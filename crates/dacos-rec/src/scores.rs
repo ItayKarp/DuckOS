@@ -69,7 +69,8 @@ pub struct TrackScore {
     pub act: f32,
     /// The part of `act` that came from plays the user chose themselves.
     pub act_intent: f32,
-    /// Decayed positive evidence.
+    /// Decayed evidence that the track gets finished. Scrobbles add nothing
+    /// here: they show a track was wanted, not that it is never skipped.
     pub pos: f32,
     /// Decayed negative evidence.
     pub neg: f32,
@@ -336,7 +337,9 @@ fn apply(
             if reward.intentional {
                 t.act_intent += a;
             }
-            t.pos += w * evidence_decay;
+            if reward.judged {
+                t.pos += w * evidence_decay;
+            }
             *positive_plays += 1;
         }
         Outcome::Negative(c) => t.neg += c * evidence_decay,
@@ -444,6 +447,37 @@ mod tests {
         assert!(same_album < same_artist, "{same_album} < {same_artist}");
         assert!(same_artist < other_artist, "{same_artist} < {other_artist}");
         assert!(other_artist < 0.7, "the global rate dropped too");
+    }
+
+    #[test]
+    fn scrobbles_raise_activation_but_not_valuation() {
+        let scrobble = |track, days_ago: u32| {
+            let mut e = Event::play(track, NOW - days_ago * D, 240, 240, Kind::Scrobbled);
+            e.imported = true;
+            e
+        };
+        // Track 1 was scrobbled forty times; nothing is known about skips.
+        let s = scores((1..=40).map(|d| scrobble(1, d * 3)).collect());
+        let l = lib();
+        assert!(s.tracks[0].act > 1.0, "it was clearly wanted");
+        assert_eq!(s.tracks[0].exposures, 40, "and it is not \"unheard\"");
+        assert_eq!(s.positive_plays, 40);
+        assert_eq!(s.tracks[0].pos, 0.0);
+        assert!(
+            (s.q(&l, 0) - 0.7).abs() < 1e-5,
+            "valuation stays at the base rate: {}",
+            s.q(&l, 0)
+        );
+
+        // With real plays beside the scrobbles, only the real plays move it.
+        let mut events: Vec<Event> = (1..=40).map(|d| scrobble(1, d * 3)).collect();
+        events.extend((1..=10).map(|d| skip(1, d * 2)));
+        let s = scores(events);
+        assert!(
+            s.q(&l, 0) < 0.3,
+            "ten skips and no observed finishes: {}",
+            s.q(&l, 0)
+        );
     }
 
     #[test]

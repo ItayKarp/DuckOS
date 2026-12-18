@@ -28,6 +28,10 @@ pub struct Reward {
     /// recommender caused (auto-advance inside a mix, radio or shuffle) are not
     /// intentional and must not inflate their own cluster.
     pub intentional: bool,
+    /// The play says something about whether the track gets finished. False
+    /// for scrobbles: a scrobble exists only because the track was heard, so
+    /// it cannot count as evidence that the track is not skipped.
+    pub judged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -91,6 +95,10 @@ enum Base {
 fn base(e: &Event, p: &RewardParams) -> Base {
     if !e.kind.is_play() || matches!(e.kind, Kind::Failed | Kind::Unknown(_)) {
         return Base::Neutral;
+    }
+    if e.kind == Kind::Scrobbled {
+        // Heard, by definition; how much of it is not recorded.
+        return Base::Complete;
     }
     let r = e.fraction();
     if e.listened_s >= p.complete_secs || (e.duration_s > 0 && r >= p.complete_fraction) {
@@ -205,6 +213,7 @@ impl Classifier {
         Reward {
             outcome,
             intentional,
+            judged: e.kind != Kind::Scrobbled,
         }
     }
 
@@ -308,6 +317,18 @@ mod tests {
             one(play(0, 10, 240, Kind::Unknown(9))).outcome,
             Outcome::Neutral
         );
+    }
+
+    #[test]
+    fn a_scrobble_is_heard_but_says_nothing_about_finishing() {
+        // Scrobbles carry no listening time; even with none recorded they count as heard.
+        let mut e = play(0, 0, 0, Kind::Scrobbled);
+        e.imported = true;
+        let r = one(e);
+        assert_eq!(r.outcome, Outcome::Positive(0.5));
+        assert!(!r.judged);
+        assert!(one(play(0, 240, 240, Kind::Finished)).judged);
+        assert!(one(play(0, 10, 240, Kind::Skipped)).judged);
     }
 
     #[test]

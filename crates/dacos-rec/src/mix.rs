@@ -258,18 +258,14 @@ pub fn build_mixes<S: Similarity>(
         };
         n
     ];
+    let mut options: Vec<Assigned> = Vec::with_capacity(clusters.len());
     for ix in 0..n {
         if hidden[ix] {
             continue;
         }
         // A track on a clustered album stays with its album.
         let home = album_cluster[lib.album_of(ix)];
-        let mut best = Assigned {
-            cluster: NO_CLUSTER,
-            taste: 0.0,
-            best_seed: 0,
-            nearest: 0.0,
-        };
+        options.clear();
         for (c, cluster_seeds) in seeds.iter().enumerate() {
             if home != NO_CLUSTER && home as usize != c {
                 continue;
@@ -286,16 +282,18 @@ pub fn build_mixes<S: Similarity>(
                     top = (seed, term);
                 }
             }
-            if taste > best.taste {
-                best = Assigned {
+            if taste > 0.0 {
+                options.push(Assigned {
                     cluster: c as u8,
                     taste,
                     best_seed: top.0,
                     nearest,
-                };
+                });
             }
         }
-        assigned[ix] = best;
+        if let Some(choice) = choose_cluster(&options, lib.tracks()[ix].id) {
+            assigned[ix] = choice;
+        }
     }
 
     // 3–8. One mix per cluster.
@@ -328,6 +326,32 @@ pub fn build_mixes<S: Similarity>(
         .collect();
     mixes.sort_by_key(|m| m.slot);
     mixes
+}
+
+/// Tastes within this share of the best count as a tie.
+const TIE: f32 = 1e-3;
+
+/// The cluster a track fits best. Tracks that fit several clusters equally
+/// well are shared out between them by track id.
+///
+/// With tag-only similarity ties are common: in a library where everything is
+/// tagged "Rock", an unplayed rock album is exactly as close to every rock
+/// cluster. Giving all such tracks to one cluster would leave the other mixes
+/// with nothing unheard to draw on.
+fn choose_cluster(options: &[Assigned], track: TrackId) -> Option<Assigned> {
+    let best = options.iter().map(|a| a.taste).fold(0.0f32, f32::max);
+    let tied = || {
+        options
+            .iter()
+            .filter(move |a| a.taste >= best * (1.0 - TIE))
+    };
+    let count = tied().count();
+    if count == 0 {
+        return None;
+    }
+    tied()
+        .nth((rng::mix64(u64::from(track)) % count as u64) as usize)
+        .copied()
 }
 
 /// The top tracks of a cluster by activation, or a date-seeded sample when
@@ -492,23 +516,30 @@ fn build_one<S: Similarity>(
     sel.take(&mut cands, sim, Pool::Familiar, familiar);
     sel.take(&mut cands, sim, Pool::Rediscover, rediscover);
     sel.take(&mut cands, sim, Pool::Unheard, unheard);
-    const FILL_ORDER: [Pool; 4] = [
-        Pool::Familiar,
-        Pool::Filler,
-        Pool::Rediscover,
-        Pool::Unheard,
-    ];
-    for pool in FILL_ORDER {
-        let missing = params.size.saturating_sub(sel.order.len());
-        sel.take(&mut cands, sim, pool, missing);
-    }
-    if sel.order.len() < params.size {
-        // A thin taste (few albums): loosen the caps once rather than leave the
-        // mix short. It may still come out short; it is never padded with
-        // music that does not fit.
-        sel.artist_cap *= 2;
-        sel.album_cap *= 2;
-        for pool in FILL_ORDER {
+
+    // A pool that could not fill its quota leaves a shortfall. It is made up
+    // from music the listener already knows before any more unheard music is
+    // added: first under the normal caps, then with twice as many tracks
+    // allowed per album. Only what is still missing after that comes from the
+    // Unheard pool beyond its quota. (Found by replay: a listener whose
+    // favourites sat on a few albums got mixes that were almost half unheard,
+    // because two tracks per album could not fill the Familiar quota.)
+    //
+    // As a last resort for a thin taste, the artist cap is doubled too. The
+    // mix may still come out short. It is never padded with music that does
+    // not fit the taste.
+    const HEARD: [Pool; 3] = [Pool::Familiar, Pool::Filler, Pool::Rediscover];
+    const UNHEARD: [Pool; 1] = [Pool::Unheard];
+    let (artist_cap, album_cap) = (sel.artist_cap, sel.album_cap);
+    for (pools, caps) in [
+        (&HEARD[..], (artist_cap, album_cap)),
+        (&HEARD[..], (artist_cap, album_cap * 2)),
+        (&UNHEARD[..], (artist_cap, album_cap)),
+        (&HEARD[..], (artist_cap * 2, album_cap * 2)),
+        (&UNHEARD[..], (artist_cap * 2, album_cap * 2)),
+    ] {
+        (sel.artist_cap, sel.album_cap) = caps;
+        for &pool in pools {
             let missing = params.size.saturating_sub(sel.order.len());
             sel.take(&mut cands, sim, pool, missing);
         }
