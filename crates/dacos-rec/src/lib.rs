@@ -1,0 +1,67 @@
+//! The DACOS recommender, v0: tags and listening history only.
+//!
+//! Pure Rust with no OS dependencies beyond `std`, so the identical code runs
+//! on the player and in the Mac replay harness. The design, with the reasons
+//! behind every rule, is in `docs/recommendation-engine.md`.
+//!
+//! The daily job is three steps:
+//!
+//! ```text
+//! event log ──► Scores::compute ──► build_daily ──► mixes + cluster state
+//!               (activation,        (album clusters,
+//!                valuation)          three-pool mixes)
+//! ```
+//!
+//! ```
+//! use dacos_events::{Context, Event, Kind};
+//! use dacos_rec::{build_daily, DailyParams, Library, MetadataSimilarity, ScoreParams, Scores, Track};
+//!
+//! // Four albums by four artists in two genres.
+//! let tracks: Vec<Track> = (0..40u32)
+//!     .map(|i| Track {
+//!         id: i + 1,
+//!         artist: i / 10,
+//!         album: i / 10,
+//!         genres: [1 + (i / 20) as u16, 0, 0],
+//!         year: 1990 + (i / 10) as u16,
+//!         duration_s: 240,
+//!         added: 0,
+//!         hidden: false,
+//!     })
+//!     .collect();
+//! let lib = Library::new(tracks);
+//!
+//! let now = 1_800_000_000;
+//! let mut play = Event::play(1, now - 86_400 * 3, 240, 240, Kind::Finished);
+//! play.context = Context::Album;
+//!
+//! let scores = Scores::compute(&lib, [play], now, &ScoreParams::default());
+//! let sim = MetadataSimilarity::new(&lib);
+//! let today = build_daily(&lib, &scores, &sim, None, &[], now / 86_400, &DailyParams::default());
+//!
+//! // One play is not a history yet, so these are "Library Mixes".
+//! assert!(today.state.cold);
+//! assert!(!today.mixes.is_empty());
+//! ```
+//!
+//! Not in v0 (see the roadmap in the design doc): audio similarity and
+//! style-based mix names, calibration on sub-styles, tempo/energy/key
+//! sequencing, co-play, the per-track weekly exposure cap, the "listening
+//! days" fallback for an untrusted clock, and discovery.
+
+pub mod cluster;
+pub mod daily;
+pub mod library;
+pub mod mix;
+pub mod reward;
+pub mod rng;
+pub mod scores;
+pub mod similarity;
+
+pub use cluster::{ClusterParams, ClusterState, Slot};
+pub use daily::{Daily, DailyParams, build_daily};
+pub use library::{Album, AlbumId, ArtistId, GenreId, Library, Track, TrackId};
+pub use mix::{Mix, MixParams, Pick, Pool, Reason};
+pub use reward::{Outcome, Reward, RewardParams};
+pub use scores::{ScoreParams, Scores, TrackScore};
+pub use similarity::{MetadataSimilarity, Similarity};

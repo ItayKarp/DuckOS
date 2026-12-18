@@ -1,0 +1,556 @@
+# DACOS: Software Architecture
+
+Draft v0.2 · 2026-12-18 · Part of the [DACOS PRD](PRD.md)
+
+> **What changed in v0.2.** The target is now the TempoTec Variations V1 ([hardware](hardware.md)): 1 GHz MIPS, 64 MB RAM, no GPU, a 240×320 LCD. GPUI, the e-ink pipeline, the four-process layout, `tokio`, whole-track RAM buffering and the custom A/B boot chain are gone. The v0.1 architecture is kept in [archive/v0.1-custom-hardware](archive/v0.1-custom-hardware/software-architecture.md).
+
+> **Numbers on this page are estimates** unless a source is named. None was measured for DACOS on this device. The first spikes in [PRD §8.1](PRD.md#81-first-spikes) replace them with measurements.
+
+**In one line:** the stock vendor Linux 4.4.94 kernel and its driver modules stay; above them runs one Rust multi-call binary, `dacos`, as two long-lived processes (audio, and UI + core) plus a short daily recommender job, in about 30 MB. The UI is Slint's software renderer on the framebuffer with a small compositor DACOS owns. A Rust companion on the Mac, `dacos-sync`, does the heavy analysis.
+
+---
+
+## 1. Principles
+
+1. **Audio is sacred.** The audio engine is its own process at real-time priority with pre-allocated, locked buffers. It never waits on the UI, the library scan or the network, and it handles transport and volume keys itself.
+2. **Never write what you cannot restore.** Only the `kernel` and `rootfs` partitions are ever written, only through the stock update path, and the root filesystem long before the kernel (§3).
+3. **Do nothing when nothing changes.** Event-driven everywhere. The frame loop stops completely when nothing moves; decoding happens in bursts.
+4. **Bit-perfect by default.** Any processing of the signal is opt-in and shown on screen.
+5. **Rust everywhere we write code.** C stays where it already exists and works (kernel, vendor modules, Bluetooth and Wi-Fi daemons, codec libraries); §15 lists each case.
+6. **Small.** Memory is the governing constraint: one binary, two processes, bounded buffers, radios off by default.
+7. **Offline-first.** Everything except discovery refresh and time sync works with no network.
+8. **The Mac does the heavy lifting.** Anything that needs neural inference, the whole-library neighbour graph or many network calls runs in the companion, not on the player.
+
+---
+
+## 2. OS base: stock kernel, Rust on top
+
+| Option | What it means | Pros | Cons | Verdict |
+|---|---|---|---|---|
+| **A. Stock vendor kernel 4.4.94 + its `.ko` drivers + Rust userspace** | Replace only what runs above the kernel | Display, touch, keys, ALSA, PMIC, fuel gauge and radios already work through standard interfaces (`/dev/fb0`, evdev, ALSA card 0, sysfs). Every existing V1 custom firmware works this way. | 2017-era kernel; closed modules whose behaviour is learned by observation; glibc 2.22 ABI wherever a stock library is reused; no zram; no UAC2 feedback endpoint | **Chosen** |
+| B. Mainline kernel (HiBy R1 7.3 port, or the one-tester 7.4 tree) | New kernel + device tree for the V1 | Modern kernel, zram, proper UAC2 gadget, suspend numbers measured on the R1 | The V1 needs new work for the 8080-bus panel and the dual-DAC path; evidence is one tester; a bad kernel boot-loops until recovered by key combination | Optional, late (stage 6) |
+| C. Rockbox (native X1600 port exists for the R1) | Single-address-space C firmware | Mature player, good driver reference | No process model, no Bluetooth or Wi-Fi; none of DACOS maps onto it | Reference only |
+| D. A Rust kernel or bare-metal firmware | Everything in Rust | Pure Rust | Every driver from scratch on an undocumented board | Rejected |
+
+Option A still gives a Rust OS in the sense that matters for this project: Linux and the vendor modules supply the drivers, and everything above them is ours.
+
+**Development order:** first run from the microSD under the stock init (a hook replaces `hiby_player.sh`; if DACOS exits within 15 s, the stock player starts). Much later, ship DACOS's own squashfs root filesystem with a Rust PID 1 as an ordinary `v1.upt`.
+
+---
+
+## 3. Flashing, recovery and the rules that never bend
+
+**How the stock update works.** The stock player finds `v1.upt` on the card, writes `ota:kernel2` into the `ota` partition and reboots. A separate recovery OS (in `kernel2` + the recovery rootfs) verifies the file's MD5 chain, writes only `kernel` and `rootfs`, then sets the flag back. The update file never contains the bootloader, the recovery OS or `userdata`, and the slot pointer is written last, so an interrupted flash leaves recovery intact.
+
+**`v1.upt` format (2025 device):** an ISO 9660 image holding `xImage` and `rootfs.squashfs` (lzo), split into MD5-chained 512 KiB chunks. **No signature, MD5 only.** From firmware 1.3 the recovery also requires an `ota_compatibility.in` file reading `tempotec_v1_x1600_auto`.
+
+**Rules**
+
+1. DACOS writes **only `kernel` (mtd1) and `rootfs` (mtd2)**, and only by placing a `.upt` on the card. It never writes `uboot`, `kernel2`, the recovery rootfs or the `ota` flag by hand.
+2. **Before the first write:** enable root ADB, dump all seven partitions with hashes, and keep the dumps off the device.
+3. **Keep a rescue package the unit's own recovery accepts.** TempoTec's page only offers firmware 1.2; a unit whose recovery is 1.3 refuses it. Build the rescue `.upt` from the unit's own dump.
+4. **Rehearse recovery first.** Do one deliberate stock reflash with Power + Volume Up before changing anything.
+5. **Root filesystem long before kernel.** No bootloader fallback counter was found; a kernel that panics boot-loops until recovered by key combination.
+6. **Do not count on the USB boot ROM.** It is unverified on the V1 and its tool has no macOS build ([Hardware §6](hardware.md#6-recovery-options-weakest-last)).
+
+For a long time the only flash write the project needs is installing the run-from-microSD hook into `rootfs`.
+
+**Access during development:** root ADB over USB (the "About" tap test mode, or renaming `T90adb` to `S90adb` in a repacked rootfs).
+
+---
+
+## 4. Toolchain
+
+| Item | Choice | Why |
+|---|---|---|
+| Target | **`mipsel-unknown-linux-gnu`** (MIPS32r2, hard-float, glibc) | Rust's built-in `mipsel-unknown-linux-musl` is soft-float. On the same SoC the HiBy R1 project measured MP3 decoding at **16.5× real time hard-float vs 1.9× soft-float**. |
+| Compiler | Pinned nightly + `-Zbuild-std=std,panic_abort` | All MIPS targets are Tier 3: no prebuilt `std`, no upstream testing |
+| C library | Stock glibc 2.22 while running under the stock rootfs; DACOS's own newer glibc once it ships its own rootfs | Rust documents its floor for this target as kernel 4.4 / glibc 2.23, so the stock system sits at the edge |
+| Linker / sysroot | A `mipsel-linux-gnu` GCC toolchain in a Linux container | Kernel and rootfs builds need a case-sensitive filesystem; Rust binaries are built with plain `cargo` and copied in |
+| Profile | `panic = "abort"`, LTO, `codegen-units = 1`; `opt-level = "s"` by default, `3` for decoder, DSP, renderer and dot-product hot paths | Size and speed where each matters |
+
+**Known friction**
+
+- **No 64-bit atomics** on 32-bit MIPS. Crates using `AtomicU64` need `portable-atomic`.
+- **LLVM's MIPS backend had no maintainer** as of a 2024 review. Pin the toolchain and keep an on-device test suite; a miscompilation can arrive in any nightly.
+- **No SIMD.** All DSP and dot products are scalar.
+- **Unconfirmed on this target:** `symphonia`, bundled `rusqlite`, `alsa`, `rustls`, Slint. `ring` 0.17.7 is reported to compile for `mipsel`. Spike 2 compile-checks all of them before any design is trusted.
+
+---
+
+## 5. Layered architecture
+
+```mermaid
+flowchart TB
+    subgraph MAC["Mac companion: dacos-sync (Rust)"]
+        AN["analyze<br/>embeddings + DSP features"]
+        DI["discover<br/>ListenBrainz / MusicBrainz"]
+        IM["import · replay · report"]
+    end
+    SDC[("microSD<br/>music · /.dacos/ sidecars · event log")]
+    MAC <-->|USB mass storage| SDC
+
+    subgraph DEV["Player: one binary (dacos)"]
+        subgraph SHELL["dacos shell (process)"]
+            UI["Slint screens + view models"]
+            COMP["Platform glue + RGB565 compositor"]
+            CORE["Library · settings · scheduler · net/bt control"]
+        end
+        AUD["dacos audiod (process)<br/>decode · output · volume · transport keys"]
+        REC["dacos rec (short-lived job)<br/>daily mixes · weekly discover pick"]
+        INIT["dacos init (PID 1, stage 5 onward)"]
+    end
+
+    subgraph SYS["Existing components (C)"]
+        BLUEZ["BlueZ + BlueALSA<br/>(only when BT is on)"]
+        WPA["wpa_supplicant<br/>(only when Wi-Fi is on)"]
+        BB["BusyBox init + stock module scripts<br/>(until stage 5)"]
+    end
+
+    subgraph KER["Stock Linux 4.4.94 + vendor modules"]
+        FB["/dev/fb0 (ST7789)"]
+        EV["evdev (touch, keys)"]
+        ALSA["ALSA card 0 (2× CS43131)"]
+        NET["cywdhd Wi-Fi · BT UART"]
+    end
+
+    UI --> COMP --> FB
+    EV --> COMP
+    EV --> AUD
+    SHELL <-->|dacos-ipc| AUD
+    SHELL -->|spawns| REC
+    REC --> SDC
+    AUD --> SDC
+    AUD --> ALSA
+    AUD --> BLUEZ
+    CORE <-->|D-Bus| BLUEZ
+    CORE --> WPA
+    BLUEZ --> NET
+    WPA --> NET
+```
+
+---
+
+## 6. Processes and memory
+
+One multi-call binary whose applets share text pages (four separately linked Rust binaries would each duplicate `std` and allocator overhead).
+
+| Applet | Lifetime | Role | Scheduling | If it crashes |
+|---|---|---|---|---|
+| `dacos audiod` | Long-lived | Decode, buffering, ALSA output, DAC volume, output selection, transport and volume keys, play-event logging | `SCHED_FIFO`, `mlockall`, no allocation in the hot path | It should not: re-opening the audio device may fail until reboot (8 MiB contiguous buffer quirk). Written to not need restarting. |
+| `dacos shell` | Long-lived | UI, library scanner and DB, art cache, settings, job scheduler, Wi-Fi/BT control. Threads, not processes. | Normal | Restarts; **audio keeps playing** |
+| `dacos rec` | Seconds, daily | Activation/valuation, clustering, mix building, weekly discover pick | `nice 19` | Yesterday's mixes stay; retried later |
+| `dacos init` | PID 1, from stage 5 | Mount, load vendor modules, start and supervise, ordered shutdown | Normal | — |
+
+**Why two long-lived processes.** Playback has to survive a UI crash, so audio cannot share a process with the UI. Going finer costs RAM for no benefit. The recommender is a child process so that its memory returns to the system when it exits.
+
+**Memory budget (planning figures, unmeasured)**
+
+Reference points from other people's measurements: about 27 MB free on the V1 with the stock player idle; Sonix runs its whole LVGL player on the V1 in 15–18 MB; a sibling device had about 13 MB available with Wi-Fi on.
+
+| Consumer | Planning figure |
+|---|---|
+| `audiod`: compressed read-ahead ring | 4–8 MB (shrinks when radios are on) |
+| `audiod`: PCM ring, code, heap | 3–5 MB (2 s of 24/192 in 32-bit words ≈ 3 MB) |
+| `shell`: frame buffers, caches, atlases, code | 4–8 MB |
+| SQLite page cache | 1–2 MB (capped with `PRAGMA cache_size`, no `mmap`) |
+| `rec` (transient) | 2–2.5 MB |
+| **DACOS total** | **about 30 MB** |
+| Bluetooth / Wi-Fi daemons, only when on | 8–10 MB more |
+
+The stock kernel has no swap or zram; do not assume either.
+
+---
+
+## 7. IPC
+
+- **`dacos-ipc` crate:** one Unix domain socket (`SOCK_SEQPACKET`) between `audiod` and `shell`, carrying `serde` enums encoded with `postcard`. Request/response plus published state topics. Both ends share the schema crate, so a mismatch fails at compile time.
+- **No async runtime.** Threads and blocking I/O.
+- **D-Bus (`zbus`, blocking API)** only at the boundary with BlueZ.
+- Audio samples never travel over IPC. `audiod` opens files itself.
+- `shell` talks to `rec` through files on the card (inputs are the event log and sidecars; output is the day's mix files).
+
+```rust
+// crates/dacos-ipc/src/lib.rs (sketch)
+#[derive(Serialize, Deserialize)]
+pub enum PlayerCommand {
+    PlayQueue { tracks: Vec<TrackId>, start: usize, context: PlayContext },
+    PlayMix { slot: MixSlot },
+    Toggle, Next, Previous, Seek { ms: i64 },
+    SetVolume { half_db: i16 }, SetOutput { output: Output },   // Output: SingleEnded | Balanced | Bluetooth
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Topic {
+    PlayerState(PlayerState),          // track, coarse position, format, output, bit-perfect flag
+    Battery(BatteryState), Network(NetState), Bluetooth(BtState),
+    LibraryChanged { generation: u64 },
+    MixesUpdated { day: Date },
+}
+```
+
+---
+
+## 8. Audio engine (`dacos audiod`)
+
+```mermaid
+flowchart LR
+    F["File on microSD"] --> RD["Reader thread<br/>bursts into a 4–8 MB ring<br/>of COMPRESSED data"]
+    RD --> DEC["Decoder thread<br/>symphonia (FLAC → integers,<br/>no float stage)"]
+    DEC --> PCM["Lock-free PCM ring<br/>0.5–2 s"]
+    PCM --> OUT["Output thread (SCHED_FIFO)<br/>large ALSA periods"]
+    OUT -->|bit-perfect| HW["ALSA hw: → 2× CS43131"]
+    OUT -->|PCM| BA["BlueALSA PCM (when BT is on)"]
+    VOL["Volume, mute, port select"] -.ALSA controls.-> HW
+    OUT --> LOG["Play events → event log"]
+```
+
+**Why not whole tracks in RAM.** 24-bit/192 kHz stereo in 32-bit words is 1.5 MB per second; a five-minute track would be about 460 MB decoded. The engine buffers *compressed* data instead.
+
+**Bit-perfect rules (unchanged from v0.1)**
+- Open the `hw:` device directly: no `plug`, `dmix` or `softvol`.
+- Request the source's exact sample rate. Never convert silently; if a format cannot be played natively, resample only after the user agrees and show **DSP active**.
+- Volume is set in the DAC's own registers through ALSA controls, ramped to avoid zipper noise, with a maximum-volume cap and a remembered level per output.
+- The **Bit-perfect** indicator is lit only when rate, format and gain are untouched. Bluetooth is never bit-perfect and the UI says so.
+
+**Gapless.** The next track's first packets are pre-read into the compressed ring (kilobytes). With matching formats, samples are written continuously. MP3/AAC encoder delay and padding are trimmed from LAME / iTunSMPB metadata.
+
+**Sample-rate changes:** soft-mute → drain → `hw_params` again (without closing the device) → unmute. Whether the vendor driver allows this without a re-open is spike 3.
+
+**Starting configuration:** output thread at `SCHED_FIFO` priority 80 with 300 ms of pre-roll, which is what Sonix uses on this device.
+
+**What is not known yet (spike 3)**
+- Which rates and formats `hw_params` accepts.
+- What codec set-up and port switching the stock `hiby_player` was doing, and whether audio works with it stopped. A native C player already plays gapless FLAC through ALSA on the V1, which is reassuring.
+- Clock selection: whatever the vendor driver does. DACOS has no control over it.
+
+**Decoding capacity.** No MIPS benchmark exists for `symphonia`. Planning estimate: 10–25% of the core for 24/192 FLAC, low single digits for CD FLAC. The decoder sits behind a trait so libFLAC or a fixed-point MP3 decoder can be swapped in through FFI if spike 4 disappoints.
+
+**Transport and volume keys** are read by `audiod` directly from evdev, so a busy or crashed shell never blocks them.
+
+**Event logging.** `audiod` appends one 16-byte record per play to the event log on the card ([Recommendations §2.2](recommendation-engine.md#22-event-log)). This is the first recommender code to exist and it runs from the first day DACOS plays music.
+
+**USB**
+- **File transfer:** USB mass storage of the microSD, which is what the stock system already exports. The card is unmounted locally while a computer has it.
+- **USB-DAC mode: deferred.** The standard UAC2 gadget only gained the feedback endpoint that macOS and Windows need around Linux 5.14; on 4.4 the only route is HiBy's closed `uac_sa` function.
+- **USB digital out** through `snd-usb-audio` (present in the stock kernel): a later, lower-risk addition.
+
+**ReplayGain / EQ:** as v0.1 (attenuation in the DAC; optional 64-bit biquad EQ with TPDF dither, off by default), both P2.
+
+---
+
+## 9. Bluetooth and Wi-Fi
+
+Both radios are **off by default** and their daemons run only while the radio is on, because of the memory cost (§6).
+
+**Bluetooth**
+- No Rust stack does A2DP (`bluer` is a binding that needs BlueZ; the embedded Rust stacks are BLE-only). The realistic stack is **BlueZ + BlueALSA** (A2DP only), controlled from Rust over D-Bus, with C codec libraries.
+- A community project runs exactly this on the HiBy R1 and negotiates LDAC → aptX HD → aptX → SBC; it calls itself experimental with occasional pairing problems.
+- The V1's stock Bluetooth stack is Broadcom's proprietary BSA, not BlueZ. Only `brcm_patchram_plus`, the firmware patch file and the UART attach procedure can be borrowed from stock.
+- **Codec expectations:** SBC is certain. LDAC transmit is possible with the open AOSP encoder (it has a fixed-point build); its CPU cost alongside decoding on this core is unmeasured. aptX works through `libfreeaptx` with an unresolved patent position that is tolerable only for a private build. HiBy's UAT, aptX Lossless/Adaptive and LC3 are gone.
+- **AVRCP** through BlueZ's media-player interface, mapped to `PlayerCommand`.
+- **Risk:** BlueZ's requirements against a 4.4 kernel were not checked. Bluetooth is a late feature (stage 5); SBC first.
+
+**Wi-Fi (2.4 GHz, Wi-Fi 4)**
+- The stock closed `cywdhd` driver with the stock `wpa_supplicant`.
+- Uses, in order of payoff: (1) network time for the recommender's decay clock, (2) discovery pool refresh on the device, (3) optional ListenBrainz listen submission. See [Recommendations §5](recommendation-engine.md#5-discovery).
+- Only while charging and on a known network, unless the user starts it.
+- HTTP: `ureq` + `rustls` on a worker thread, if `rustls` builds for this target (spike 8).
+
+---
+
+## 10. UI stack: Apple feel without a GPU
+
+### 10.1 Why not GPUI
+
+GPUI needs a Vulkan-capable GPU and has no CPU renderer. v0.1 already named **Slint with renderer-agnostic view models** as the fallback; on this device the fallback is the plan.
+
+### 10.2 The stack
+
+| Layer | Choice | Notes |
+|---|---|---|
+| Toolkit | **Slint 1.x, software renderer**, default features off, GPLv3 licence option | Native RGB565 pixel type, partial and line-by-line rendering; ran on a 264 KB microcontroller at 320×240. The royalty-free licence excludes embedded devices; GPLv3 is free and only binds if DACOS is distributed. |
+| Platform glue | A custom `slint::platform::Platform` in `dacos-ui`: one off-screen window and a clock the host drives | Skips Slint's stock Linux backend, which pulls in libinput, udev, xkbcommon and fontconfig. The device host (`dacos-fb`, planned) adds `mmap` of `/dev/fb0` and raw evdev for touch and keys. |
+| Compositor (in `dacos-ui`) | RGB565 frame blitter that DACOS owns | Snapshot push/pop slides with parallax today. Planned: one-multiply 565 alpha, dimming, sheets. This is what makes the iOS-style motion cheap. |
+| Images | Decode and scale art on a worker thread; cache 240 px and 36–44 px variants as RGB565; one pre-blurred, darkened, dithered 240×320 background per track | Handed to Slint as pixel buffers |
+| Text | **Inter** (Regular / Semibold / Bold), pre-rendered for Latin, Cyrillic and Greek; `fontdue` + an LRU glyph cache for scripts Slint cannot draw | See risk below |
+| Icons | Lucide or Phosphor, pre-rasterised to alpha masks at 20 / 24 / 28 px | ISC / MIT |
+| View models | `dacos-ui-model`: plain Rust, no toolkit types | Keeps the LVGL fallback cheap |
+| Simulator | `dacos-sim`: the same UI on macOS at exactly 240×320, nearest-neighbour scaled, keyboard keys as the six buttons, a scripted fake player | Most UI work happens on the Mac in RustRover |
+
+**Risks specific to Slint**
+- Nobody has published a Slint result on any MIPS target. Build, speed and memory are unproven (spike 5).
+- Its software renderer has **no rotation or scaling** (work around with pre-rendered sizes) and its text is **"currently limited to western scripts"**. Music tags routinely contain Hebrew, Arabic, Cyrillic or CJK. The contingency is to rasterise text rows with `fontdue` and hand them to Slint as images; right-to-left and shaped scripts need a real shaping stack at higher cost.
+
+**Fallback: LVGL 9 through raw FFI** with a thin safe wrapper of our own. It is the lower-risk engine (C builds anywhere, official fbdev driver, Sonix already runs LVGL 9.6 on this exact panel), at the price of a C core and a default look that must be fully restyled. **Switch if** Slint will not build on `mipsel`, a full redraw exceeds about 30 ms, or non-Latin text cannot be made acceptable.
+
+### 10.3 How the motion stays cheap
+
+A 240×320 RGB565 frame is 153,600 bytes. A full-screen copy costs about a millisecond on this CPU and a full-screen alpha blend a few (estimates). What does not fit is re-rasterising text and re-walking the widget tree for the whole screen every frame. So every effect is **compute once, then move pixels**. Design target: 30 fps for full-screen motion, 60 fps as the hope.
+
+| iOS-style effect | Technique |
+|---|---|
+| Push / pop navigation | Render outgoing and incoming screens once into two 154 KB buffers; slide them with row copies. The outgoing screen moves a fraction as far (parallax). |
+| Swipe-back | Bind the slide offset to the finger; release into a spring, completing or cancelling by velocity |
+| List scrolling | Shift the still-valid region, draw only newly exposed rows; momentum decay and rubber-band overscroll are arithmetic on one value per frame |
+| Now Playing background | Album art downscaled, box-blurred three times, darkened, dithered to RGB565 **once per track** on a worker thread; cross-fade on track change |
+| Translucent bars | 90–95% opaque fills instead of live blur |
+| Large title | Cross-fade between two pre-rendered sizes |
+| Rounded art + shadow | Pre-computed anti-aliased corner masks and a cached shadow patch |
+| **Skipped** | Live blur, live scaling, perspective Cover Flow: high cost, little gain at 2 inches |
+
+**Tearing is an open question.** The panel refreshes from its own memory; a tear line appears if a write crosses its scan, most visibly in horizontal slides. Whether the TE signal is wired or the driver offers a vsync wait is unknown; the 240×640 virtual framebuffer suggests page flipping may be possible (an inference to test). Until settled: render to a back buffer, present whole frames, drive animation from a monotonic clock, and prefer vertical or fading motion if tears show.
+
+### 10.4 Design scale ("DACOS scale", pixels)
+
+Apple's physical sizes do not fit: at about 200 ppi a true 44 pt target is 54 px, which leaves five rows. The scale keeps Apple's hierarchy and ratios at roughly watchOS proportions. It is this project's translation, not an Apple specification, and needs a finger test on the device.
+
+| Token | Value |
+|---|---|
+| Base grid | 4 px |
+| Side margin | 12 px |
+| Status bar | 20 px |
+| Navigation bar | 36 px (title 17 px semibold; back chevron with a 44 px hit area) |
+| List row | 44 px single line (six visible); 52–56 px with subtitle; optional 32–36 px compact mode for button-only use |
+| Minimum touch target | 40×40 px, prefer 44×44 |
+| Transport buttons | 56–64 px hit area |
+| Mini-player bar | 44–48 px |
+| Type | Large title 28 px bold · body 17 px · secondary 13 px · nothing below 12 px |
+| Corner radii | Art 6–8 px · sheets 12 px |
+| Separators | 1 px, inset to the text edge |
+| Scrubber / volume | 4 px track, thumb appears on touch, 44 px hit area |
+
+**Rules:** one typeface, hierarchy from weight and size (no light weights). Dark by default. One original accent colour, used only for interactive or selected things. Secondary text by opacity. Chevrons for drill-down. Album art is the hero; chrome recedes. Tabular digits for time.
+
+### 10.5 Feel checklist, in order of impact per CPU cycle
+
+1. Instant pressed-state feedback on touch-down or key-down, within one frame.
+2. Strict typography (Inter, three weights, the scale above).
+3. The restrained colour system.
+4. Every screen fully usable from the buttons, with a visible focus bar.
+5. Finger-tracked list scrolling with momentum and rubber-banding.
+6. Snapshot push/pop with interruptible springs (300–350 ms) and swipe-back.
+7. Frame loop fully idle when static; animation driven by the clock.
+8. Then: rounded art with cached shadow, blurred Now Playing background, mini-player rising into a sheet, collapsing large title, thickening scrubber.
+
+### 10.6 The simulator, and what the first cut does
+
+> **Implementation status (2026-12-18).** `dacos-ui-model`, `dacos-ui` and `dacos-sim` exist. The interface renders through Slint's software renderer into a 240×320 RGB565 buffer on the Mac and is covered by 14 golden images. Nothing has run on the device: build, speed and memory on MIPS are still spike S5.
+
+```bash
+cargo run --release -p dacos-sim
+```
+
+| Key | Device button |
+|---|---|
+| Up / Down | Previous / Next |
+| Enter or Space | Play (hold: back) |
+| `=` / `-` | Volume up / down |
+| P | Power (screen off and on) |
+| S | Save a screenshot (not a device button) |
+| Mouse | Touch |
+
+`--scale 1|2|4` sets the window size; the frame is always the panel's exact pixels, enlarged without smoothing.
+
+**How it is put together**
+- `dacos-ui-model` holds everything that is not drawing: the drill-down stack, the button mapping, press detection (short / long / repeat), an invented demo catalogue and a fake player that advances a clock.
+- `dacos-ui` owns the Slint screens and an off-screen Slint window. Time only moves when the host calls `advance(ms)`, so tests are exact. Pushes and pops go through the slide compositor; the status bar stays still while screens move.
+- `dacos-sim` is the host: a window, keys and mouse. The device host (framebuffer + evdev, the planned `dacos-fb`) will replace only this part.
+- **Golden images:** `cargo test -p dacos-ui --test golden` renders a scripted session and compares each frame pixel for pixel with `crates/dacos-ui/tests/golden/*.png`. `DACOS_BLESS=1` accepts new images after an intended change.
+
+**Where the first cut differs from the plan above**
+
+| Plan | First cut | Why / what is left |
+|---|---|---|
+| Glyphs pre-rendered into atlases | Inter Variable is embedded in the binary and rasterised at run time by Slint (with its glyph cache) | It works with one font file and all weights. Whether run-time rasterising is affordable on the player is part of spike S5; pre-rendering stays the fallback. |
+| Lucide or Phosphor icons | Six icons drawn as simple vector paths in `app.slint` | No icon set was downloaded. They are original shapes; swap in an open set later if wanted. |
+| Momentum scrolling with rubber-band overscroll | Slint's built-in flickable list | It scrolls by touch and follows the button focus, but has no iOS-style bounce. Moving the list into the compositor is the planned fix. |
+| Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
+| Swipe-back gesture | Not built | Back is the chevron, or a long press on Play. |
+| Blurred album-art background, real artwork | A darkened gradient of the album's placeholder colour | No image pipeline yet. |
+| Lists of any length | Every row is instantiated | Fine for the demo's ~350 tracks; a real library needs a windowed model. |
+| Mini-player rising into a sheet, collapsing large title | Not built | The mini-player opens Now Playing with the same horizontal slide. |
+
+### 10.7 Legal line (a risk summary, not legal advice)
+
+| Free to use | Off-limits |
+|---|---|
+| Layout conventions, drill-down navigation, large titles, spring motion, blurred-artwork backgrounds | Apple's **San Francisco fonts** (licensed "solely for creating mock-ups" for Apple platforms; may not be embedded in other products) |
+| **Inter** (SIL OFL 1.1) | **SF Symbols** |
+| **Lucide** (ISC), **Phosphor / Tabler / Ionicons** (MIT) | Apple's sounds, artwork and logos |
+| An original accent colour and original sounds | The names "iPod", "Apple Music", "Cover Flow", "Click Wheel" as feature names; pixel-for-pixel copies of Apple screens; an on-screen click wheel (Apple holds trademarks on the iPod shape and click wheel) |
+
+If DACOS is ever published, the likelier exposure is redistributing TempoTec's and HiBy's proprietary kernel modules and firmware, followed by Slint's GPLv3 obligation.
+
+---
+
+## 11. Input and button mapping
+
+A reviewer found the V1's touchscreen responsive but too small to enjoy, so **buttons are the primary mode and touch is an accelerator**. All input is reduced to a small vocabulary: up, down, select, back, home, play/pause, next, previous, volume ±.
+
+**Default mapping (a starting proposal to test with real thumbs)**
+
+| Key | In lists | On Now Playing / screen off |
+|---|---|---|
+| Volume Up / Down | Volume | Volume |
+| Previous / Next | Move focus up / down, accelerating on hold | Previous / next track; hold = seek |
+| Play | Select | Play / pause |
+| Play (long press) | Back | Back to the list |
+| Power (short) | Screen off + touch locked; buttons stay live | Same |
+| Power (long) | Power menu | Power menu |
+
+- One screen type, a drill-down list with a title bar, does most of the work. A full-width focus bar appears on a key press and fades when the screen is touched. Scroll positions are remembered per level. A Now Playing row is reachable from everywhere.
+- Press-type detection (short, long, double, repeat) happens in software; there is no co-processor.
+- The shell keeps the input device open at all times and swaps the mislabelled skip key codes in one place ([Hardware §5](hardware.md#5-quirks-that-shape-the-design)).
+- **Remapping survives from v0.1:** bindings live in `/data/config/buttons.toml` and map button × press type × context to an action from one Rust enum in `dacos-ipc`. Invalid bindings are rejected at load and defaults are used.
+
+```toml
+# context: list | now_playing | screen_off | any
+[[binding]]
+button = "play"
+press = "long"
+context = "now_playing"
+action = "library.like_current"
+
+[[binding]]
+button = "next"
+press = "double"
+context = "screen_off"
+action = "mixes.play_next"
+```
+
+---
+
+## 12. Power
+
+Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell. **The goal is to match stock**, not the v0.1 target of 24 h.
+
+| State | What happens |
+|---|---|
+| Interactive | Backlight on, frame loop runs only while something moves |
+| Playing, screen off | Backlight and frame loop off; `audiod` decodes in bursts with large ALSA periods |
+| Paused, idle | Suspend-to-RAM after N minutes, if it proves reliable under a custom userspace (untested on the V1). On the sibling R1 with a mainline kernel, suspend drew 14 mA vs 78 mA idle and woke in 0.65 s. Wake sources are Power and one skip key only. |
+| Off | Power menu / critical battery |
+
+- Radios off unless needed (§9). The daily recommender job takes seconds, so it may run on battery; the on-player DSP fallback for un-analysed tracks runs only while charging.
+- Measure against stock early. An idle frame loop and large audio periods are the two biggest levers DACOS controls.
+
+---
+
+## 13. Storage, boot and updates
+
+| Where | Filesystem | Holds |
+|---|---|---|
+| `rootfs` (45 MiB) | squashfs, read-only (XZ + stripped; Sonix gets its image to about 20 MB) | Stages 3–4: the stock system + the microSD hook. Stage 5 onward: DACOS's own system |
+| `userdata` (45 MiB) | UBIFS | `/data/config/*.toml`, a periodic **backup of the event log**, Wi-Fi/BT credentials |
+| microSD | exFAT / FAT32 | Music; `/.dacos/` with the library database, art cache, recommender sidecars, discovery pool, the live event log and the DACOS binary itself (stages 3–4) |
+
+- **Why the event log is backed up:** it is the one dataset that cannot be regenerated.
+- **Boot (stages 3–4):** U-Boot → stock kernel → BusyBox init → stock module scripts → hook → `dacos` from the card. Fallback to the stock player if DACOS exits within 15 s.
+- **Boot (stage 5 onward):** U-Boot → stock kernel → `dacos init` → load vendor modules → `audiod` → `shell`.
+- **Updates:** an unsigned `v1.upt` on the card, applied by the stock recovery OS. No A/B slots of our own; the stock recovery pair is the rescue slot. There is no verified boot and DACOS cannot add one without touching the bootloader.
+- **Boot time:** unmeasured. On the sibling R1 with a mainline kernel, userspace is reachable 7–11 s after reset.
+
+---
+
+## 14. Workspace layout
+
+Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), `dacos-events`, `dacos-rec`, `dacos-ui-model`, `dacos-ui` and `dacos-sim` exist; the other crates below are planned:
+
+```
+DACOS/
+├── Cargo.toml                # [workspace]
+├── crates/
+│   ├── dacos/                # the multi-call binary: audiod | shell | rec | init
+│   ├── dacos-ipc/            # message schema + socket transport + Action enum
+│   ├── dacos-audio/          # reader / decoder / output threads, ALSA, gapless, volume
+│   ├── dacos-events/         # the 16-byte event log format: write + scan (shared by player and Mac)
+│   ├── dacos-rec/            # recommender: pure Rust, no OS dependencies (runs on player and Mac)
+│   ├── dacos-library/        # scanner, tags, SQLite schema, art cache
+│   ├── dacos-ui-model/       # renderer-agnostic view models
+│   ├── dacos-ui/             # Slint screens, off-screen renderer, slide compositor, golden-image tests
+│   ├── dacos-fb/             # device host: fbdev + evdev (planned)
+│   ├── dacos-sim/            # macOS simulator at 240×320
+│   ├── dacos-net/            # wpa_supplicant control, time sync, HTTP
+│   ├── dacos-bt/             # BlueZ / BlueALSA control over D-Bus
+│   └── dacos-sync/           # Mac companion CLI: analyze | discover | import | replay | report
+├── os/                       # microSD hook, rootfs build, .upt packer, partition-dump scripts
+├── docs/
+├── reports/ · research_notes/
+```
+
+---
+
+## 15. Crate choices
+
+| Need | Crate | Notes |
+|---|---|---|
+| Decode FLAC / ALAC / WAV / AIFF / MP3 / AAC / Vorbis | `symphonia` | Pure Rust; unbenchmarked on MIPS; behind a trait |
+| ALSA output | `alsa` | Bindings to alsa-lib |
+| Tags | `lofty` | |
+| Database + search | `rusqlite` (bundled SQLite, FTS5) | Text and browsing only. **Numeric recommender tables are flat files**, not SQLite rows |
+| UI | `slint` (software renderer) | Fallback: LVGL 9 via FFI |
+| Fonts outside Slint | `fontdue` | Glyph cache for non-Latin rows |
+| Images | `image` (decode) + our own scale / blur / dither | |
+| Input | raw evdev (`evdev` crate or direct reads) | |
+| IPC / config encoding | `serde`, `postcard`, `toml` | |
+| Atomics | `portable-atomic` | No 64-bit atomics on MIPS32 |
+| D-Bus | `zbus` (blocking) | BlueZ boundary only |
+| HTTP + TLS | `ureq` + `rustls` (`ring`) | Player-side use is late and unconfirmed on MIPS |
+| Time | `jiff` | |
+| Logging | `log` + a RAM ring buffer | |
+| **Companion only (macOS)** | `ort` (ONNX Runtime, Core ML provider), `rustfft`/`realfft`, `ebur128`, `ureq`, `rusqlite` | Runs Discogs-EffNet and the DSP features |
+
+Dropped from v0.1: `gpui`, `tokio`, `tract-onnx` on the device, `bluer`, `ntpd-rs`, `ed25519-dalek` (updates are unsigned), `rusty-chromaprint` on the device.
+
+---
+
+## 16. Non-Rust components
+
+| Component | Why it stays |
+|---|---|
+| Stock Linux 4.4.94 kernel + HiBy/Ingenic `.ko` modules | All hardware support; closed in part |
+| U-Boot, recovery kernel and recovery OS | Never touched (§3) |
+| BusyBox init and stock module scripts (until stage 5) | They already bring the hardware up |
+| glibc | The Rust target's C library |
+| alsa-lib, SQLite | Mature and small |
+| BlueZ, BlueALSA, libldac, libfreeaptx, SBC | No Rust A2DP stack exists |
+| `wpa_supplicant`, `cywdhd`, Broadcom firmware blobs | Wi-Fi |
+| ONNX Runtime (Mac only) | Neural inference in the companion |
+| LVGL (only if the fallback is triggered) | UI engine |
+
+---
+
+## 17. Testing
+
+| What | How |
+|---|---|
+| Pure logic (`dacos-rec`, `dacos-events`, `dacos-ipc`, compositor blits) | `cargo test` on the Mac; property tests for the mix rules; the same tests cross-compiled and run on the device, because the MIPS backend is unmaintained |
+| Recommender | Offline replay and reports on the Mac with the same `dacos-rec` crate ([Recommendations §7](recommendation-engine.md#7-evaluation)) |
+| UI | `dacos-sim` golden-image tests (exact, because the renderer is deterministic software) |
+| Bit-perfect output | Play test FLACs (noise, 16/24-bit, every accepted rate) and compare a digital capture where one is available; otherwise verify `hw_params` and that no conversion layer is in the path |
+| Stability | 24 h soak: playback + library scan + UI. Zero underruns, flat memory use |
+| Power | Battery run-down against the stock firmware on the same unit and files |
+| Device facts | Stage 0 checklist in [Hardware §7](hardware.md#7-unknowns-to-resolve-on-the-unit) |
+
+---
+
+## 18. Security and privacy
+
+- No listening network ports. Radios off by default.
+- No telemetry. Listening history lives in the event log on the card and its backup in `userdata`.
+- What discovery sends, and in which mode, is in [Recommendations §5.5](recommendation-engine.md#55-privacy).
+- Updates are unsigned and the device has no verified boot; physical access to the card is full control. Acceptable for a personal device, and stated plainly.
+- The ListenBrainz token lives on the Mac by default; if on-device refresh is enabled it is stored in `userdata` with tight permissions.
+
+---
+
+## Sources
+
+- Device and firmware: [multitool firmware notes](https://github.com/Thundercok/tempotec-v1-multitool/blob/HEAD/docs/firmware.md) · [multitool recovery notes](https://github.com/Thundercok/tempotec-v1-multitool/blob/HEAD/docs/recovery.md) · [multiboot](https://github.com/SunKun1145/tempotec-v1-multiboot) · [Sonix](https://github.com/mr-f0xx/sonix-player-tempotec-v1) · [ADB guide](https://github.com/hiby-modding/hiby_os_crack/blob/main/guides/ACCESSING_ADB.md)
+- Sibling device measurements: [hiby-r1-linux device notes](https://github.com/mgcrea/hiby-r1-linux/blob/main/docs/r1-device.md) · [kernel notes](https://github.com/mgcrea/hiby-r1-linux/blob/main/docs/kernel.md) · [R1 BlueALSA project](https://github.com/bidhata/hiby-r1-rockbox-bt)
+- Rust: [platform support](https://doc.rust-lang.org/nightly/rustc/platform-support.html) · [`ring` on mipsel](https://github.com/briansmith/ring/issues/1866)
+- Audio: [Symphonia benchmarks](https://github.com/pdeljanov/Symphonia/blob/master/BENCHMARKS.md) · [UAC2 feedback endpoint patch](https://lore.kernel.org/r/20210430142625.357152-1-jbrunet@baylibre.com) · [bluez-alsa](https://github.com/Arkq/bluez-alsa) · [libfreeaptx](https://github.com/iamthehorker/libfreeaptx/)
+- UI: [Zed Linux docs (GPUI needs a GPU)](https://zed.dev/docs/linux) · [Slint renderers](https://docs.slint.dev/latest/docs/slint/guide/backends-and-renderers/backends_and_renderers/) · [Slint on microcontrollers](https://slint.dev/blog/porting-slint-to-microcontrollers) · [Slint licence FAQ](https://raw.githubusercontent.com/slint-ui/slint/HEAD/FAQ.md) · [LVGL fbdev driver](https://docs.lvgl.io/9.3/details/integration/driver/display/fbdev.html) · [Tangara firmware](https://codeberg.org/tjk/tangara-fw)
+- Apple guidance and licences: [HIG typography](https://developer.apple.com/design/human-interface-guidelines/typography.md) · [HIG accessibility](https://developer.apple.com/design/human-interface-guidelines/accessibility.md) · [Apple fonts licence](https://developer.apple.com/fonts/) · [Inter](https://github.com/rsms/inter) · [Lucide licence](https://lucide.dev/license)
+- Full research report with all citations: [reports/DACOS on TempoTec V1.md](../reports/DACOS%20on%20TempoTec%20V1.md)

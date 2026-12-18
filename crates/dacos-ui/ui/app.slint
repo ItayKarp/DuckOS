@@ -1,0 +1,729 @@
+// The DACOS interface at 240×320.
+//
+// Sizes follow the "DACOS scale" in docs/software-architecture.md §10.4.
+// Everything here is drawn by Slint's software renderer; screen-to-screen
+// motion is done by the compositor in Rust, which slides finished frames.
+//
+// Typeface: Inter (SIL OFL 1.1). No Apple fonts or symbols are used; the
+// icons below are simple shapes drawn here.
+
+import "fonts/InterVariable.ttf";
+
+export struct RowData {
+    title: string,
+    subtitle: string,
+    chevron: bool,
+    has-art: bool,
+    art: color,
+    playing: bool,
+}
+
+export global Theme {
+    out property <color> bg: #000000;
+    out property <color> bg-elevated: #1c1c1e;
+    out property <color> bg-pressed: #2c2c2e;
+    out property <color> label: #ffffff;
+    out property <color> label-2: #ffffff99;
+    out property <color> label-3: #ffffff4d;
+    out property <color> separator: #ffffff24;
+    // One accent, used only for what is focused, selected or playing.
+    out property <color> accent: #3ddc97;
+    out property <color> on-accent: #03140c;
+    out property <color> on-accent-2: #03140cb3;
+
+    out property <length> margin: 12px;
+    out property <length> status-h: 20px;
+    out property <length> nav-h: 36px;
+    out property <length> large-title-h: 46px;
+    out property <length> mini-h: 48px;
+    out property <length> thumb: 36px;
+}
+
+component Chevron inherits Path {
+    in property <color> ink: Theme.label-3;
+    width: 7px;
+    height: 12px;
+    viewbox-width: 7;
+    viewbox-height: 12;
+    commands: "M 1 1 L 6 6 L 1 11";
+    stroke: ink;
+    stroke-width: 2px;
+}
+
+component BackChevron inherits Path {
+    in property <color> ink: Theme.accent;
+    width: 9px;
+    height: 16px;
+    viewbox-width: 9;
+    viewbox-height: 16;
+    commands: "M 8 1 L 1 8 L 8 15";
+    stroke: ink;
+    stroke-width: 2px;
+}
+
+component PlayIcon inherits Path {
+    in property <color> ink: Theme.label;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M 7 4 L 20 12 L 7 20 Z";
+    fill: ink;
+}
+
+component PauseIcon inherits Path {
+    in property <color> ink: Theme.label;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M 6 4 L 10 4 L 10 20 L 6 20 Z M 14 4 L 18 4 L 18 20 L 14 20 Z";
+    fill: ink;
+}
+
+component NextIcon inherits Path {
+    in property <color> ink: Theme.label;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M 3 5 L 13 12 L 3 19 Z M 13 5 L 21 12 L 13 19 Z";
+    fill: ink;
+}
+
+component PreviousIcon inherits Path {
+    in property <color> ink: Theme.label;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M 21 5 L 11 12 L 21 19 Z M 11 5 L 3 12 L 11 19 Z";
+    fill: ink;
+}
+
+component StatusBar inherits Rectangle {
+    in property <string> clock;
+    in property <int> battery;
+    in property <bool> playing;
+    height: Theme.status-h;
+
+    Text {
+        x: Theme.margin;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.clock;
+        font-size: 12px;
+        font-weight: 600;
+        color: Theme.label;
+    }
+
+    if root.playing: PlayIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 10px;
+        height: 10px;
+        ink: Theme.label-2;
+    }
+
+    Text {
+        x: parent.width - Theme.margin - 24px - 4px - self.width;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.battery + "%";
+        font-size: 12px;
+        font-weight: 500;
+        color: Theme.label-2;
+    }
+
+    // Battery: an outline, a fill in proportion, and the terminal.
+    Rectangle {
+        x: parent.width - Theme.margin - 24px;
+        y: (parent.height - self.height) / 2;
+        width: 21px;
+        height: 10px;
+        border-radius: 3px;
+        border-width: 1px;
+        border-color: Theme.label-3;
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            height: parent.height - 4px;
+            width: (parent.width - 4px) * clamp(root.battery, 0, 100) / 100;
+            border-radius: 1px;
+            background: root.battery <= 15 ? #ff453a : Theme.label;
+        }
+    }
+
+    Rectangle {
+        x: parent.width - Theme.margin - 2px;
+        y: (parent.height - self.height) / 2;
+        width: 2px;
+        height: 4px;
+        border-radius: 1px;
+        background: Theme.label-3;
+    }
+}
+
+component ListRow inherits Rectangle {
+    in property <RowData> data;
+    in property <bool> focused;
+    callback tapped();
+
+    property <length> text-x: data.has-art ? Theme.margin + Theme.thumb + 10px : Theme.margin;
+    property <length> text-w: self.width - self.text-x - (data.chevron ? 27px : Theme.margin);
+    property <bool> two-line: data.subtitle != "";
+    property <color> ink: self.focused ? Theme.on-accent : data.playing ? Theme.accent : Theme.label;
+    property <color> ink-2: self.focused ? Theme.on-accent-2 : Theme.label-2;
+
+    // Feedback is drawn on touch-down, not on release.
+    background: self.focused ? Theme.accent : touch.pressed ? Theme.bg-pressed : transparent;
+
+    if data.has-art: Rectangle {
+        x: Theme.margin;
+        y: (parent.height - self.height) / 2;
+        width: Theme.thumb;
+        height: Theme.thumb;
+        border-radius: 6px;
+        background: @linear-gradient(160deg, data.art.brighter(0.25) 0%, data.art.darker(0.35) 100%);
+    }
+
+    Text {
+        x: root.text-x;
+        y: root.two-line ? 8px : 0px;
+        width: root.text-w;
+        height: root.two-line ? 22px : parent.height;
+        vertical-alignment: center;
+        text: data.title;
+        font-size: 17px;
+        font-weight: data.playing && !root.focused ? 600 : 400;
+        color: root.ink;
+        overflow: elide;
+    }
+
+    if root.two-line: Text {
+        x: root.text-x;
+        y: 30px;
+        width: root.text-w;
+        height: 16px;
+        vertical-alignment: center;
+        text: data.subtitle;
+        font-size: 13px;
+        color: root.ink-2;
+        overflow: elide;
+    }
+
+    if data.chevron: Chevron {
+        x: parent.width - Theme.margin - self.width;
+        y: (parent.height - self.height) / 2;
+        ink: root.focused ? Theme.on-accent-2 : Theme.label-3;
+    }
+
+    // Inset separator, starting at the text edge.
+    Rectangle {
+        x: root.text-x;
+        y: parent.height - 1px;
+        width: parent.width - root.text-x;
+        height: 1px;
+        background: root.focused ? transparent : Theme.separator;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.tapped();
+        }
+    }
+}
+
+component MiniPlayer inherits Rectangle {
+    in property <string> title;
+    in property <string> artist;
+    in property <color> tint;
+    in property <bool> playing;
+    callback open();
+    callback toggle();
+
+    height: Theme.mini-h;
+    background: open-area.pressed ? Theme.bg-pressed : Theme.bg-elevated;
+
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.separator;
+    }
+
+    open-area := TouchArea {
+        clicked => {
+            root.open();
+        }
+    }
+
+    Rectangle {
+        x: Theme.margin;
+        y: (parent.height - self.height) / 2;
+        width: Theme.thumb;
+        height: Theme.thumb;
+        border-radius: 6px;
+        background: @linear-gradient(160deg, root.tint.brighter(0.25) 0%, root.tint.darker(0.35) 100%);
+    }
+
+    Text {
+        x: Theme.margin + Theme.thumb + 10px;
+        y: 7px;
+        width: parent.width - self.x - 48px;
+        height: 19px;
+        vertical-alignment: center;
+        text: root.title;
+        font-size: 15px;
+        font-weight: 600;
+        color: Theme.label;
+        overflow: elide;
+    }
+
+    Text {
+        x: Theme.margin + Theme.thumb + 10px;
+        y: 26px;
+        width: parent.width - self.x - 48px;
+        height: 15px;
+        vertical-alignment: center;
+        text: root.artist;
+        font-size: 12px;
+        color: Theme.label-2;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: parent.width - 48px;
+        width: 48px;
+        background: toggle-area.pressed ? Theme.bg-pressed : transparent;
+        if root.playing: PauseIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 20px;
+            height: 20px;
+        }
+        if !root.playing: PlayIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 20px;
+            height: 20px;
+        }
+        toggle-area := TouchArea {
+            clicked => {
+                root.toggle();
+            }
+        }
+    }
+}
+
+component ListScreen inherits Rectangle {
+    in property <string> title;
+    in property <bool> large-title;
+    in property <bool> can-go-back;
+    in property <[RowData]> rows;
+    in property <int> focus-index: -1;
+    in property <length> row-height: 44px;
+    in-out property <length> viewport-y <=> flick.content-y;
+    in property <length> bottom-inset;
+    callback row-tapped(int);
+    callback back();
+
+    property <length> header-h: root.large-title ? Theme.large-title-h : Theme.nav-h;
+
+    if root.large-title: Text {
+        x: Theme.margin;
+        y: 2px;
+        width: parent.width - 2 * Theme.margin;
+        height: root.header-h - 4px;
+        vertical-alignment: center;
+        text: root.title;
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: -0.4px;
+        color: Theme.label;
+        overflow: elide;
+    }
+
+    if !root.large-title: Rectangle {
+        height: root.header-h;
+        y: 0px;
+
+        Text {
+            x: 44px;
+            width: parent.width - 88px;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: root.title;
+            font-size: 17px;
+            font-weight: 600;
+            color: Theme.label;
+            overflow: elide;
+        }
+
+        if root.can-go-back: Rectangle {
+            x: 0px;
+            width: 44px;
+            background: back-area.pressed ? Theme.bg-pressed : transparent;
+            BackChevron {
+                x: Theme.margin;
+                y: (parent.height - self.height) / 2;
+            }
+
+            back-area := TouchArea {
+                clicked => {
+                    root.back();
+                }
+            }
+        }
+
+        Rectangle {
+            y: parent.height - 1px;
+            height: 1px;
+            background: Theme.separator;
+        }
+    }
+
+    flick := Flickable {
+        x: 0px;
+        y: root.header-h;
+        width: parent.width;
+        height: parent.height - root.header-h - root.bottom-inset;
+        content-width: self.width;
+        content-height: max(self.height, root.rows.length * root.row-height);
+
+        for row[i] in root.rows: ListRow {
+            x: 0px;
+            y: i * root.row-height;
+            width: flick.width;
+            height: root.row-height;
+            data: row;
+            focused: i == root.focus-index;
+            tapped => {
+                root.row-tapped(i);
+            }
+        }
+    }
+}
+
+component NowPlayingScreen inherits Rectangle {
+    in property <string> title;
+    in property <string> artist;
+    in property <string> album;
+    in property <color> tint;
+    in property <bool> playing;
+    in property <length> progress-px;
+    in property <string> elapsed;
+    in property <string> remaining;
+    in property <string> queue-text;
+    callback back();
+    callback toggle();
+    callback next();
+    callback previous();
+
+    property <length> art-size: 148px;
+    property <length> track-w: self.width - 2 * Theme.margin;
+
+    // Stand-in for the blurred, darkened album art that real artwork will get.
+    background: @linear-gradient(180deg, root.tint.darker(1.2) 0%, #000000 78%);
+
+    Rectangle {
+        height: 30px;
+        y: 0px;
+        Rectangle {
+            x: 0px;
+            width: 44px;
+            background: back-area.pressed ? #ffffff22 : transparent;
+            BackChevron {
+                x: Theme.margin;
+                y: (parent.height - self.height) / 2;
+                ink: Theme.label;
+            }
+
+            back-area := TouchArea {
+                clicked => {
+                    root.back();
+                }
+            }
+        }
+
+        Text {
+            x: 44px;
+            width: parent.width - 88px;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: root.queue-text;
+            font-size: 12px;
+            font-weight: 600;
+            color: Theme.label-2;
+            overflow: elide;
+        }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 30px;
+        width: root.art-size;
+        height: root.art-size;
+        border-radius: 8px;
+        background: @linear-gradient(155deg, root.tint.brighter(0.35) 0%, root.tint.darker(0.5) 100%);
+        clip: true;
+        // A plain motif so the placeholder art reads as a record sleeve.
+        Rectangle {
+            x: parent.width * 0.5;
+            y: parent.height * 0.42;
+            width: parent.width * 0.9;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: root.tint.darker(0.9).with-alpha(0.35);
+        }
+    }
+
+    Text {
+        x: Theme.margin;
+        y: 184px;
+        width: parent.width - 2 * Theme.margin;
+        height: 22px;
+        vertical-alignment: center;
+        text: root.title;
+        font-size: 17px;
+        font-weight: 600;
+        color: Theme.label;
+        overflow: elide;
+    }
+
+    Text {
+        x: Theme.margin;
+        y: 206px;
+        width: parent.width - 2 * Theme.margin;
+        height: 17px;
+        vertical-alignment: center;
+        text: root.artist + " — " + root.album;
+        font-size: 13px;
+        color: Theme.label-2;
+        overflow: elide;
+    }
+
+    Rectangle {
+        x: Theme.margin;
+        y: 231px;
+        width: root.track-w;
+        height: 4px;
+        border-radius: 2px;
+        background: #ffffff33;
+        Rectangle {
+            x: 0px;
+            width: clamp(root.progress-px, 0px, parent.width);
+            border-radius: 2px;
+            background: Theme.label;
+        }
+    }
+
+    Text {
+        x: Theme.margin;
+        y: 237px;
+        height: 14px;
+        vertical-alignment: center;
+        text: root.elapsed;
+        font-size: 12px;
+        font-weight: 500;
+        color: Theme.label-2;
+    }
+
+    Text {
+        x: parent.width - Theme.margin - self.width;
+        y: 237px;
+        height: 14px;
+        vertical-alignment: center;
+        text: root.remaining;
+        font-size: 12px;
+        font-weight: 500;
+        color: Theme.label-2;
+    }
+
+    // Transport: 56 px hit areas, play/pause largest.
+    HorizontalLayout {
+        x: 0px;
+        y: 246px;
+        width: parent.width;
+        height: 54px;
+        alignment: center;
+        spacing: 12px;
+
+        Rectangle {
+            width: 56px;
+            border-radius: 28px;
+            background: prev-area.pressed ? #ffffff22 : transparent;
+            PreviousIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 26px;
+                height: 26px;
+            }
+
+            prev-area := TouchArea {
+                clicked => {
+                    root.previous();
+                }
+            }
+        }
+
+        Rectangle {
+            width: 56px;
+            border-radius: 28px;
+            background: toggle-area.pressed ? #ffffff22 : transparent;
+            if root.playing: PauseIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 34px;
+                height: 34px;
+            }
+            if !root.playing: PlayIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 34px;
+                height: 34px;
+            }
+            toggle-area := TouchArea {
+                clicked => {
+                    root.toggle();
+                }
+            }
+        }
+
+        Rectangle {
+            width: 56px;
+            border-radius: 28px;
+            background: next-area.pressed ? #ffffff22 : transparent;
+            NextIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 26px;
+                height: 26px;
+            }
+
+            next-area := TouchArea {
+                clicked => {
+                    root.next();
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    width: 240px;
+    height: 320px;
+    background: Theme.bg;
+    default-font-family: "Inter Variable";
+    default-font-size: 17px;
+
+    // Status bar
+    in property <string> clock: "12:00";
+    in property <int> battery: 100;
+    in property <bool> screen-on: true;
+
+    // Which screen: 0 = list, 1 = Now Playing
+    in property <int> screen: 0;
+
+    // List screen
+    in property <string> list-title;
+    in property <bool> list-large-title;
+    in property <bool> list-can-go-back;
+    in property <[RowData]> list-rows;
+    in property <int> list-focus: -1;
+    in property <length> list-row-height: 44px;
+    in-out property <length> list-viewport-y;
+
+    // Player
+    in property <bool> has-track;
+    in property <bool> playing;
+    in property <string> track-title;
+    in property <string> track-artist;
+    in property <string> track-album;
+    in property <color> track-tint;
+    in property <length> progress-px;
+    in property <string> elapsed;
+    in property <string> remaining;
+    in property <string> queue-text;
+
+    callback row-tapped(int);
+    callback back();
+    callback open-now-playing();
+    callback toggle();
+    callback next();
+    callback previous();
+
+    if root.screen == 0: list := ListScreen {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        title: root.list-title;
+        large-title: root.list-large-title;
+        can-go-back: root.list-can-go-back;
+        rows: root.list-rows;
+        focus-index: root.list-focus;
+        row-height: root.list-row-height;
+        viewport-y <=> root.list-viewport-y;
+        bottom-inset: root.has-track ? Theme.mini-h : 0px;
+        row-tapped(i) => {
+            root.row-tapped(i);
+        }
+        back => {
+            root.back();
+        }
+    }
+
+    if root.screen == 0 && root.has-track: MiniPlayer {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        title: root.track-title;
+        artist: root.track-artist;
+        tint: root.track-tint;
+        playing: root.playing;
+        open => {
+            root.open-now-playing();
+        }
+        toggle => {
+            root.toggle();
+        }
+    }
+
+    if root.screen == 1: NowPlayingScreen {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        title: root.track-title;
+        artist: root.track-artist;
+        album: root.track-album;
+        tint: root.track-tint;
+        playing: root.playing;
+        progress-px: root.progress-px;
+        elapsed: root.elapsed;
+        remaining: root.remaining;
+        queue-text: root.queue-text;
+        back => {
+            root.back();
+        }
+        toggle => {
+            root.toggle();
+        }
+        next => {
+            root.next();
+        }
+        previous => {
+            root.previous();
+        }
+    }
+
+    StatusBar {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        clock: root.clock;
+        battery: root.battery;
+        playing: root.playing;
+        background: root.screen == 1 ? transparent : Theme.bg;
+    }
+
+    // Screen off: black, and touch is swallowed. Buttons stay live in Rust.
+    if !root.screen-on: Rectangle {
+        background: #000000;
+        TouchArea { }
+    }
+}

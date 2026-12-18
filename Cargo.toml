@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+dacos-events = { path = "crates/dacos-events" }
+dacos-ui = { path = "crates/dacos-ui" }
+dacos-ui-model = { path = "crates/dacos-ui-model" }
+
+# Size first; the hot paths (decoder, DSP, renderer, dot products) get
+# opt-level 3 per crate once those crates exist. See docs/software-architecture.md §4.
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true

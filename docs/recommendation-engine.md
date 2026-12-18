@@ -1,0 +1,587 @@
+# DACOS: Recommendation Engine
+
+Draft v0.2 · 2026-12-18 · Part of the [DACOS PRD](PRD.md)
+
+> **What changed in v0.2.** The product is the same: 3–6 stable Daily Mixes built offline on the player, plus a weekly list of music you don't own. The engine behind it is redesigned for the TempoTec Variations V1 (1 GHz MIPS, 64 MB RAM) and against current research. §9 lists every change. The v0.1 design is kept in [archive/v0.1-custom-hardware](archive/v0.1-custom-hardware/recommendation-engine.md).
+
+> **Evidence levels.** Formulas marked *starting value* are engineering judgment to be tuned, not evidence-backed. Every runtime and memory figure is arithmetic, not a measurement, until spike 4 runs on the device ([PRD §8.1](PRD.md#81-first-spikes)).
+
+**In one line:** the Mac listens to the music, the player decides what to play. A Mac companion (`dacos-sync`) computes audio embeddings once and writes about 14 MB of compact sidecar files per 50,000 tracks to the microSD. The player logs every play, turns that log into two scores per track (how much you want it now, and whether you finish it), clusters your albums into 3–6 tastes, and builds each mix from three pools (familiar, rediscover, unheard) in an estimated 5–15 s and about 2.5 MB of RAM per day.
+
+Everything on the player lives in the `dacos-rec` crate, a plain Rust library with no OS dependencies, so the identical code runs in the Mac replay harness.
+
+> **Implementation status (2026-12-18).** The event log (`crates/dacos-events`) and the **v0 engine** (`crates/dacos-rec`: scores, album clustering, three-pool mixes on tag similarity) are written and tested on synthetic libraries. Nothing has run on the device or on real listening history yet. §10 lists where the code differs from this document.
+
+---
+
+## 1. Overview
+
+```mermaid
+flowchart LR
+    subgraph Mac["Mac companion: dacos-sync (at sync time)"]
+        AN["analyze<br/>Discogs-EffNet embedding<br/>+ style labels + DSP features"]
+        KNN["PCA → 64-d int8<br/>24-nearest-neighbour graph"]
+        DISC["discover<br/>ListenBrainz / MusicBrainz<br/>→ pool of 300–600 candidates"]
+        EVAL["import · replay · report"]
+        AN --> KNN
+    end
+    subgraph Card["microSD: /.dacos/"]
+        SIDE["rec/ sidecars<br/>(read-only on the player)"]
+        POOL["discover/pool.bin"]
+        LOG["events.log<br/>(append-only)"]
+    end
+    subgraph Player["Player: dacos-rec"]
+        SC["Activation + valuation<br/>(daily, from the whole log)"]
+        CL["Album clusters<br/>(weekly, daily re-assignment)"]
+        MIX["Daily Mixes ×3–6<br/>pools → select → sequence"]
+        PICK["Discover: weekly pick of 30"]
+    end
+    KNN --> SIDE
+    DISC --> POOL
+    LOG --> EVAL
+    LOG --> DISC
+    SIDE --> CL
+    SIDE --> MIX
+    LOG --> SC --> CL --> MIX
+    POOL --> PICK
+    MIX -->|plays, skips, likes| LOG
+    PICK -->|save, dismiss| LOG
+```
+
+**What runs where**
+
+| Work | Mac companion | Player |
+|---|---|---|
+| Audio decode at scale, neural embedding, style labels | ✔ | ✘ (not feasible, §2.3) |
+| Tempo, key, loudness, intro/outro features | ✔ | Fallback only, for tracks with no sidecar |
+| PCA, quantisation, neighbour graph, album vectors | ✔ | ✘ |
+| MusicBrainz ID lookup, history import | ✔ | ✘ |
+| Discovery: API calls, candidate pool, cover art | ✔ first | Weekly pick of 30; Wi-Fi pool refresh later (§5.4) |
+| Event logging | — | ✔ live, from day one |
+| Activation, valuation, clustering, mix building, sequencing | — | ✔ daily / weekly |
+| Evaluation and replay | ✔ (same crate) | Rolling counters on a debug page |
+
+---
+
+## 2. Data
+
+### 2.1 Signals
+
+| Signal | Source | Notes |
+|---|---|---|
+| Metadata | Tags (`lofty`) | Artist, album artist, album, genre, year, duration, MusicBrainz IDs, ISRC |
+| Play events | `dacos audiod` | Start time, fraction listened, end reason, context, output route |
+| Explicit feedback | UI and buttons | ♥ like, hide track/artist, "not for this mix", discover save / dismiss |
+| Audio embedding | Mac companion | 64-d int8 per track, from Discogs-EffNet |
+| Style labels | Mac companion | Top 3 of 400 Discogs styles per track; they name the mixes |
+| DSP features | Mac companion (player as fallback) | Tempo, key (Camelot), loudness, energy, separate intro and outro tempo/energy |
+| Co-play | Derived from the event log | Sparse, album-level and for the most-played tracks only |
+
+### 2.2 Event log
+
+**Build this first.** Listening data not logged cannot be recovered later, and every later improvement is judged against it. It records from the first day DACOS plays music, even while the recommender itself is a stub.
+
+- Append-only file `/.dacos/events.log` on the microSD, 16 bytes per event, little-endian, with a periodic backup to `userdata`.
+- 100 plays a day for ten years is 365,000 events ≈ 5.8 MB. The daily job **re-scans the whole log**, so there is no incremental state to corrupt.
+- **The format is frozen as version 1** in `crates/dacos-events`, guarded by a golden-bytes test. Plays and feedback actions (like, hide, "not for this mix", discover save/dismiss) share the one log.
+
+```
+header, 16 bytes:  "DCEV" · version (1) · record size (16) · 10 reserved bytes
+
+record, 16 bytes:
+subject      u32   track id (stable: assigned once by the library, never reused);
+                   artist id for hide-artist; pool item id for discover actions
+time         u32   Unix seconds (UTC) when the play started
+listened_s   u16   seconds actually heard
+duration_s   u16   track duration in seconds
+kind         u8    how the play ended: finished | skipped | replaced | stopped | failed
+                   or the feedback action: like | hide | not-for-mix | discover-save | …
+context      u8    low 4 bits: mix | album | artist | search | shuffle-all | playlist |
+                   discover | radio | folder | queue; high 4 bits: experiment variant (0 = none)
+env          u8    output route (2 bits) · daypart (2 bits) · weekend · clock untrusted ·
+                   imported · user started
+context_id   u8    mix slot, playlist number, …
+```
+
+- **Seconds, not a fraction.** The skip rules need "under 2 s" and "under 30 s", and storing the duration beside the listened time keeps the record meaningful after a track leaves the library.
+- **"Replaced" is its own ending:** the user started something else. It is weaker evidence than pressing next.
+- **"User started"** separates a track the user picked from one that auto-advanced, which is what the intent multiplier needs.
+- **Derived at scan time, not stored:** sessions, skip streaks, and what happened next.
+- **Compatibility:** unknown kinds and contexts are preserved, never rejected. A later version may append fields; readers take the record size from the header. A partial record left by a power cut is cut off when the log is next opened.
+- The track id must stay stable across library rescans and sidecar rebuilds.
+
+### 2.3 Audio analysis happens on the Mac
+
+**Why not on the player.** No current music embedding model fits. MERT is about 380 MB of weights, MuQ about 1.2 GB, the CLAP music checkpoint is 2.35 GB. Even a small EfficientNet-class model is estimated at 15–30 s per track on a scalar 1 GHz MIPS core: 9–17 days of continuous CPU for 50,000 tracks. v0.1's "about 2 s per track" is not achievable with a neural model on this chip.
+
+**Model: Essentia Discogs-EffNet** (ONNX, 1280-d). It was built for similarity, it is a small CNN, and it comes with a 400-style Discogs classifier that names mixes for free. Licence: **CC BY-NC-SA 4.0** (v0.1 said NC-ND; that was wrong). Fine for a personal non-commercial project, a blocker for anything commercial. MAEST is the upgrade if style accuracy disappoints.
+
+**`dacos-sync analyze`** (runs when music is copied; `ort` crate with the Core ML provider):
+
+```
+for each new or changed audio file:
+  decode with Symphonia → mono
+  A. 16 kHz → mel front end matching Essentia's → Discogs-EffNet
+       mean-pool patch embeddings over the whole track   → 1280-d float (cached on the Mac)
+       style head                                        → top 3 of 400 styles with weights
+  B. DSP at native rate
+       EBU R128 loudness, tempo, key → Camelot, energy, spectral stats;
+       separate tempo and energy for the first and last 20 s (for transitions)
+  C. identity
+       MusicBrainz recording / artist / release-group IDs and ISRC from tags; content hash
+after all files:
+  project with a frozen, versioned PCA basis to 64-d → L2-normalise → one global scale → i8
+  build the 24-nearest-neighbour graph over the library
+  flag gapless-continuous track pairs (never split them in a mix)
+  write the sidecar files
+```
+
+- The 1280-d floats stay on the Mac (about 256 MB for 50,000 tracks) so the basis, dimension or quantisation can change later without re-analysing audio.
+- **One global int8 scale**, not per-dimension, keeps integer dot products proportional to cosine.
+- **Golden test before trusting any embedding:** the Rust mel front end must match Essentia's Python output on about 10 tracks (cosine > 0.99).
+- **Acceptance test:** recall@20 of the int8 64-d neighbours against the float 1280-d neighbours ≥ 0.85 on the owner's own library; otherwise use 96-d.
+
+**Sidecar files** (`/.dacos/rec/`, fixed-width rows indexed by a dense track index; the player reads them and never writes them)
+
+| File | Row | 50,000 tracks | Content |
+|---|---|---|---|
+| `manifest.json` | — | < 1 KB | Model id, `pca_version`, schema version, track count, build time |
+| `tracks.idx` | 16 B | 0.8 MB | Stable track id, content hash, flags |
+| `vec64.i8` | 64 B | 3.2 MB | Quantised embedding |
+| `feat.bin` | 48 B | 2.4 MB | Tempo, key, loudness, energy, intro/outro tempo and energy, year, duration, top-3 style ids + weights, artist and album index |
+| `knn.bin` | 96 B | 4.8 MB | 24 nearest neighbours with similarity |
+| `ids.bin` | 48 B | 2.4 MB | MusicBrainz recording, artist and release-group IDs (used by discovery) |
+| `albumvec.i8`, `styles.txt` | — | about 0.3 MB | Mean embedding per album; the 400 style names |
+| **Total** | | **≈ 14 MB** | |
+
+**Tracks with no sidecar row** (copied from another computer) still join mixes through artist, album and tag links. Optionally the player computes bliss-style DSP features for them while charging (estimated 1–2 s per track). `bliss-rs` is GPL-3.0, so either accept that for the firmware or re-implement the public features.
+
+### 2.4 Similarity
+
+| Stage | Track similarity |
+|---|---|
+| **v0 (no audio analysis yet)** | Metadata only: same album 1.0 · same artist 0.8 · shared genre tag 0.3 · same decade 0.1 |
+| **v1** | Cosine of the 64-d int8 vectors: `i8 × i8` accumulated in `i32` (maximum 64 × 127² ≈ 1.03 M, no overflow) |
+| **v2** | v1 blended with co-play (sparse track edges, album-level PMI) |
+
+Brute force is fine: one query against 50,000 vectors is 3.2 M multiply-adds, an estimated 20–30 ms. No approximate-nearest-neighbour index is needed.
+
+---
+
+## 3. Two scores replace one
+
+v0.1 used a single exponentially decayed sum with a 21-day half-life, squashed by a logistic curve. It has three faults:
+
+1. **It forgets too fast for an owned library.** A play from 90 days ago keeps about 5% of its weight; under a power law it keeps about 10%. An album loved last spring vanishes.
+2. **It mixes "how much" with "how well".** A track played 100 times and skipped 30 times looks like one played 70 times and never skipped.
+3. **The squash saturates.** Every favourite maps to about 1.0, erasing the order among them.
+
+**The evidence.** In a study of relistening on Last.fm data, ACT-R base-level activation (a power-law sum over past plays) was the best single predictor; the default decay of 0.5 did nearly as well as a fitted one; and **embedding similarity alone was no better than noise**. v0.1's largest scoring term was `0.45·sim`. So: similarity decides which taste a track belongs to; activation and valuation decide which tracks get picked.
+
+### 3.1 Event reward
+
+For an event on a track of duration `D` with `L` listened, `r = L / D` (*starting values*):
+
+```
+completed      r ≥ 0.8 or L ≥ 240 s                → positive, weight 1.0
+partial        0.3 ≤ r < 0.8                        → positive, weight 0.3
+early skip     r < 0.3 and L < 30 s                 → negative, weight c(e)
+session end    stop/pause with nothing after it     → ignored (censored, not a skip)
+
+intent multiplier on positives:   manual pick / album / search   1.0
+                                  auto-advance inside a mix      0.5
+skip context weight c(e):         L < 2 s (flicking through)     0.1
+                                  3+ skips within 60 s           0.3 each
+                                  next action is a manual pick   0.3
+                                  whole-library shuffle          0.5
+                                  otherwise                      1.0
+```
+
+### 3.2 Activation: how much you want it now
+
+```
+B(t) = ln Σ_j  w_j · max(Δt_j, 0.25 day)^(−d),      d = 0.5
+```
+
+Summed over the positive events `j` on track `t`; `w_j` is the positive weight times the intent multiplier. Fit `d` once on imported history by grid search over {0.3, 0.5, 0.7, 0.9}.
+
+### 3.3 Valuation: do you finish it when it plays
+
+A hierarchical Beta model, so a track with little history borrows from its album, and the album from its artist:
+
+```
+global   p_g = overall completion rate
+artist   p_a = (C_a + 5·p_g) / (N_a + 5)
+album    p_b = (C_b + 4·p_a) / (N_b + 4)
+track    α = 3·p_b + Σ decayed positives        β = 3·(1 − p_b) + Σ decayed c(e)
+         q = α / (α + β)                        decay half-life 180 days
+like     α += 6, never decayed
+hide     excluded everywhere
+```
+
+A never-played track with no artist or album history takes its prior from the similarity-weighted mean `q` of its audio neighbours that have at least 3 exposures.
+
+### 3.4 How the scores are used
+
+| Quantity | Use |
+|---|---|
+| `exp(B)` | Weight of a track as a taste seed; ranking in the Familiar pool |
+| `q` | Gate: drop candidates with `q < 0.35` after ≥ 4 exposures |
+| `q̃ ~ Beta(α, β)` (Thompson sample, date-seeded) | Ranking in the Rediscover and Unheard pools, so uncertain tracks get a fair first try |
+| Last-play time | Satiation: excluded if played < 24 h ago; half score if < 72 h |
+
+Satiation stays a separate rule because recency inside the activation formula would otherwise promote yesterday's obsession.
+
+### 3.5 Context, co-play and the clock
+
+- **Time of day:** per-track context is too sparse. Keep one small table per cluster (4 dayparts × weekday/weekend, with add-one smoothing) and use it only to order mixes on the home screen. The **output route** (Bluetooth vs wired) is a free extra context signal; log it from day one even though v0 ignores it.
+- **Co-play:** track-level co-occurrence embeddings are not feasible for one listener (about 2.5 plays per track on average). Use co-play two cheaper ways: top-8 co-played tracks by positive PMI for the few hundred most-played tracks, and album-level PMI as a clustering signal. Ignore adjacent tracks of one album played in album order.
+- **Clock:** decay needs trustworthy time. The V1 has Wi-Fi, so network time is available once Wi-Fi is brought up; before that the companion sets the clock at each sync. Whether the V1 keeps time across power-off is unknown, so when the clock is untrusted the engine falls back to counting "listening days".
+
+---
+
+## 4. Daily Mixes
+
+### 4.1 Taste clusters: albums, not tracks
+
+v0.1 clustered 500 individual tracks with randomly seeded k-means. That lets one replayed album become its own cluster, moves membership from day to day, and picks "the 400 tracks nearest the centroid", which are the most average tracks and the same ones every day. Spotify describes Daily Mix as clustering a listener's most-played *artists* into up to six mixes.
+
+1. **Units:** the top 600 albums by activation (fall back to artists where album tags are poor).
+2. **Similarity between albums** (*starting weights*):
+   ```
+   W(a,b) = 0.5·cos(audio_a, audio_b) + 0.3·cos(style_a, style_b) + 0.2·coplay_pmi(a,b)
+   ```
+   Missing components drop out and the rest are renormalised. In v0, `style` comes from file genre tags and there is no audio term.
+3. **Algorithm:** average-linkage agglomerative clustering, activation-weighted. Deterministic, no initialisation.
+4. **Choosing K:** try each cut of the tree, dissolve clusters holding less than 8% of activation mass into their nearest neighbour, and keep the cut with 3…6 clusters that has the best **separation**: each album's similarity to its own cluster minus its similarity to the nearest other cluster, weighted by activation. (Within-cluster similarity alone always prefers the maximum six clusters, because sub-groups of one taste are tighter than the taste as a whole. Building v0 showed this.)
+5. **Stability:**
+   - Re-cluster **weekly**, or when more than 25% of activation mass sits in albums not seen at the last clustering.
+   - **Daily, only re-assign:** an album keeps yesterday's cluster unless another is better by a margin (hysteresis, e.g. 0.05).
+   - Match new clusters to old slots by brute force over at most 720 permutations. The Hungarian algorithm is unnecessary.
+   - A slot keeps its number and colour until its cluster dies.
+6. **Naming:** title = the one or two Discogs styles with the highest lift in the cluster, e.g. "Hard Bop · Modal". Subtitle = top three artists. Fallback: "Daily Mix N".
+7. Cutting the same tree one level deeper gives **sub-styles** for the calibration step below.
+
+Not chosen: HDBSCAN (cluster count uncontrollable), mixture models (random starts), Leiden on a graph (randomised, no verified Rust implementation). No published evidence compares clustering methods on one person's library, so the hysteresis margin and name stability are things to measure in replay.
+
+### 4.2 Building one mix (50 tracks)
+
+v0.1 added similarity, familiarity and rediscovery terms that are not on comparable scales. The replacement is three pools with quotas.
+
+| Pool | Membership | Score | Default share |
+|---|---|---|---|
+| **Familiar** | Activation above the cluster median | taste × activation × valuation | 55% |
+| **Rediscover** | ≥ 3 exposures, `q ≥ 0.6`, not played for 60 days | taste × `q̃` × staleness (rises to 1 at 180 days) | 20% |
+| **Unheard** | < 2 exposures | taste × `q̃` | 25%, **never below 15%** |
+
+```
+for each cluster c, largest activation mass first:
+  seeds     = top 60 tracks of c by exp(B)
+  medoids   = 8 representative seeds (farthest-point sampling)
+  shortlist = 1500 library tracks with the highest max-cosine to any medoid,
+              minus hidden, played < 24 h ago, or used by an earlier mix today
+  taste(t)  = Σ_s a_s · exp(κ·(cos(v_t, v_s) − 1)),   κ ≈ 8     # kernel density over the seeds
+
+  pick 50, pool by pool:
+      argmax [ score + τ·Gumbel(seed) − 0.3·max cosine to already-picked − λ·ΔKL(sub-style) ]
+      caps: ≤ max(3, 15% of the mix) per artist, ≤ 2 per album
+      freshness: ≤ 40% overlap with this slot's last 3 mixes
+  store a reason code and reference for every pick (§4.5)
+  order (§4.3)
+```
+
+- **Kernel density instead of centroid distance** follows the real shape of the taste and stops the same "average" tracks winning daily.
+- **A candidate must resemble at least one seed** (similarity to its closest seed ≥ 0.2 on tag similarity). Unrelated music is never used as padding: if a taste is thin, the artist and album caps are loosened once (doubled), and after that the mix is simply shorter.
+- **Heard and unheard tracks are shortlisted separately** (1,500 each). One shared shortlist fills with the tracks nearest the seeds, which are the ones already played, and starves the Unheard pool in a large library.
+- **Date-seeded Gumbel noise** gives daily variety while staying reproducible: every random draw uses a generator seeded by `hash(date, slot, track)`, so regenerating after a reboot gives the identical mix.
+- **Calibration** (Steck's re-ranking) keeps sub-styles in proportion to how much of each you play.
+- **The Adventurousness setting** moves the quotas, but never the 15% Unheard floor.
+- The familiar-heavy default is supported by data: on Deezer about 84% of tracks in listening sessions are repeats. Unheard and forgotten tracks get their own pools because "discovery inside what you already own" is what a local library can do that streaming cannot.
+
+### 4.3 Sequencing
+
+```
+cost(a → b) = 0.40·(1 − cos(v_a, v_b))
+            + 0.20·tempo_dist(outro_a, intro_b)        # half / double time allowed
+            + 0.15·|energy_out_a − energy_in_b|
+            + 0.15·|energy_b − arc(position_b)|        # target energy curve
+            + 0.10·camelot_dist(a, b)
+hard rules: same artist ≥ 4 positions apart · never 3 Unheard in a row ·
+            first 3 tracks are top-activation anchors · gapless-continuous pairs never split
+method:     greedy chain → 2-opt → or-opt (single-track moves), n = 50
+```
+
+- **Outro → intro features:** a transition is heard at the boundary, not on whole-track averages.
+- **A target energy arc** (gentle rise to about two-thirds, then ease off) stops pure smoothness from grouping near-identical tracks.
+- **Key weight drops from 0.25 to 0.10:** harmonic mixing matters for beat-matched crossfades and little across a gap between whole tracks.
+- These weights are *starting values* with no cited evidence; only listening tests can validate them.
+- v0 has no audio features: three top-activation anchors by different artists open the mix, Unheard tracks are spread evenly through the rest, and artists are kept four positions apart (placing the artist with the most tracks left first).
+
+### 4.4 Refresh and feedback during the day
+
+- The `mixes` job is due when the local date has changed since its last success and local time is ≥ 04:00. It runs at the next idle moment as a short-lived `dacos rec` process.
+- A **skip** or **like** updates the scores for tomorrow; today's mix keeps its order.
+- **"Not for this mix"** removes the track from that queue now and adds a negative weight for that cluster only.
+- **Hide** removes the track everywhere, now.
+- **v2, live adaptation:** after two consecutive skips, reorder only the unplayed tail (Familiar forward; the skipped artists and near neighbours back).
+
+### 4.5 Explanations
+
+Every pick stores `(reason code u8, reference id u24)`. The reference falls out of the scoring loop, so explanations are faithful to the computation.
+
+| Code | Text shown |
+|---|---|
+| FAMILIAR | "On repeat lately" |
+| REDISCOVER | "You played this a lot in March 2025" (v0 stores the last-played date instead: "Not played since March 2025") |
+| UNHEARD_ARTIST | "Unplayed, from an artist you play a lot" |
+| UNHEARD_SIMILAR | "Sounds like *track*" |
+| COPLAY | "You often play this with *track*" |
+| DISCOVER_SIMILAR | "Fans of *artist* also play this" |
+| DISCOVER_GAP | "An album by *artist* you don't have" |
+| DISCOVER_FRESH | "New release from *artist*" |
+
+### 4.6 Cold start
+
+- **Import history** with the companion (§7.1); imported events count at half weight.
+- **No history at all:** "Library Mixes" from clustering the whole library at album level with uniform weights.
+- **Ownership is a signal:** albums added in the last 30 days get a decaying activation bonus and a "New in your library" shelf.
+- Switch from Library Mixes to personal mixes after about 30 completed plays, cluster by cluster.
+
+### 4.7 Guarding against the recommender rewarding itself
+
+A single-user recommender trained on its own output drifts toward itself.
+
+1. An auto-advanced completion inside a mix counts 0.5; a track you chose counts 1.0.
+2. Never less than 15% Unheard per mix.
+3. Cluster shares are computed from **intentional** listening only, so a mix left running does not inflate its own cluster.
+4. A track appears in mixes on at most 2 of the last 7 days unless it is in the top activation decile.
+5. The 8% mass rule and square-root slot allocation keep small tastes alive.
+6. After 90 minutes with no button press, completions count at reduced weight.
+
+### 4.8 Extra playlists from the same engine (later)
+
+On Repeat (top activation, 30 days) · Rewind (high valuation, not played in 90 days) · Deep Cuts (unheard tracks by top artists) · Track Radio and Album Radio from the neighbour graph · a "Bridge" playlist between two mixes.
+
+---
+
+## 5. Discovery
+
+### 5.1 What changed in the outside world
+
+- **ListenBrainz now needs a token.** Since 11 December 2025, LB Radio requires a login and API users must send an Authorization header (MetaBrainz attributed the change to AI scrapers). v0.1's anonymous default is gone. The new default is **a free account token with no listens submitted**.
+- **Spotify is unusable for discovery.** Recommendations and audio features were removed for new apps in November 2024; in 2026 the hobby tier gained a Premium requirement and lost popularity and top-tracks. It remains useful only for importing your own history.
+- **No official similar-artist dump exists**, so v0.1's "offline graph pack" option is impractical.
+
+### 5.2 Where discovery runs
+
+The V1 has 2.4 GHz Wi-Fi, so on-device discovery is possible. The companion still goes first.
+
+| Consideration | Mac companion at sync | On the player over Wi-Fi |
+|---|---|---|
+| ListenBrainz token | Stored on the Mac | Stored on the player |
+| TLS and HTTP | Trivial | `rustls` on MIPS is unconfirmed |
+| Memory | Unlimited | A sibling device had about 13 MB available with Wi-Fi on |
+| Power | Mains | 3–5 minutes of radio; charger only |
+| Quality | Full-precision vectors | Metadata and co-listening scores only |
+| Freshness | Only when you sync | Whenever a known network and charger are present |
+| Cost to build | None beyond the companion that embeddings already require | Wi-Fi is the last hardware piece in the bring-up order |
+
+**Decision:** build discovery in the companion first, around a **pool**, which is what makes the two paths compatible. The on-device path is later a second implementation of the `DiscoverySource` trait that refills the same pool. A phone link over Bluetooth LE is not worth its cost for one developer.
+
+### 5.3 Companion pipeline (`dacos-sync discover`)
+
+1. **Read from the card:** event log, wishlist, dismissed items, current clusters.
+2. **Seeds:** top 40 artists by activation, at least 4 per cluster. Hidden artists are never seeds.
+3. **Candidates:**
+   - ListenBrainz Labs `similar-artists` and LB Radio artist mode per seed.
+   - LB Radio tag mode with each cluster's top styles.
+   - **Album gaps:** MusicBrainz release groups by owned top artists that are missing from the library.
+   - **Fresh releases:** one call for the last 90 days, intersected locally (reveals nothing about the library).
+4. **Filter:** owned (MBID → normalised artist + title → fuzzy), hidden, dismissed, shown in the last 8 weeks.
+5. **Score** (*starting weights*):
+   ```
+   score(c) = Σ_seeds a_seed · sim_LB(seed, artist(c)) · (1 + 0.3·ln(distinct supporting seeds))
+            + 0.3 · style_match(c, cluster)
+            − 0.2 · popularity_percentile(c)
+            − 1.0 · near_dismissed(c)
+   ```
+6. **Write a pool of 300–600 candidates** to `/.dacos/discover/pool.bin`: metadata, reason, cluster, score, link payload, and cover art already converted to RGB565.
+
+- **The album is the unit of discovery.** People buying FLAC buy albums. Suggested mix of the 30: about 60% new artists, 25% missing albums by owned artists, 15% fresh releases.
+- **Etiquette:** at most one call per second, a descriptive User-Agent with the project's URL (never the user's contact details), similar-artist results cached for 30 days. A run takes an estimated 3–5 minutes in the background while files copy.
+- **Second source where ListenBrainz is thin:** Last.fm `artist.getSimilar` (non-commercial terms).
+
+### 5.4 On the player
+
+- **Weekly pick:** choose 30 unseen items from the pool, re-weighted by *current* cluster activation. Slots are shared across clusters by the square root of listening share, with at most 2 per artist and at least 60% new artists. A 500-item pool lasts 16 weeks without a sync.
+- **Actions:** ♥ Save (wishlist) · ✕ Not for me · **Get it** (full-screen QR code to a MusicBrainz page or a store search). All are logged on the card and read at the next sync. The companion also lists the wishlist with clickable links, which is easier than scanning codes.
+- When a suggested album later appears in the library it is marked **acquired**, the strongest positive signal.
+- **Wi-Fi refresh (later).** v0.1's event-driven rule survives for it unchanged: run when ≥ 7 days have passed since the last success **and** the device is online, gated on charging, a known network and trusted time, with backoff on failure. Two cheaper uses of Wi-Fi come first: network time for the decay clock, and (opt-in only) submitting listens.
+
+### 5.5 Privacy
+
+| Mode | Leaves your machines | Stays local |
+|---|---|---|
+| **Default** (token, no listen submission) | Seed artist MBIDs, style tags, a User-Agent, the token | Play history, library contents, timestamps |
+| **Account mode** (opt-in) | The above plus submitted listens, which are **public** on ListenBrainz. This is the only route to real collaborative filtering. | Unplayed library contents |
+| **Offline** | Nothing | Everything; Daily Mixes are unaffected, Discover stops refreshing |
+
+Seeds sent with a token are attributable to that account. Imported third-party history stays in the companion's data folder on the Mac; the card needs only the derived events. Once on-device refresh is enabled the player itself talks to the network; until then it never does.
+
+### 5.6 Failure handling
+
+| Situation | Behaviour |
+|---|---|
+| No sync for weeks | Daily Mixes keep working; Discover keeps drawing from the pool until it runs out |
+| A source fails | Use the others; keep the old pool if too few new candidates come back (threshold to be chosen) |
+| Rate limited (HTTP 429) | Honour the reset header; resume in the same session if short |
+| ListenBrainz tightens access again | Token, proper User-Agent, 30-day cache, Last.fm as a second source |
+
+---
+
+## 6. Compute and storage budget (estimates)
+
+Assumptions: 100–200 M scalar int8 multiply-adds per second and 10 MB/s sequential card reads. **Neither is measured; both are the first thing to measure (spike 4).**
+
+| Step on the player | Estimate |
+|---|---|
+| Re-scan the whole event log (365,000 events) | 0.5–1 s |
+| Shortlists for six clusters in one pass over 50,000 vectors | 1–2 s |
+| Kernel-density taste scores on the shortlists | 0.2–0.4 s |
+| Weekly album clustering (600 albums) | < 1 s |
+| Selection and sequencing, per mix | about 0.1 s |
+| **Daily total** | **about 5–15 s** |
+| Full neighbour graph for 50,000 tracks | 15–60 min on the player, so it is built on the Mac |
+
+| Peak RAM for the daily job | Size |
+|---|---|
+| Per-track state (50,000 × 16 B) | 0.8 MB |
+| Album aggregates and vectors | 0.4 MB |
+| Album similarity matrix (weekly only) | 0.36 MB |
+| Shortlist, co-play table, I/O buffers | about 0.5 MB |
+| **Heap total** | **about 2–2.5 MB** |
+
+**Rules that make this hold**
+- Numbers live in **flat fixed-width files scanned sequentially in 64 KB chunks**; SQLite is for text and browsing. Per-row database overhead would turn a 0.1 s scan into seconds.
+- Integer dot products for vectors; ordinary `f32` for everything touching fewer than about 100,000 values a day (the chip has an FPU).
+- The job runs as its own short-lived process, so its memory returns when it exits.
+
+---
+
+## 7. Evaluation
+
+### 7.1 Importing history (`dacos-sync import`)
+
+| Source | Gives | Limits |
+|---|---|---|
+| Spotify extended streaming history | Timestamps, ms played, end reason, shuffle, skip flag | Another policy chose those tracks |
+| Last.fm / ListenBrainz scrobbles | Play timestamps | Positives only |
+| Music.app library | Play count, skip count, last played | Aggregates; one pseudo-event at "last played" |
+
+Map to local files by ISRC and MBID, then normalised artist + title with duration within ±3 s, then fuzzy match. Unmatched events become "ghost" plays that still feed artist-level activation and are ground truth for Discover. **Report the match rate; below about 60% replay means little.**
+
+### 7.2 Offline replay: a regression test, not a taste test
+
+```
+for each week D in the last 12 months of history:
+    fit everything on events before D
+    generate the mixes for D
+    compare with what was actually played in D … D+7
+```
+
+- **Metrics:** recall@50 and NDCG at track and artist level; calibration of `q` against what happened to tracks that *were* played; intra-list diversity; **mix stability** (day-to-day overlap of each slot's artists; share of days a slot keeps its name).
+- **Baselines to beat:** random, all-time top played, most recent, activation alone.
+- **What it cannot do:** the log came from a different policy, and unheard tracks can almost never score. **Do not tune the pool quotas on replay.** Use it to catch regressions, fit `d`, sanity-check valuation and measure stability.
+
+### 7.3 Online tests with one listener
+
+- **Interleaving for selection changes (preferred):** build a mix by alternately drafting from variant A's and B's rankings, tag each track with its variant id in the event log, and compare completion per variant within the same sessions.
+- **Randomised alternate days** (in blocks of two) for whole-list changes such as sequencing.
+- **Power:** detecting a skip-rate change from 25% to 20% needs about 1,100 presentations per arm, roughly 8 weeks of alternating days. One listener produces little data; change one thing at a time.
+
+### 7.4 Metrics that matter, in order
+
+1. Context-weighted early-skip rate inside mixes. **Target: under 25% after two weeks.**
+2. Completion rate, and tracks played before leaving a mix.
+3. Share of listening time spent in mixes.
+4. Unheard-pool completion: is exploration finding music you finish?
+5. Mix stability and library coverage.
+6. Discover: save rate and acquired rate.
+
+---
+
+## 8. Roadmap
+
+| | **v0: tags + history** | **v1: audio from the Mac** | **v2: graph, bandits, discovery** |
+|---|---|---|---|
+| Data | Event log (**first**), history import | Analyzer, sidecars, golden test | Co-play edges, album PMI |
+| Scores | Activation + valuation + satiation | Neighbour priors for unheard tracks | Thompson sampling on pool quotas |
+| Similarity | Metadata only | 64-d int8 audio + styles | + co-play |
+| Clustering | Agglomerative on genre tags | Blended audio + style; style-based names | + co-play term |
+| Mixes | Three pools, caps, Gumbel, reason codes; ordering by artist spacing | Kernel-density taste, calibration, outro→intro sequencing with an energy arc | Live skip-aware reordering; "right now" shelf |
+| Discovery | — | — | Companion pool, weekly pick, wishlist round trip; later Wi-Fi refresh |
+| Evaluation | Replay harness and baselines | Recall test for quantisation | Interleaving harness |
+| **Done when** | Replay beats the baselines at artist level; daily job < 15 s and < 3 MB on the device | int8 recall@20 ≥ 0.85; skip rate in mixes < 25% over two weeks; slot names stable on > 80% of days | Unheard completion within 10 points of Familiar; one interleaved experiment finished |
+
+**First three recommender spikes**
+1. On the player: int8 dot-product throughput, card read speed, event-log scan time.
+2. On the Mac: Discogs-EffNet through `ort` on 200 tracks, the golden test, the quantisation recall test.
+3. With real exports: import the owner's history, report the match rate, run the v0 replay.
+
+---
+
+## 9. What changed from v0.1
+
+| v0.1 | v0.2 | Why |
+|---|---|---|
+| On-device embeddings via `tract-onnx`, "about 2 s per track" | Embeddings computed on the Mac, shipped as int8 sidecars | No model fits 64 MB; estimated 15–30 s per track on this CPU |
+| 128-d int8 embedding + hashed metadata + DSP, concatenated | 64-d int8 Discogs-EffNet vector; styles and DSP kept as separate features | Cleaner similarity; styles name the mixes |
+| One affinity score, 21-day exponential half-life, logistic squash | Activation (power law, d = 0.5) + valuation (hierarchical Beta) | Forgets too fast; mixes "how much" with "how well"; saturates |
+| Skips discounted only in whole-library shuffle | Context-weighted skips; session ends are not skips | A skip's meaning depends on context |
+| Weighted spherical k-means on 500 tracks, Hungarian matching | Deterministic agglomerative clustering of 600 albums, weekly, daily hysteresis, permutation matching | Stability; one album must not become a cluster |
+| Candidates = 400 tracks nearest the centroid | Kernel density over the cluster's top seeds | Centroids pick the most average tracks |
+| `0.45·sim + 0.35·familiar + 0.20·rediscover` | Three pools with quotas (55 / 20 / 25) | Terms were not on comparable scales; similarity alone predicts poorly |
+| 70% familiar / 30% rediscovery | Familiar / Rediscover / **Unheard** with a 15% floor | Unplayed owned music deserves its own pool |
+| Whole-track transition cost, key weight 0.25 | Outro → intro cost, energy arc, key weight 0.10 | Transitions are heard at the boundary |
+| "Mix names from top artists" | Names from Discogs styles, artists as subtitle | Human-meaningful and stable |
+| Anonymous ListenBrainz mode | Free token, no listens submitted | LB Radio has required a token since Dec 2025 |
+| Discovery on the device over Wi-Fi | Companion first with a pool; Wi-Fi refresh later | Memory, TLS and bring-up order |
+| Offline graph pack (option D) | Dropped | No official similarity dump |
+| Essentia licence "CC BY-NC-ND" | CC BY-NC-SA 4.0 | Corrected |
+| SQLite tables for features and mixes | Flat fixed-width files for numbers; SQLite for text | Scan speed on this CPU |
+| Replay evaluation as the judge | Replay for regressions; interleaving for taste | The log came from a different policy |
+| **Unchanged** | Product behaviour, on-device mixes, date-seeded determinism, artist/album caps, reason strings, event-driven discovery rule, QR "get it", cold-start Library Mixes, no telemetry | |
+
+---
+
+## 10. What v0 does and does not implement
+
+Built and tested in `crates/dacos-rec` (58 unit and end-to-end tests on synthetic libraries):
+
+| Part | State in v0 |
+|---|---|
+| Event rewards (§3.1) | Implemented, including flick, streak, "replaced", shuffle and imported weights. The classifier streams the log with a five-play window. |
+| Activation and valuation (§3.2–3.4) | Implemented. The intent multiplier applies to both. |
+| Similarity (§2.4) | Tag-only: same album 1.0, same artist 0.8, shared genre 0.3, same decade 0.1. Albums: 0.6 genre cosine + 0.3 same artist + 0.1 closeness in years. |
+| Clustering (§4.1) | Implemented with the separation criterion, the 8% mass rule, slot matching by permutation, daily re-assignment with hysteresis, weekly re-clustering, and early re-clustering when 25% of activation is in unseen albums. |
+| Mix building (§4.2) | Three pools with quotas, the 15% Unheard floor, Thompson sampling, date-seeded Gumbel noise, diversity penalty, artist/album caps, the recent-overlap cap, the valuation gate, satiation, "not for this mix", hide. |
+| Sequencing (§4.3) | Anchors, even spread of Unheard, artist spacing. No tempo, energy or key. |
+| Cold start (§4.6) | Library Mixes below 30 positive plays. The switch to personal mixes is all at once, not cluster by cluster. |
+| Reasons (§4.5) | Stored per pick: Familiar, Rediscover (last played), Unheard from a known artist, Unheard close to a seed, Fits. |
+
+**Not in v0:** audio similarity and style-based names; calibration on sub-styles; co-play; the neighbour prior for never-played tracks; the per-track cap of 2 mix appearances in 7 days; the 90-minute passive-listening guard (the log has no button-press signal); the "listening days" fallback (plays logged with an untrusted clock get a nominal age of 30 days); time-of-day tables; discovery; history import and the replay harness.
+
+**Measured on the development Mac, not the player:** for a synthetic 50,000-track library with 365,000 events, scoring took about 40 ms and clustering plus six mixes about 220 ms (release build). This says the algorithms have the intended complexity; it says nothing yet about the player's CPU, where §6's estimates still stand until spike S4.
+
+**Determinism caveat:** the random integer stream is identical on every platform, but the float maths (`ln`, `exp`, `powf`) goes through each platform's library. A mix regenerated on the same machine is identical; the Mac and the player may differ in a tie.
+
+---
+
+## Sources
+
+- Relistening and repeat consumption: [Reiter-Haas et al. (ACT-R)](https://arxiv.org/abs/2108.02138) · [Tran et al., RecSys 2025 (REACTA, Deezer)](https://arxiv.org/abs/2507.17356)
+- Skips in context: [Google Research on YouTube Music](https://research.google/blog/transformers-in-music-recommendation/) · [Meggetto et al.](https://strathprints.strath.ac.uk/78436/)
+- Selection: [Steck, calibrated recommendations](https://dl.acm.org/doi/10.1145/3240323.3240372) · [Chapelle and Li, Thompson sampling](https://papers.nips.cc/paper/2011/hash/e53a0a2978c28872a4505bdb51db06dc-Abstract.html) · [Spotify on Daily Mix](https://newsroom.spotify.com/2018-05-18/how-your-daily-mix-just-gets-you/)
+- Models and tools: [Essentia models](https://essentia.upf.edu/models.html) · [`ort` Core ML provider](https://docs.rs/crate/ort/latest/source/src/ep/coreml.rs) · [MERT](https://huggingface.co/m-a-p/MERT-v1-95M) · [MuQ](https://github.com/tencent-ailab/MuQ) · [LAION-CLAP](https://huggingface.co/lukewys/laion_clap) · [bliss-rs](https://github.com/Polochon-street/bliss-rs) · [embedding quantisation](https://huggingface.co/blog/embedding-quantization)
+- Services: [MetaBrainz on the token requirement](https://blog.metabrainz.org/2025/12/11/we-cant-have-nice-things-because-of-ai-scrapers/) · [ListenBrainz API](https://listenbrainz.readthedocs.io/en/latest/users/api/) · [Labs similar-artists](https://labs.api.listenbrainz.org/similar-artists) · [Troi](https://github.com/metabrainz/troi-recommendation-playground) · [Spotify Feb 2026 changes](https://developer.spotify.com/blog/2026-02-06-update-on-developer-access-and-platform-security) · [Spotify data export guide](https://support.spotify.com/us/article/understanding-your-data/)
+- Full research report with all citations: [reports/DACOS on TempoTec V1.md](../reports/DACOS%20on%20TempoTec%20V1.md)

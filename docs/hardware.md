@@ -1,0 +1,173 @@
+# DACOS: Target Hardware (TempoTec Variations V1)
+
+Draft v0.2 · 2026-12-18 · Part of the [DACOS PRD](PRD.md)
+
+> **What changed in v0.2.** DACOS no longer targets a custom board. It targets an existing player: the **2025 TempoTec Variations V1**. This document is now an inventory of that device, not a design. The v0.1 custom-hardware design (i.MX 8ULP, ES9039Q2M, Kaleido 3 e-ink) is kept in [archive/v0.1-custom-hardware](archive/v0.1-custom-hardware/hardware.md).
+
+> **How far to trust this page.** Nothing here was measured by this project. Most facts come from a handful of one-person GitHub repositories created between October and December 2026, each based on a single unit. They agree with each other on the important points, but none is a vendor document. **Stage 0 of the [roadmap](PRD.md#8-release-plan) re-reads every fact below from the owner's own unit before it is relied on.** Each row carries an evidence level.
+
+**In one line:** a 1 GHz single-core MIPS Linux computer with 64 MB of RAM, no GPU, a 2-inch 240×320 touch LCD, six buttons, two CS43131 DACs, and one 2.4 GHz Wi-Fi + Bluetooth chip. Its firmware is unsigned, and other hobbyists already run replacement players on it.
+
+---
+
+## 1. Which "V1" this is
+
+"TempoTec V1" names two unrelated generations. Tools and firmware for one must never be used on the other, even though both use an update file called `v1.upt`.
+
+| | **2025 Variations V1 (the DACOS target)** | 2019 V1 / V1-A (not supported) |
+|---|---|---|
+| Tell-tale | 3.5 mm **and 4.4 mm** jacks, Wi-Fi | Two microSD slots, no Wi-Fi |
+| SoC | Ingenic X1600E | Unconfirmed (X1000-class by inference only) |
+| DAC | 2× CS43131 | None (V1) / AK4377ECB (V1-A) |
+| Modding | Active scene in 2026, documented firmware format, recovery image published | One old custom firmware, no documented unbrick route |
+
+---
+
+## 2. Block diagram
+
+```mermaid
+flowchart TB
+    BAT["Li-ion 1400 mAh"] --> PMIC["AXP2101 PMIC<br/>+ CW2015 fuel gauge"]
+    PMIC --> SOC
+
+    subgraph SOC["Ingenic X1600E"]
+        CPU["XBurst1 MIPS32r2<br/>1.0 GHz, FPU, single core"]
+        RAM["64 MB LPDDR2<br/>(in package)"]
+        SFC["SFC → SPI NAND 125 MiB"]
+        SLCD["SLCD (8080 bus)"]
+        AIC["I2S"]
+        OTG["USB 2.0 OTG (DWC2)"]
+        MSC["SD/SDIO hosts"]
+    end
+
+    SLCD --> LCD["ST7789 LCD 240×320<br/>RGB565"]
+    TOUCH["Hynitron CST8xx touch (I2C)"] --> CPU
+    KEYS["6 keys<br/>2 GPIO + 4 on an ADC ladder"] --> CPU
+    AIC --> DAC["2× CS43131<br/>I2C 0x30 / 0x33"]
+    DAC --> J35["3.5 mm"]
+    DAC --> J44["4.4 mm balanced"]
+    MSC --> SD["microSD (music)"]
+    MSC -->|SDIO + UART| RADIO["BCM43438-A1<br/>Wi-Fi b/g/n 2.4 GHz + Bluetooth"]
+    OTG --> TYPEC["USB-C via TCS1421 switch"]
+```
+
+---
+
+## 3. Inventory
+
+| Part | What is known | Evidence |
+|---|---|---|
+| SoC | Ingenic X1600 family: MIPS32r2 little-endian (o32), 1.0 GHz XBurst1 core with hardware FPU. No usable SIMD from Rust (LLVM has no MXU support). | Module names and kernel `vermagic` on one unit. **Chip marking never photographed**; "X1600E" is inferred from the 64 MB RAM. |
+| RAM | 64 MB (`mem=64M`). About **57 MB visible to Linux**; about **27 MB free with the stock player idle**. | Root shell on one unit |
+| Flash | SPI NAND, 125 MiB, 128 KiB erase blocks, 7 MTD partitions (see §4). Part number unknown. | `/proc/mtd` and a full dump by one owner |
+| Display | ST7789, 240×320, 16 bpp RGB565, 8-bit 8080 bus, `/dev/fb0` with a 240×640 virtual area. About 200 ppi, 30.5 × 40.6 mm active area. | `lsmod`, sysfs, stock scripts; ppi is arithmetic |
+| Touch | Hynitron CST8xx, single touch, evdev | Stock modules |
+| DAC / amp | 2× Cirrus CS43131 (integrated headphone drivers) at I2C 0x30 and 0x33. Outputs: 3.5 mm and 4.4 mm balanced. | I2C device-ID read. The vendor module is named `codec_cs43198_dual`, which is why some notes say CS43198. |
+| Audio driver layer | HiBy `sa_sound_hbc3000` on top of ALSA card 0. Output port is switched with a vendor control (`ot_device_analog_switch_port headset` / `balance`). | Module list, stock scripts |
+| Radios | Broadcom BCM43438-A1 (AP6212A-class) on SDIO: 2.4 GHz 802.11 b/g/n + Bluetooth. Stock uses the closed `cywdhd` Wi-Fi driver and Broadcom's proprietary BSA Bluetooth stack. | `/lib/firmware`, `dmesg`, process list. The advertised "Bluetooth 5.1" is doubtful for this chip. |
+| Buttons | Six. Left: Volume Up, Volume Down. Right: Power, Previous, Play, Next. Power and one skip key are GPIO keys (can wake the device); the other four sit on an ADC ladder. | Stock module scripts |
+| Power | AXP2101 PMIC, CW2015 fuel gauge, 1400 mAh cell | Drivers confirmed; capacity is the vendor spec |
+| USB | One USB 2.0 High-Speed OTG controller (DWC2) behind a TCS1421 Type-C switch. ADB, mass storage and USB-DAC modes exclude each other. | Stock scripts, USB descriptors |
+| Storage for music | One microSD slot | Vendor spec |
+| Stock software | HiBy OS: Linux **4.4.94+** (Ingenic SDK, PREEMPT, gcc 5.2), glibc 2.22, Buildroot 2020.02.1, BusyBox init, closed `hiby_player` | Firmware 1.2 unpack |
+| Stock battery life | 12.5 h on 3.5 mm, 10 h on 4.4 mm | One review measurement |
+
+---
+
+## 4. Flash layout and what DACOS may write
+
+| MTD | Name | Size | Contents | DACOS may write? |
+|---|---|---|---|---|
+| 0 | `uboot` | 512 KiB | Bootloader | **Never** |
+| 1 | `kernel` | 5 MiB | Main kernel (`xImage`) | Only through a `.upt`, and only from roadmap stage 6 |
+| 2 | `rootfs` | 45 MiB | Main root filesystem (squashfs) | Only through a `.upt` |
+| 3 | `kernel2` | 5 MiB | Recovery kernel | **Never** |
+| 4 | recovery `rootfs` | 24 MiB | Recovery OS (applies updates) | **Never** |
+| 5 | `ota` | 512 KiB | Slot flag used by the updater | **Never by hand** |
+| 6 | `userdata` | 45 MiB | UBIFS, mutable | Yes (small settings and backups only) |
+
+The reasoning behind these rules, the update file format and the recovery procedure are in [Software architecture §3](software-architecture.md#3-flashing-recovery-and-the-rules-that-never-bend).
+
+---
+
+## 5. Quirks that shape the design
+
+These matter more than the headline specifications.
+
+| Quirk | Consequence for DACOS |
+|---|---|
+| The audio driver allocates an **8 MiB physically contiguous buffer on every open**. After boot the largest free block is about 1 MiB, so re-opening the device without a reboot gives static. "The tight resource is contiguous memory, not total memory." | The audio process opens the ALSA device **once at boot and never closes it**. It must be written to not need restarting. |
+| The four ADC-ladder keys are only reported while some process is reading the input device. A key held before the reader starts is missed. | The shell keeps `/dev/input/event*` open at all times. |
+| The kernel labels the two skip keys backwards relative to where they physically sit. | Swap the two key codes in exactly one place. |
+| No working jack-detect signal has been found. The stock switch driver is loaded with its detect GPIO set to −1 and always reports a headset. | No auto-pause on unplug and no automatic 3.5/4.4 mm switching until a signal is found. Output selection is a user setting. |
+| Only Power and one skip key are wake sources. | "Press Play in a pocket while suspended" needs Power (or that skip key) first, or the device stays in a light idle state instead of full suspend while paused. |
+| One USB controller. | File transfer (mass storage) and ADB cannot be active together; USB-DAC mode is deferred (see [Software §8](software-architecture.md#8-audio-engine-dacos-audiod)). |
+| With Wi-Fi up, a sibling device (HiBy R1) had only about 13 MB of RAM available. | Radios are off by default; the audio read-ahead buffer shrinks while they are on. |
+
+---
+
+## 6. Recovery options, weakest last
+
+| Layer | How | Status |
+|---|---|---|
+| Run from the microSD | A hook in the stock root filesystem starts DACOS from the card and falls back to the stock player if it exits within 15 s | Proven by a community multiboot project on this device |
+| Built-in recovery | **Power + Volume Up from off** makes the recovery OS reflash `v1.upt` from the card | One owner cured a real boot loop this way; another project lists the combination as "not stated". **Rehearse it before relying on it.** |
+| USB boot ROM | Ingenic Cloner 2.5.80.2 with a community-hosted V1 image reflashes everything | **Unverified on the V1.** The button combination is not documented (the HiBy R1 uses Next held while plugging in), and Cloner has Windows and Ubuntu builds only, no macOS build. Do not count on it. |
+
+A sibling TempoTec V3 was reported hard-bricked in October 2025 with no working USB-boot combination. Treat a damaged bootloader as permanent.
+
+---
+
+## 7. Unknowns to resolve on the unit
+
+- [ ] SoC marking (X1600 vs X1600E) and firmware version (1.2 vs 1.3: the recovery's compatibility check differs)
+- [ ] UART pads (`ttyS2` at 3,000,000 baud gives a root shell; nobody has located the pads)
+- [ ] USB boot-ROM key combination
+- [ ] Audio master-clock arrangement (SoC PLL or dedicated oscillators), and whether an "HBC3000" FPGA sits in the audio path
+- [ ] Which sample rates and formats `hw_params` really accepts (the vendor's 384 kHz / DSD256 claims are marketing until read from the device)
+- [ ] What codec set-up `hiby_player` does itself, i.e. whether audio works with the stock player stopped
+- [ ] Whether the panel's tearing-effect (TE) signal is wired and whether the driver offers a vsync wait or page flip
+- [ ] Jack detection
+- [ ] Whether the clock survives power-off (battery-backed RTC in the PMIC)
+- [ ] Whether the USB-C port supplies 5 V in host mode
+- [ ] Suspend-to-RAM reliability under a custom userspace
+- [ ] Whether there is a vibration motor (none reported)
+
+---
+
+## 8. Reference devices and projects
+
+| What | Why it matters |
+|---|---|
+| **HiBy R1** (X1600E) | Closest sibling: same kernel family, Type-C switch, PMIC, fuel gauge, input drivers and radio class. Has a one-person mainline Linux 7.3 port and an official native Rockbox port (October 2026). |
+| Sonix (`mr-f0xx/sonix-player-tempotec-v1`) | An LVGL 9.6 replacement player running on the V1's vendor kernel in 15–18 MB. Proves the "stock kernel + new player" pattern on this exact panel. |
+| `Thundercok/tempotec-v1-multitool` | Hardware, firmware and recovery notes read from a real unit; a native C player with gapless FLAC through ALSA. |
+| `SunKun1145/tempotec-v1-multiboot` | The run-from-microSD hook with fallback to stock. |
+| `hiby-modding/hiby_os_crack` | Firmware tools, ADB and unbricking guides, the Cloner image, Ingenic Halley6 dev-board documents (the nearest thing to a datasheet). |
+| Rockbox X1600 / R1 port | The best driver source to read. Not a base for DACOS (single address space, no Bluetooth or Wi-Fi). |
+
+---
+
+## 9. What the v0.1 hardware plan had that this device does not
+
+| v0.1 plan | On the V1 |
+|---|---|
+| i.MX 8ULP, 1–2 GB RAM, GPU, audio DSPs | X1600E, 64 MB, no GPU, no DSP |
+| Always-on M33 co-processor for buttons | None; buttons are read by Linux |
+| Colour e-ink (Kaleido 3) with zero-power sleep screen | Backlit IPS LCD; screen off when idle |
+| ES9039Q2M + 4× OPA1622, selectable low-jitter oscillators | 2× CS43131 with integrated drivers; clocking undocumented |
+| QCC5181 module (aptX Lossless/Adaptive, LC3), Wi-Fi 6 | One BCM43438: SBC/LDAC/aptX via open encoders, 2.4 GHz Wi-Fi 4 |
+| Volume wheel, hold slider, assignable Action button | Six keys; lock and extra actions are done in software |
+| eMMC with A/B slots, verified boot | 125 MiB SPI NAND, stock recovery as the rescue slot, unsigned updates |
+| ~4000 mAh, ≥ 24 h target | 1400 mAh; stock measures 10–12.5 h |
+
+---
+
+## Sources
+
+- Device notes read from real units: [multitool hardware](https://github.com/Thundercok/tempotec-v1-multitool/blob/HEAD/docs/hardware.md) · [multitool firmware](https://github.com/Thundercok/tempotec-v1-multitool/blob/HEAD/docs/firmware.md) · [multitool recovery](https://github.com/Thundercok/tempotec-v1-multitool/blob/HEAD/docs/recovery.md) · [Compás V1 hardware notes](https://github.com/Starnished66/compas-firmware/blob/HEAD/docs/tempotec-v1-hardware.md)
+- Replacement players and boot hooks: [Sonix](https://github.com/mr-f0xx/sonix-player-tempotec-v1) · [multiboot](https://github.com/SunKun1145/tempotec-v1-multiboot) · [tempotec-v1-mod (recovery used on a real boot loop)](https://github.com/mykbas/tempotec-v1-mod)
+- Sibling device: [hiby-r1-linux device notes](https://github.com/mgcrea/hiby-r1-linux/blob/main/docs/r1-device.md) · [kernel notes](https://github.com/mgcrea/hiby-r1-linux/blob/main/docs/kernel.md)
+- Unbricking: [hiby_os_crack unbricking guide](https://github.com/hiby-modding/hiby_os_crack/blob/main/guides/UNBRICKING.md)
+- Specs and measurements: [HiFi Oasis database](https://www.hifioasis.com/dap/tempotec-variations-v1/) · [HiFi Oasis review](https://www.hifioasis.com/reviews/tempotec-variations-v1-review/) · [Mouser X1600/E page](https://www.mouser.ee/new/lumissil/lumissil-x1600-aiot-processors) · [TempoTec firmware page](https://www.tempotec.net/pages/firmware-download)
+- Full research report with all citations: [reports/DACOS on TempoTec V1.md](../reports/DACOS%20on%20TempoTec%20V1.md)

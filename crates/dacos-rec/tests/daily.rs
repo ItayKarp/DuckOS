@@ -1,0 +1,627 @@
+//! End-to-end tests of the daily job on a synthetic library.
+//!
+//! The library has six genres. The "listener" plays three of them (50%, 30%
+//! and 20% of the time), mostly finishing tracks, over 120 days.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
+
+use dacos_events::{Context, Event, Kind, Reader, Writer};
+use dacos_rec::rng::Rng;
+use dacos_rec::{
+    ClusterState, Daily, DailyParams, Library, MetadataSimilarity, Mix, Pool, ScoreParams, Scores,
+    Track, build_daily,
+};
+
+const NOW: u32 = 1_800_000_000;
+const DAY: u32 = 86_400;
+const TODAY: u32 = NOW / DAY;
+
+const GENRES: u32 = 6;
+const ARTISTS_PER_GENRE: u32 = 8;
+const ALBUMS_PER_ARTIST: u32 = 4;
+const TRACKS_PER_ALBUM: u32 = 10;
+const TRACKS_PER_GENRE: u32 = ARTISTS_PER_GENRE * ALBUMS_PER_ARTIST * TRACKS_PER_ALBUM;
+
+/// Track ids are 1-based and laid out genre → artist → album → track.
+fn genre_of(track: u32) -> u32 {
+    (track - 1) / TRACKS_PER_GENRE
+}
+
+fn artist_of(track: u32) -> u32 {
+    (track - 1) / (ALBUMS_PER_ARTIST * TRACKS_PER_ALBUM)
+}
+
+fn album_of(track: u32) -> u32 {
+    (track - 1) / TRACKS_PER_ALBUM
+}
+
+fn library() -> Library {
+    let total = GENRES * TRACKS_PER_GENRE;
+    Library::new(
+        (1..=total)
+            .map(|id| Track {
+                id,
+                artist: artist_of(id),
+                album: album_of(id),
+                genres: [1 + genre_of(id) as u16, 0, 0],
+                year: 1960 + 10 * genre_of(id) as u16 + (album_of(id) % 5) as u16,
+                duration_s: 240,
+                added: NOW - 400 * DAY,
+                hidden: false,
+            })
+            .collect(),
+    )
+}
+
+/// About ten album-context plays a day for 120 days, ending `ends_days_ago`.
+///
+/// Within a genre the listener knows only the first five artists, and only
+/// the first two albums of each; the rest of the genre is owned but unplayed.
+fn history(seed: u64, ends_days_ago: u32) -> Vec<Event> {
+    let mut rng = Rng::new(seed);
+    let mut events = Vec::new();
+    for day in (ends_days_ago..ends_days_ago + 120).rev() {
+        for n in 0..10u32 {
+            let genre = match rng.below(10) {
+                0..=4 => 0,
+                5..=7 => 1,
+                _ => 2,
+            };
+            let artist = rng.below(5) as u32;
+            let album = rng.below(2) as u32;
+            let track = rng.below(TRACKS_PER_ALBUM as usize) as u32;
+            let id = 1
+                + genre * TRACKS_PER_GENRE
+                + artist * ALBUMS_PER_ARTIST * TRACKS_PER_ALBUM
+                + album * TRACKS_PER_ALBUM
+                + track;
+            let finished = rng.below(10) < 8;
+            let mut e = Event::play(
+                id,
+                NOW - day * DAY - (10 - n) * 600,
+                if finished { 240 } else { 12 },
+                240,
+                if finished {
+                    Kind::Finished
+                } else {
+                    Kind::Skipped
+                },
+            );
+            e.context = Context::Album;
+            e.user_started = n % 3 == 0;
+            events.push(e);
+        }
+    }
+    events
+}
+
+fn run(lib: &Library, events: Vec<Event>, prev: Option<&ClusterState>, day: u32) -> Daily {
+    let now = day * DAY + DAY / 2;
+    let scores = Scores::compute(lib, events, now, &ScoreParams::default());
+    let sim = MetadataSimilarity::new(lib);
+    build_daily(lib, &scores, &sim, prev, &[], day, &DailyParams::default())
+}
+
+fn all_tracks(mixes: &[Mix]) -> Vec<u32> {
+    mixes
+        .iter()
+        .flat_map(|m| m.picks.iter().map(|p| p.track))
+        .collect()
+}
+
+fn dominant_genre(mix: &Mix) -> (u32, f32) {
+    let mut counts: HashMap<u32, usize> = HashMap::new();
+    for p in &mix.picks {
+        *counts.entry(genre_of(p.track)).or_default() += 1;
+    }
+    let (&genre, &n) = counts.iter().max_by_key(|&(&g, &n)| (n, g)).unwrap();
+    (genre, n as f32 / mix.picks.len() as f32)
+}
+
+#[test]
+fn a_listener_with_three_tastes_gets_mixes_for_them() {
+    let lib = library();
+    let daily = run(&lib, history(1, 2), None, TODAY);
+
+    assert!(!daily.state.cold);
+    assert!(daily.reclustered);
+    assert!(
+        (3..=6).contains(&daily.mixes.len()),
+        "{} mixes",
+        daily.mixes.len()
+    );
+
+    let mut genres_with_a_mix = HashSet::new();
+    for mix in &daily.mixes {
+        assert_eq!(mix.picks.len(), 50, "slot {}", mix.slot);
+        let (genre, share) = dominant_genre(mix);
+        assert!(
+            share >= 0.9,
+            "slot {} is only {:.0}% genre {genre}",
+            mix.slot,
+            share * 100.0
+        );
+        assert!(
+            genre <= 2,
+            "slot {} is built around unplayed genre {genre}",
+            mix.slot
+        );
+        genres_with_a_mix.insert(genre);
+    }
+    assert_eq!(
+        genres_with_a_mix.len(),
+        3,
+        "each of the three tastes has a mix"
+    );
+}
+
+#[test]
+fn mixes_respect_every_hard_rule() {
+    let lib = library();
+    let daily = run(&lib, history(2, 2), None, TODAY);
+    let params = DailyParams::default().mix;
+
+    let tracks = all_tracks(&daily.mixes);
+    let unique: HashSet<u32> = tracks.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        tracks.len(),
+        "no track in two mixes, or twice in one"
+    );
+
+    for mix in &daily.mixes {
+        let mut per_artist: HashMap<u32, usize> = HashMap::new();
+        let mut per_album: HashMap<u32, usize> = HashMap::new();
+        for p in &mix.picks {
+            assert!(lib.track_ix(p.track).is_some());
+            *per_artist.entry(artist_of(p.track)).or_default() += 1;
+            *per_album.entry(album_of(p.track)).or_default() += 1;
+        }
+        assert!(
+            per_artist.values().all(|&n| n <= 7),
+            "artist cap: {per_artist:?}"
+        );
+        assert!(
+            per_album.values().all(|&n| n <= params.max_per_album),
+            "album cap"
+        );
+
+        for w in mix.picks.windows(params.artist_gap) {
+            let artists: HashSet<u32> = w.iter().map(|p| artist_of(p.track)).collect();
+            assert_eq!(
+                artists.len(),
+                w.len(),
+                "same artist within {} tracks",
+                params.artist_gap
+            );
+        }
+        for w in mix.picks.windows(3) {
+            assert!(
+                !w.iter().all(|p| p.pool == Pool::Unheard),
+                "three unheard in a row"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_mix_explores_what_is_owned_but_unplayed() {
+    let lib = library();
+    let events = history(3, 2);
+    let played: HashSet<u32> = events.iter().map(|e| e.subject).collect();
+    let daily = run(&lib, events, None, TODAY);
+
+    for mix in &daily.mixes {
+        let unheard = mix.picks.iter().filter(|p| p.pool == Pool::Unheard).count();
+        let familiar = mix
+            .picks
+            .iter()
+            .filter(|p| p.pool == Pool::Familiar)
+            .count();
+        assert!(
+            unheard >= 8,
+            "slot {}: only {unheard} unheard (floor is 15%)",
+            mix.slot
+        );
+        assert!(
+            familiar >= 15,
+            "slot {}: only {familiar} familiar",
+            mix.slot
+        );
+        let never_played = mix
+            .picks
+            .iter()
+            .filter(|p| !played.contains(&p.track))
+            .count();
+        assert!(
+            never_played >= 5,
+            "slot {}: only {never_played} never-played tracks",
+            mix.slot
+        );
+    }
+}
+
+#[test]
+fn a_short_shortlist_does_not_crowd_out_unheard_tracks() {
+    // With room for only 60 candidates, the tracks nearest the seeds are all
+    // ones the listener already plays. Unheard tracks get their own shortlist.
+    let lib = library();
+    let events = history(13, 2);
+    let scores = Scores::compute(&lib, events, NOW, &ScoreParams::default());
+    let sim = MetadataSimilarity::new(&lib);
+    let mut params = DailyParams::default();
+    params.mix.shortlist = 60;
+    let daily = build_daily(&lib, &scores, &sim, None, &[], TODAY, &params);
+    assert!(!daily.mixes.is_empty());
+    for mix in &daily.mixes {
+        let unheard = mix.picks.iter().filter(|p| p.pool == Pool::Unheard).count();
+        assert!(unheard >= 8, "slot {}: only {unheard} unheard", mix.slot);
+    }
+}
+
+#[test]
+fn the_same_day_gives_the_same_mixes_and_the_next_day_different_ones() {
+    let lib = library();
+    let first = run(&lib, history(4, 2), None, TODAY);
+    let again = run(&lib, history(4, 2), None, TODAY);
+    assert_eq!(
+        first, again,
+        "regenerating after a reboot gives the identical result"
+    );
+
+    let tomorrow = run(&lib, history(4, 2), Some(&first.state), TODAY + 1);
+    assert!(!tomorrow.reclustered);
+    assert_eq!(tomorrow.mixes.len(), first.mixes.len());
+    assert_ne!(tomorrow.mixes, first.mixes, "there is daily variety");
+}
+
+#[test]
+fn mixes_keep_their_slot_and_taste_from_day_to_day() {
+    let lib = library();
+    let first = run(&lib, history(5, 9), None, TODAY - 7);
+    let taste_of: HashMap<u8, u32> = first
+        .mixes
+        .iter()
+        .map(|m| (m.slot, dominant_genre(m).0))
+        .collect();
+
+    // Six days of re-assignment only, then the weekly re-clustering.
+    let mut state = first.state.clone();
+    for day in TODAY - 6..TODAY {
+        let daily = run(&lib, history(5, 9), Some(&state), day);
+        assert!(!daily.reclustered, "day {day}");
+        for mix in &daily.mixes {
+            assert_eq!(
+                dominant_genre(mix).0,
+                taste_of[&mix.slot],
+                "slot {} drifted",
+                mix.slot
+            );
+        }
+        state = daily.state;
+    }
+
+    // A week on, with a week of new listening, the full clustering runs again.
+    let later = run(&lib, history(5, 2), Some(&state), TODAY);
+    assert!(later.reclustered);
+    assert_eq!(later.state.clustered_on, TODAY);
+    for mix in &later.mixes {
+        if let Some(&genre) = taste_of.get(&mix.slot) {
+            assert_eq!(
+                dominant_genre(mix).0,
+                genre,
+                "slot {} changed taste",
+                mix.slot
+            );
+        }
+    }
+    let kept = later
+        .mixes
+        .iter()
+        .filter(|m| taste_of.contains_key(&m.slot))
+        .count();
+    assert!(kept >= 3, "the three tastes kept their slots");
+}
+
+#[test]
+fn feedback_takes_effect() {
+    let lib = library();
+    let baseline = run(&lib, history(6, 2), None, TODAY);
+    let victim_mix = &baseline.mixes[0];
+    let hidden_track = victim_mix.picks[0].track;
+    let hidden_artist = artist_of(victim_mix.picks[5].track);
+    let banished = victim_mix
+        .picks
+        .iter()
+        .find(|p| artist_of(p.track) != hidden_artist && p.track != hidden_track)
+        .unwrap()
+        .track;
+
+    let mut events = history(6, 2);
+    events.push(Event::feedback(hidden_track, NOW - DAY, Kind::HideTrack));
+    events.push(Event::feedback(hidden_artist, NOW - DAY, Kind::HideArtist));
+    let mut not_here = Event::feedback(banished, NOW - DAY, Kind::NotForMix);
+    not_here.context_id = victim_mix.slot;
+    events.push(not_here);
+
+    let daily = run(&lib, events, Some(&baseline.state), TODAY);
+    let tracks = all_tracks(&daily.mixes);
+    assert!(!tracks.contains(&hidden_track));
+    assert!(
+        tracks.iter().all(|&t| artist_of(t) != hidden_artist),
+        "a hidden artist is gone everywhere"
+    );
+    let same_slot = daily
+        .mixes
+        .iter()
+        .find(|m| m.slot == victim_mix.slot)
+        .unwrap();
+    assert!(
+        same_slot.picks.iter().all(|p| p.track != banished),
+        "\"not for this mix\" is respected"
+    );
+}
+
+#[test]
+fn tracks_played_in_the_last_day_rest() {
+    let lib = library();
+    let mut events = history(7, 2);
+    let now = TODAY * DAY + DAY / 2;
+    let just_played: Vec<u32> = (1..=40).collect();
+    for &id in &just_played {
+        let mut e = Event::play(id, now - 3600, 240, 240, Kind::Finished);
+        e.context = Context::Album;
+        events.push(e);
+    }
+    let daily = run(&lib, events, None, TODAY);
+    let tracks = all_tracks(&daily.mixes);
+    assert!(tracks.iter().all(|t| !just_played.contains(t)));
+}
+
+#[test]
+fn recent_mixes_limit_repeats() {
+    let lib = library();
+    let events = history(8, 2);
+    let now = TODAY * DAY + DAY / 2;
+    let scores = Scores::compute(&lib, events, now, &ScoreParams::default());
+    let sim = MetadataSimilarity::new(&lib);
+    let params = DailyParams::default();
+    let first = build_daily(&lib, &scores, &sim, None, &[], TODAY, &params);
+
+    // Same day, same scores, but told that this exact mix was just served.
+    let recent: Vec<(u8, Vec<u32>)> = first
+        .mixes
+        .iter()
+        .map(|m| (m.slot, m.picks.iter().map(|p| p.track).collect()))
+        .collect();
+    let second = build_daily(
+        &lib,
+        &scores,
+        &sim,
+        Some(&first.state),
+        &recent,
+        TODAY,
+        &params,
+    );
+    for (a, b) in first.mixes.iter().zip(&second.mixes) {
+        let before: HashSet<u32> = a.picks.iter().map(|p| p.track).collect();
+        let repeats = b.picks.iter().filter(|p| before.contains(&p.track)).count();
+        assert!(
+            repeats <= 20,
+            "slot {}: {repeats} repeats (cap is 40% of 50)",
+            a.slot
+        );
+        assert_eq!(b.picks.len(), 50);
+    }
+}
+
+#[test]
+fn with_no_history_the_library_itself_is_clustered() {
+    let lib = library();
+    let daily = run(&lib, Vec::new(), None, TODAY);
+    assert!(daily.state.cold);
+    assert!(
+        (3..=6).contains(&daily.mixes.len()),
+        "{} mixes",
+        daily.mixes.len()
+    );
+    let tracks = all_tracks(&daily.mixes);
+    assert_eq!(tracks.iter().collect::<HashSet<_>>().len(), tracks.len());
+    for mix in &daily.mixes {
+        assert_eq!(mix.picks.len(), 50);
+        assert!(mix.picks.iter().all(|p| p.pool == Pool::Unheard));
+        assert!(
+            dominant_genre(mix).1 >= 0.9,
+            "library mixes still hang together"
+        );
+    }
+
+    // Once there is history, the cold clusters are replaced the same day.
+    let warm = run(&lib, history(9, 2), Some(&daily.state), TODAY + 1);
+    assert!(warm.reclustered);
+    assert!(!warm.state.cold);
+}
+
+#[test]
+fn tiny_and_empty_libraries_do_not_panic() {
+    let empty = Library::new(Vec::new());
+    assert!(run(&empty, Vec::new(), None, TODAY).mixes.is_empty());
+
+    let tiny = Library::new(
+        (1..=5u32)
+            .map(|id| Track {
+                id,
+                artist: id,
+                album: id,
+                genres: [1, 0, 0],
+                year: 2000,
+                duration_s: 200,
+                added: 0,
+                hidden: false,
+            })
+            .collect(),
+    );
+    let daily = run(&tiny, Vec::new(), None, TODAY);
+    let tracks = all_tracks(&daily.mixes);
+    assert!(tracks.len() <= 5);
+    assert_eq!(tracks.iter().collect::<HashSet<_>>().len(), tracks.len());
+}
+
+#[test]
+fn a_thin_taste_is_never_padded_with_unrelated_music() {
+    // Genre 1 has only six albums (60 tracks); genre 2 is large but unrelated.
+    // The listener plays genre 1 only.
+    let mut tracks = Vec::new();
+    for id in 1..=660u32 {
+        let small = id <= 60;
+        let album = (id - 1) / 10;
+        tracks.push(Track {
+            id,
+            artist: album / 2,
+            album,
+            genres: [if small { 1 } else { 2 }, 0, 0],
+            year: if small { 1975 } else { 2015 },
+            duration_s: 240,
+            added: 0,
+            hidden: false,
+        });
+    }
+    let lib = Library::new(tracks);
+    let mut rng = Rng::new(12);
+    let events: Vec<Event> = (0..300u32)
+        .map(|i| {
+            let mut e = Event::play(
+                1 + rng.below(30) as u32,
+                NOW - (2 + i / 4) * DAY,
+                240,
+                240,
+                Kind::Finished,
+            );
+            e.context = Context::Album;
+            e
+        })
+        .collect();
+    let daily = run(&lib, events, None, TODAY);
+
+    assert!(!daily.state.cold);
+    let tracks = all_tracks(&daily.mixes);
+    assert!(!tracks.is_empty());
+    assert!(
+        tracks.iter().all(|&t| t <= 60),
+        "only the genre that is actually played"
+    );
+    // Six albums at two tracks each would give 12; the caps loosen once, to four.
+    let per_album_max = (0..6u32)
+        .map(|album| tracks.iter().filter(|&&t| (t - 1) / 10 == album).count())
+        .max()
+        .unwrap();
+    assert!(
+        per_album_max > 2 && per_album_max <= 4,
+        "caps loosened once: {per_album_max}"
+    );
+}
+
+#[test]
+fn scores_are_the_same_whether_events_come_from_memory_or_a_log_file() {
+    let lib = library();
+    let events = history(10, 2);
+
+    let mut writer = Writer::create(Vec::new()).unwrap();
+    for e in &events {
+        writer.append(e).unwrap();
+    }
+    let bytes = writer.into_inner();
+    let from_log = Reader::new(Cursor::new(bytes)).unwrap().map(Result::unwrap);
+
+    let params = ScoreParams::default();
+    let a = Scores::compute(&lib, events, NOW, &params);
+    let b = Scores::compute(&lib, from_log, NOW, &params);
+    assert_eq!(a.tracks, b.tracks);
+    assert_eq!(a.positive_plays, b.positive_plays);
+}
+
+/// Not a correctness test: prints how long the daily job takes on this
+/// machine for a 50,000-track library. Run with
+/// `cargo test --release -p dacos-rec -- --ignored --nocapture large`.
+#[test]
+#[ignore]
+fn large_library_timing() {
+    let per_album = 10u32;
+    let lib = Library::new(
+        (1..=50_000u32)
+            .map(|id| {
+                let album = (id - 1) / per_album;
+                let artist = album / 4;
+                Track {
+                    id,
+                    artist,
+                    album,
+                    genres: [1 + (artist % 40) as u16, 0, 0],
+                    year: 1960 + (artist % 60) as u16,
+                    duration_s: 240,
+                    added: 0,
+                    hidden: false,
+                }
+            })
+            .collect(),
+    );
+    let mut rng = Rng::new(11);
+    let mut events = Vec::new();
+    for i in 0..365_000u32 {
+        // Half the listening goes to 2,000 favourite tracks.
+        let id = if rng.below(2) == 0 {
+            1 + rng.below(2_000) as u32
+        } else {
+            1 + rng.below(50_000) as u32
+        };
+        let finished = rng.below(10) < 8;
+        let mut e = Event::play(
+            id,
+            NOW - (365_000 - i) * 860,
+            if finished { 240 } else { 10 },
+            240,
+            if finished {
+                Kind::Finished
+            } else {
+                Kind::Skipped
+            },
+        );
+        e.context = Context::Album;
+        events.push(e);
+    }
+
+    let t0 = std::time::Instant::now();
+    let scores = Scores::compute(&lib, events, NOW, &ScoreParams::default());
+    let t1 = std::time::Instant::now();
+    let sim = MetadataSimilarity::new(&lib);
+    let daily = build_daily(
+        &lib,
+        &scores,
+        &sim,
+        None,
+        &[],
+        TODAY,
+        &DailyParams::default(),
+    );
+    let t2 = std::time::Instant::now();
+    println!(
+        "50,000 tracks, 365,000 events: scores {:?}, clustering + {} mixes {:?}",
+        t1 - t0,
+        daily.mixes.len(),
+        t2 - t1
+    );
+    for mix in &daily.mixes {
+        let count = |pool| mix.picks.iter().filter(|p| p.pool == pool).count();
+        println!(
+            "  slot {}: {} tracks = {} familiar + {} rediscover + {} unheard + {} filler",
+            mix.slot,
+            mix.picks.len(),
+            count(Pool::Familiar),
+            count(Pool::Rediscover),
+            count(Pool::Unheard),
+            count(Pool::Filler)
+        );
+    }
+    assert!(!daily.mixes.is_empty());
+}

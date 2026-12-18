@@ -1,0 +1,8 @@
+[package]
+name = "dacos-events"
+description = "The DACOS event log: a fixed 16-byte record format shared by the player and the Mac companion"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]

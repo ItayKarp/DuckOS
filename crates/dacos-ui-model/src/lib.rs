@@ -1,0 +1,23 @@
+//! View models for the DACOS interface.
+//!
+//! Plain Rust with no UI toolkit types, so the same models can drive Slint
+//! today and LVGL if the fallback is ever needed
+//! (docs/software-architecture.md §10).
+//!
+//! * [`input`]: the six buttons and what they mean on each kind of screen.
+//! * [`catalog`]: the music the UI shows. [`catalog::demo`] is an invented
+//!   collection for the simulator.
+//! * [`player`]: playback state, and a [`player::FakePlayer`] that advances a
+//!   clock instead of making sound.
+//! * [`nav`]: the drill-down stack. [`nav::App`] takes commands and says which
+//!   transition the renderer should run.
+
+pub mod catalog;
+pub mod input;
+pub mod nav;
+pub mod player;
+
+pub use catalog::Catalog;
+pub use input::{Button, Command, Context, Press, PressDetector};
+pub use nav::{App, Effect, ListPage, Page, Row};
+pub use player::{FakePlayer, Player, PlayerState};

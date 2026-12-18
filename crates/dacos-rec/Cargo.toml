@@ -1,0 +1,9 @@
+[package]
+name = "dacos-rec"
+description = "The DACOS recommender: pure Rust, no OS dependencies, identical on the player and in the Mac replay harness"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dacos-events.workspace = true

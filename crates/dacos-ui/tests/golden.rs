@@ -1,0 +1,188 @@
+//! Golden-image tests: the interface is rendered in software with a clock the
+//! test controls, so every frame is reproducible pixel for pixel.
+//!
+//! Everything runs in one test function because Slint's platform can be
+//! installed once per process.
+//!
+//! To accept new images after an intended change:
+//! `DACOS_BLESS=1 cargo test -p dacos-ui --test golden`
+
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+use std::path::{Path, PathBuf};
+
+use dacos_ui::{HEIGHT, TRANSITION_MS, Touch, Ui, WIDTH, rgb565_to_rgb888};
+use dacos_ui_model::{App, Button, Command, FakePlayer, Page, Press, catalog};
+
+fn golden_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
+}
+
+fn rgb(ui: &Ui) -> Vec<u8> {
+    ui.frame()
+        .iter()
+        .flat_map(|&p| rgb565_to_rgb888(p))
+        .collect()
+}
+
+fn write_png(path: &Path, data: &[u8]) {
+    let mut encoder = png::Encoder::new(
+        BufWriter::new(File::create(path).unwrap()),
+        WIDTH as u32,
+        HEIGHT as u32,
+    );
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()
+        .unwrap()
+        .write_image_data(data)
+        .unwrap();
+}
+
+fn read_png(path: &Path) -> Vec<u8> {
+    let mut reader = png::Decoder::new(BufReader::new(File::open(path).unwrap()))
+        .read_info()
+        .unwrap();
+    let mut data = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut data).unwrap();
+    data.truncate(info.buffer_size());
+    data
+}
+
+/// Compares the current frame with `tests/golden/<name>.png`.
+fn check(ui: &Ui, name: &str, failures: &mut Vec<String>) {
+    let path = golden_dir().join(format!("{name}.png"));
+    let actual = rgb(ui);
+    if std::env::var_os("DACOS_BLESS").is_some() || !path.exists() {
+        write_png(&path, &actual);
+        eprintln!("wrote {}", path.display());
+        return;
+    }
+    let expected = read_png(&path);
+    if expected != actual {
+        let differing = expected
+            .chunks(3)
+            .zip(actual.chunks(3))
+            .filter(|(a, b)| a != b)
+            .count();
+        let actual_path = std::env::temp_dir().join(format!("dacos-golden-{name}.actual.png"));
+        write_png(&actual_path, &actual);
+        failures.push(format!(
+            "{name}: {differing} pixels differ; actual frame at {}",
+            actual_path.display()
+        ));
+    }
+}
+
+/// Runs a transition to its end.
+fn settle(ui: &mut Ui) {
+    ui.advance(TRANSITION_MS as u32 + 50);
+    ui.advance(16);
+    assert!(!ui.is_animating());
+}
+
+fn press(ui: &mut Ui, button: Button) {
+    ui.button(button, Press::Short);
+    ui.advance(16);
+}
+
+#[test]
+fn screens_match_their_golden_images() {
+    let app = App::new(catalog::demo(), Box::new(FakePlayer::new()));
+    let mut ui = Ui::new(app).unwrap();
+    ui.set_status("9:07", 82);
+    ui.advance(16);
+    let mut failures = Vec::new();
+
+    // Home, with the focus on the first mix.
+    check(&ui, "01_home", &mut failures);
+
+    // Buttons only from here: Next moves the focus down.
+    for _ in 0..4 {
+        press(&mut ui, Button::Next);
+    }
+    check(&ui, "02_home_focus_artists", &mut failures);
+
+    // Play selects: push Artists. Catch the slide a third of the way through.
+    ui.button(Button::Play, Press::Short);
+    ui.advance(100);
+    assert!(ui.is_animating());
+    check(&ui, "03_push_midway", &mut failures);
+    settle(&mut ui);
+    check(&ui, "04_artists", &mut failures);
+
+    // Scroll with the buttons: the list follows the focus.
+    for _ in 0..8 {
+        press(&mut ui, Button::Next);
+    }
+    check(&ui, "05_artists_scrolled", &mut failures);
+
+    // Into an artist, then an album.
+    ui.button(Button::Play, Press::Short);
+    settle(&mut ui);
+    check(&ui, "06_artist_albums", &mut failures);
+    ui.button(Button::Play, Press::Short);
+    settle(&mut ui);
+    check(&ui, "07_album_tracks", &mut failures);
+
+    // Play the third track: Now Playing.
+    press(&mut ui, Button::Next);
+    press(&mut ui, Button::Next);
+    ui.button(Button::Play, Press::Short);
+    settle(&mut ui);
+    assert_eq!(*ui.app().page(), Page::NowPlaying);
+    check(&ui, "08_now_playing", &mut failures);
+
+    // 75 seconds later, then paused.
+    ui.advance(75_000);
+    ui.advance(16);
+    check(&ui, "09_now_playing_75s", &mut failures);
+    press(&mut ui, Button::Play);
+    check(&ui, "10_now_playing_paused", &mut failures);
+    press(&mut ui, Button::Play);
+
+    // Long-press Play goes back: the pop, midway and at rest with the mini player.
+    ui.button(Button::Play, Press::Long);
+    ui.advance(100);
+    check(&ui, "11_pop_midway", &mut failures);
+    settle(&mut ui);
+    check(&ui, "12_album_with_mini_player", &mut failures);
+
+    // Touch: the focus bar hides at once, and the row under the finger shows
+    // its pressed state while the finger is still down (after the short delay
+    // a scrolling list needs to tell a tap from a drag).
+    ui.touch(Touch::Down, 120.0, 20.0 + 36.0 + 44.0 * 3.0 + 22.0);
+    ui.advance(150);
+    ui.advance(16);
+    check(&ui, "13_row_pressed", &mut failures);
+    ui.touch(Touch::Up, 120.0, 20.0 + 36.0 + 44.0 * 3.0 + 22.0);
+    settle(&mut ui);
+    assert_eq!(
+        *ui.app().page(),
+        Page::NowPlaying,
+        "tapping a track plays it"
+    );
+
+    // Back to Home by touch (the back chevron), where a Now Playing row has appeared.
+    for _ in 0..4 {
+        ui.touch(Touch::Down, 16.0, 36.0);
+        ui.touch(Touch::Up, 16.0, 36.0);
+        settle(&mut ui);
+    }
+    assert_eq!(ui.app().depth(), 1);
+    check(&ui, "14_home_while_playing", &mut failures);
+
+    // Screen off: black, and navigation is ignored.
+    ui.command(Command::ToggleScreen);
+    ui.advance(16);
+    assert!(ui.frame().iter().all(|&p| p == 0));
+    ui.command(Command::ToggleScreen);
+    ui.advance(16);
+
+    assert!(
+        failures.is_empty(),
+        "golden images differ:\n{}",
+        failures.join("\n")
+    );
+}

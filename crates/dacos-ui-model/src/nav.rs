@@ -1,0 +1,618 @@
+//! The drill-down stack: Home → Artists → an artist → an album → Now Playing.
+//!
+//! One screen type, a list with a title, does most of the work, as on an
+//! iPod. [`App`] owns the stack and the player; it takes [`Command`]s and
+//! reports an [`Effect`] so the renderer knows which transition to run.
+
+use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
+use crate::input::{Command, Context};
+use crate::player::{Player, PlayerState};
+
+/// One row of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Row {
+    pub title: String,
+    /// Empty for single-line rows.
+    pub subtitle: String,
+    /// Opens another list (shows a chevron).
+    pub chevron: bool,
+    /// Colour of the art thumbnail, if the row has one.
+    pub tint: Option<Tint>,
+    /// The track this row plays, if any; lets the renderer mark the one playing.
+    pub track: Option<TrackId>,
+    action: Action,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Action {
+    None,
+    Open(Target),
+    /// Play this page's tracks starting from the row's own track.
+    PlayHere,
+    NowPlaying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Artists,
+    Albums,
+    Songs,
+    Settings,
+    Artist(ArtistId),
+    Album(AlbumId),
+    Mix(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    pub title: String,
+    /// The root page shows its title large, iOS-style.
+    pub large_title: bool,
+    pub rows: Vec<Row>,
+    /// Row the button focus is on.
+    pub focus: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Page {
+    List(ListPage),
+    NowPlaying,
+}
+
+/// What a command did, from the renderer's point of view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing visible changed.
+    None,
+    /// The current screen changed in place (focus moved, playback state, …).
+    Changed,
+    /// A new screen was pushed: slide in from the right.
+    Pushed,
+    /// The top screen was popped: slide out to the right.
+    Popped,
+}
+
+/// What Now Playing shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub tint: Tint,
+    pub state: PlayerState,
+}
+
+pub struct App {
+    catalog: Catalog,
+    player: Box<dyn Player>,
+    stack: Vec<Page>,
+    screen_on: bool,
+}
+
+impl App {
+    pub fn new(catalog: Catalog, player: Box<dyn Player>) -> App {
+        let mut app = App {
+            catalog,
+            player,
+            stack: Vec::new(),
+            screen_on: true,
+        };
+        let home = app.home();
+        app.stack.push(Page::List(home));
+        app
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// The screen on top of the stack.
+    pub fn page(&self) -> &Page {
+        self.stack.last().expect("the home page is never popped")
+    }
+
+    /// How many screens are on the stack; 1 means Home.
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn screen_on(&self) -> bool {
+        self.screen_on
+    }
+
+    /// Which key mapping applies right now.
+    pub fn context(&self) -> Context {
+        if !self.screen_on {
+            Context::ScreenOff
+        } else {
+            match self.page() {
+                Page::List(_) => Context::List,
+                Page::NowPlaying => Context::NowPlaying,
+            }
+        }
+    }
+
+    pub fn player_state(&self) -> PlayerState {
+        self.player.state()
+    }
+
+    pub fn now_playing(&self) -> Option<NowPlaying> {
+        let state = self.player.state();
+        let track = self.catalog.track(state.track?)?;
+        let album = self.catalog.album(track.album)?;
+        Some(NowPlaying {
+            title: track.title.clone(),
+            artist: self.catalog.artist_name(track.artist).to_string(),
+            album: album.title.clone(),
+            tint: album.tint,
+            state,
+        })
+    }
+
+    /// Lets playback time pass. Returns true if the playing track changed.
+    pub fn tick(&mut self, elapsed_ms: u32) -> bool {
+        let before = self.player.state().track;
+        self.player.tick(elapsed_ms);
+        self.player.state().track != before
+    }
+
+    pub fn handle(&mut self, command: Command) -> Effect {
+        // Volume, transport and the screen toggle work on every screen.
+        match command {
+            Command::VolumeUp => return self.changed(|p| p.volume_by(1)),
+            Command::VolumeDown => return self.changed(|p| p.volume_by(-1)),
+            Command::PlayPause => return self.changed(|p| p.toggle()),
+            Command::NextTrack => return self.changed(|p| p.next()),
+            Command::PreviousTrack => return self.changed(|p| p.previous()),
+            Command::Seek(seconds) => return self.changed(|p| p.seek_by(i32::from(seconds))),
+            Command::ToggleScreen => {
+                self.screen_on = !self.screen_on;
+                return Effect::Changed;
+            }
+            Command::Back => return self.back(),
+            Command::Up | Command::Down | Command::Select => {}
+        }
+        if !self.screen_on {
+            return Effect::None;
+        }
+        let Some(Page::List(list)) = self.stack.last_mut() else {
+            return Effect::None;
+        };
+        match command {
+            Command::Up if list.focus > 0 => {
+                list.focus -= 1;
+                Effect::Changed
+            }
+            Command::Down if list.focus + 1 < list.rows.len() => {
+                list.focus += 1;
+                Effect::Changed
+            }
+            Command::Select => {
+                let focus = list.focus;
+                self.activate(focus)
+            }
+            _ => Effect::None,
+        }
+    }
+
+    /// Activates a row, as a tap or Select does.
+    pub fn activate(&mut self, row: usize) -> Effect {
+        let Some(Page::List(list)) = self.stack.last_mut() else {
+            return Effect::None;
+        };
+        let Some(action) = list.rows.get(row).map(|r| r.action.clone()) else {
+            return Effect::None;
+        };
+        list.focus = row;
+        match action {
+            Action::None => Effect::Changed,
+            Action::Open(target) => {
+                let page = self.list_for(target);
+                self.stack.push(Page::List(page));
+                Effect::Pushed
+            }
+            Action::NowPlaying => self.open_now_playing(),
+            Action::PlayHere => {
+                let tracks: Vec<TrackId> = list.rows.iter().filter_map(|r| r.track).collect();
+                let Some(wanted) = list.rows[row].track else {
+                    return Effect::None;
+                };
+                let start = tracks.iter().position(|&t| t == wanted).unwrap_or(0);
+                let queue = self.catalog.queue_of(&tracks);
+                self.player.play_queue(queue, start);
+                self.open_now_playing()
+            }
+        }
+    }
+
+    /// Shows Now Playing, if anything is loaded.
+    pub fn open_now_playing(&mut self) -> Effect {
+        if self.player.state().track.is_none() || matches!(self.page(), Page::NowPlaying) {
+            return Effect::None;
+        }
+        self.stack.push(Page::NowPlaying);
+        Effect::Pushed
+    }
+
+    pub fn back(&mut self) -> Effect {
+        if self.stack.len() <= 1 {
+            return Effect::None;
+        }
+        self.stack.pop();
+        if self.stack.len() == 1 {
+            // Home shows a "Now Playing" row once something is loaded.
+            let focus_title = match &self.stack[0] {
+                Page::List(l) => l.rows.get(l.focus).map(|r| r.title.clone()),
+                Page::NowPlaying => None,
+            };
+            let mut home = self.home();
+            if let Some(title) = focus_title {
+                home.focus = home.rows.iter().position(|r| r.title == title).unwrap_or(0);
+            }
+            self.stack[0] = Page::List(home);
+        }
+        Effect::Popped
+    }
+
+    fn changed(&mut self, f: impl FnOnce(&mut dyn Player)) -> Effect {
+        f(self.player.as_mut());
+        Effect::Changed
+    }
+
+    fn home(&self) -> ListPage {
+        let mut rows = Vec::new();
+        if self.player.state().track.is_some() {
+            rows.push(row("Now Playing", "", true, None, None, Action::NowPlaying));
+        }
+        for mix in &self.catalog.mixes {
+            rows.push(row(
+                &mix.title,
+                &mix.subtitle,
+                true,
+                Some(mix.tint),
+                None,
+                Action::Open(Target::Mix(mix.slot)),
+            ));
+        }
+        for (title, target) in [
+            ("Artists", Target::Artists),
+            ("Albums", Target::Albums),
+            ("Songs", Target::Songs),
+            ("Settings", Target::Settings),
+        ] {
+            rows.push(row(title, "", true, None, None, Action::Open(target)));
+        }
+        ListPage {
+            title: "Today".to_string(),
+            large_title: true,
+            rows,
+            focus: 0,
+        }
+    }
+
+    fn list_for(&self, target: Target) -> ListPage {
+        let c = &self.catalog;
+        let track_row = |id: TrackId, with_artist: bool| {
+            let t = c.track(id).expect("row tracks come from the catalogue");
+            // Inside an album every row would show the same art, so it shows none.
+            let tint = if with_artist {
+                c.album(t.album).map(|a| a.tint)
+            } else {
+                None
+            };
+            let subtitle = if with_artist {
+                c.artist_name(t.artist)
+            } else {
+                ""
+            };
+            row(
+                &t.title,
+                subtitle,
+                false,
+                tint,
+                Some(t.id),
+                Action::PlayHere,
+            )
+        };
+        let (title, rows): (String, Vec<Row>) = match target {
+            Target::Artists => (
+                "Artists".into(),
+                c.artists
+                    .iter()
+                    .map(|a| {
+                        row(
+                            &a.name,
+                            "",
+                            true,
+                            None,
+                            None,
+                            Action::Open(Target::Artist(a.id)),
+                        )
+                    })
+                    .collect(),
+            ),
+            Target::Albums => (
+                "Albums".into(),
+                c.albums
+                    .iter()
+                    .map(|a| {
+                        let action = Action::Open(Target::Album(a.id));
+                        row(
+                            &a.title,
+                            c.artist_name(a.artist),
+                            true,
+                            Some(a.tint),
+                            None,
+                            action,
+                        )
+                    })
+                    .collect(),
+            ),
+            Target::Songs => (
+                "Songs".into(),
+                c.tracks.iter().map(|t| track_row(t.id, true)).collect(),
+            ),
+            Target::Settings => (
+                "Settings".into(),
+                ["Output", "Adventurousness", "Buttons", "Display", "About"]
+                    .iter()
+                    .map(|&title| row(title, "", false, None, None, Action::None))
+                    .collect(),
+            ),
+            Target::Artist(id) => (
+                c.artist_name(id).to_string(),
+                c.albums_by(id)
+                    .map(|a| {
+                        let action = Action::Open(Target::Album(a.id));
+                        row(
+                            &a.title,
+                            &a.year.to_string(),
+                            true,
+                            Some(a.tint),
+                            None,
+                            action,
+                        )
+                    })
+                    .collect(),
+            ),
+            Target::Album(id) => (
+                c.album(id).map_or(String::new(), |a| a.title.clone()),
+                c.tracks_on(id).map(|t| track_row(t.id, false)).collect(),
+            ),
+            Target::Mix(slot) => {
+                let mix = c.mixes.iter().find(|m| m.slot == slot);
+                (
+                    mix.map_or(String::new(), |m| m.title.clone()),
+                    mix.map_or(Vec::new(), |m| {
+                        m.tracks.iter().map(|&t| track_row(t, true)).collect()
+                    }),
+                )
+            }
+        };
+        ListPage {
+            title,
+            large_title: false,
+            rows,
+            focus: 0,
+        }
+    }
+}
+
+fn row(
+    title: &str,
+    subtitle: &str,
+    chevron: bool,
+    tint: Option<Tint>,
+    track: Option<TrackId>,
+    action: Action,
+) -> Row {
+    Row {
+        title: title.to_string(),
+        subtitle: subtitle.to_string(),
+        chevron,
+        tint,
+        track,
+        action,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::demo;
+    use crate::player::FakePlayer;
+
+    fn app() -> App {
+        App::new(demo(), Box::new(FakePlayer::new()))
+    }
+
+    fn list(app: &App) -> &ListPage {
+        match app.page() {
+            Page::List(l) => l,
+            Page::NowPlaying => panic!("expected a list"),
+        }
+    }
+
+    fn focus_on(app: &mut App, title: &str) {
+        let index = list(app)
+            .rows
+            .iter()
+            .position(|r| r.title == title)
+            .expect(title);
+        while list(app).focus < index {
+            assert_eq!(app.handle(Command::Down), Effect::Changed);
+        }
+        while list(app).focus > index {
+            assert_eq!(app.handle(Command::Up), Effect::Changed);
+        }
+    }
+
+    #[test]
+    fn home_lists_mixes_then_the_library() {
+        let app = app();
+        let home = list(&app);
+        assert!(home.large_title);
+        let titles: Vec<&str> = home.rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(
+            &titles[..4],
+            [
+                "Hard Bop · Modal",
+                "Dream Pop · Shoegaze",
+                "Trip Hop · Downtempo",
+                "Ambient · Drone"
+            ]
+        );
+        assert_eq!(&titles[4..], ["Artists", "Albums", "Songs", "Settings"]);
+        assert_eq!(app.context(), Context::List);
+    }
+
+    #[test]
+    fn focus_stops_at_both_ends() {
+        let mut app = app();
+        assert_eq!(app.handle(Command::Up), Effect::None);
+        let last = list(&app).rows.len() - 1;
+        for _ in 0..last {
+            assert_eq!(app.handle(Command::Down), Effect::Changed);
+        }
+        assert_eq!(app.handle(Command::Down), Effect::None);
+        assert_eq!(list(&app).focus, last);
+    }
+
+    #[test]
+    fn drill_down_to_a_track_with_buttons_only_and_come_back() {
+        let mut app = app();
+        focus_on(&mut app, "Artists");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).title, "Artists");
+
+        focus_on(&mut app, "Marrow Lake");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).title, "Marrow Lake");
+
+        assert_eq!(app.handle(Command::Select), Effect::Pushed, "first album");
+        app.handle(Command::Down);
+        app.handle(Command::Down);
+        let wanted = list(&app).rows[2].track.unwrap();
+        assert_eq!(
+            app.handle(Command::Select),
+            Effect::Pushed,
+            "plays and shows Now Playing"
+        );
+
+        assert_eq!(*app.page(), Page::NowPlaying);
+        assert_eq!(app.context(), Context::NowPlaying);
+        let np = app.now_playing().unwrap();
+        assert_eq!(np.state.track, Some(wanted));
+        assert_eq!(np.artist, "Marrow Lake");
+        assert!(np.state.playing);
+        assert_eq!(
+            np.state.queue_index, 2,
+            "the queue is the whole album, started at the third track"
+        );
+
+        // Back up the stack: each level remembers its focus.
+        assert_eq!(app.handle(Command::Back), Effect::Popped);
+        assert_eq!(list(&app).focus, 2);
+        assert_eq!(app.handle(Command::Back), Effect::Popped);
+        assert_eq!(app.handle(Command::Back), Effect::Popped);
+        assert_eq!(list(&app).rows[list(&app).focus].title, "Marrow Lake");
+        assert_eq!(app.handle(Command::Back), Effect::Popped);
+        assert_eq!(app.depth(), 1);
+        assert_eq!(
+            app.handle(Command::Back),
+            Effect::None,
+            "Home is never popped"
+        );
+    }
+
+    #[test]
+    fn home_gains_a_now_playing_row_and_keeps_its_focus() {
+        let mut app = app();
+        focus_on(&mut app, "Songs");
+        app.handle(Command::Select);
+        app.handle(Command::Select); // play the first song
+        app.handle(Command::Back);
+        app.handle(Command::Back);
+        let home = list(&app);
+        assert_eq!(home.rows[0].title, "Now Playing");
+        assert_eq!(
+            home.rows[home.focus].title, "Songs",
+            "focus followed its row"
+        );
+
+        focus_on(&mut app, "Now Playing");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(*app.page(), Page::NowPlaying);
+    }
+
+    #[test]
+    fn a_mix_opens_as_a_track_list_with_artists() {
+        let mut app = app();
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        let mix = list(&app);
+        assert_eq!(mix.title, "Hard Bop · Modal");
+        assert!(mix.rows.len() >= 20);
+        assert!(
+            mix.rows
+                .iter()
+                .all(|r| r.track.is_some() && !r.subtitle.is_empty())
+        );
+    }
+
+    #[test]
+    fn transport_and_volume_work_from_any_screen() {
+        let mut app = app();
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        app.handle(Command::Back); // back on the mix list, still playing
+        let first = app.player_state().track;
+        assert_eq!(app.handle(Command::NextTrack), Effect::Changed);
+        assert_ne!(app.player_state().track, first);
+        assert_eq!(app.handle(Command::PlayPause), Effect::Changed);
+        assert!(!app.player_state().playing);
+        let volume = app.player_state().volume;
+        app.handle(Command::VolumeUp);
+        assert!(app.player_state().volume > volume);
+    }
+
+    #[test]
+    fn with_the_screen_off_only_transport_and_volume_respond() {
+        let mut app = app();
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        assert_eq!(app.handle(Command::ToggleScreen), Effect::Changed);
+        assert_eq!(app.context(), Context::ScreenOff);
+        assert_eq!(app.handle(Command::Down), Effect::None);
+        assert_eq!(app.handle(Command::PlayPause), Effect::Changed);
+        assert!(!app.player_state().playing);
+        app.handle(Command::ToggleScreen);
+        assert!(app.screen_on());
+    }
+
+    #[test]
+    fn tapping_a_row_moves_the_focus_there() {
+        let mut app = app();
+        let albums = list(&app)
+            .rows
+            .iter()
+            .position(|r| r.title == "Albums")
+            .unwrap();
+        assert_eq!(app.activate(albums), Effect::Pushed);
+        assert_eq!(list(&app).title, "Albums");
+        assert_eq!(app.activate(9_999), Effect::None);
+        app.handle(Command::Back);
+        assert_eq!(list(&app).focus, albums);
+    }
+
+    #[test]
+    fn tick_reports_track_changes() {
+        let mut app = app();
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        assert!(!app.tick(1_000));
+        assert!(
+            app.tick(10 * 60 * 1000),
+            "ten minutes is past the end of any demo track"
+        );
+    }
+}
