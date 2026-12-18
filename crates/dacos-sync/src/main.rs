@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dacos_events::{Event, Reader, Writer};
+use dacos_library::{ScanOptions, scan};
 use dacos_rec::RewardParams;
 use dacos_sync::history::{self, Play, Source};
 use dacos_sync::import::{ImportOptions, ImportReport, import, library_from_plays};
@@ -16,6 +17,11 @@ const USAGE: &str = "\
 dacos-sync: import listening history and replay the DACOS recommender against it
 
 USAGE
+  dacos-sync scan --music <folder> --library <library.tsv> [--forget-missing]
+      Read the tags of every audio file under the folder and create or update
+      the library index. Tracks keep their ids across rescans, renames and
+      moves. Files are only read, never changed.
+
   dacos-sync library-from-history --out <library.tsv> <history sources>
       Build a stand-in library from the history itself: every distinct track
       that was played. Lets you replay before any music files exist.
@@ -41,6 +47,8 @@ HISTORY SOURCES (each takes a file or a folder, and may be repeated)
 
 OTHER
   --force                 Overwrite an existing output file
+  --forget-missing        scan: drop tracks whose files are gone instead of
+                          keeping them (and their ids) in case they come back
 ";
 
 #[derive(Default)]
@@ -48,6 +56,8 @@ struct Args {
     sources: Vec<(Source, PathBuf)>,
     spread_play_counts: bool,
     library: Option<PathBuf>,
+    music: Option<PathBuf>,
+    forget_missing: bool,
     out: Option<PathBuf>,
     ghosts: Option<PathBuf>,
     events: Vec<PathBuf>,
@@ -80,6 +90,8 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
                 .push((Source::AppleMusic, value("a file")?.into())),
             "--spread-play-counts" => args.spread_play_counts = true,
             "--library" => args.library = Some(value("a file")?.into()),
+            "--music" => args.music = Some(value("a folder")?.into()),
+            "--forget-missing" => args.forget_missing = true,
             "--out" => args.out = Some(value("a file")?.into()),
             "--ghosts" => args.ghosts = Some(value("a file")?.into()),
             "--events" => args.events.push(value("a file")?.into()),
@@ -190,6 +202,90 @@ fn print_import_report(report: &ImportReport) {
             println!("    {plays:>6}  {artist}");
         }
     }
+}
+
+fn run_scan(args: &Args) -> Result<(), String> {
+    let music = need(&args.music, "--music")?;
+    let library = need(&args.library, "--library")?;
+    if !music.is_dir() {
+        return Err(format!("{} is not a folder", music.display()));
+    }
+    let previous = if library.exists() {
+        let index = LibIndex::read(library)?;
+        if index.tracks.iter().any(|t| t.path.is_empty()) {
+            return Err(format!(
+                "{} holds tracks that do not come from files (a stand-in library built from history).\n\
+                 Scanning into it would mark them all as missing. Give the scan its own --library file.",
+                library.display()
+            ));
+        }
+        index
+    } else {
+        LibIndex::default()
+    };
+    let known = previous.tracks.len();
+    let options = ScanOptions {
+        forget_missing: args.forget_missing,
+    };
+    let (index, report) =
+        scan(music, &previous, &options).map_err(|e| format!("{}: {e}", music.display()))?;
+    index.write(library)?;
+
+    println!("{} audio files under {}", report.files, music.display());
+    println!(
+        "  {} new, {} unchanged, {} re-read, {} moved or renamed, {} back after being missing",
+        report.new, report.unchanged, report.updated, report.moved, report.returned
+    );
+    if report.missing > 0 {
+        println!(
+            "  {} tracks are missing: their files were not found. They keep their ids in case\n  \
+             the files come back; --forget-missing drops them.",
+            report.missing
+        );
+    }
+    if report.forgotten > 0 {
+        println!(
+            "  {} missing tracks were dropped; their ids will not be reused.",
+            report.forgotten
+        );
+    }
+    if !report.unreadable.is_empty() {
+        println!("  {} files could not be read:", report.unreadable.len());
+        for (path, error) in report.unreadable.iter().take(10) {
+            println!("    {path}: {error}");
+        }
+        if report.unreadable.len() > 10 {
+            println!("    … and {} more", report.unreadable.len() - 10);
+        }
+    }
+    let c = report.coverage;
+    if c.tracks > 0 {
+        let pct = |n: usize| format!("{:.0}%", n as f64 * 100.0 / c.tracks as f64);
+        println!("\nTags on the {} tracks present:", c.tracks);
+        println!(
+            "  artist {}, title {}, album {}, genre {}, year {}, ISRC {}, MusicBrainz id {}",
+            pct(c.artist),
+            pct(c.title),
+            pct(c.album),
+            pct(c.genre),
+            pct(c.year),
+            pct(c.isrc),
+            pct(c.mb_recording)
+        );
+        if c.genre * 2 < c.tracks {
+            println!(
+                "  Fewer than half the tracks have a genre. Until audio analysis exists, genres are\n  \
+                 what tells one taste from another, so the mixes' themes will be rough."
+            );
+        }
+    }
+    println!(
+        "\n{} {} with {} tracks",
+        if known == 0 { "Wrote" } else { "Updated" },
+        library.display(),
+        index.tracks.len()
+    );
+    Ok(())
 }
 
 fn library_from_history(args: &Args) -> Result<(), String> {
@@ -330,6 +426,7 @@ fn main() -> ExitCode {
         }
     };
     let result = match command.as_str() {
+        "scan" => run_scan(&args),
         "library-from-history" => library_from_history(&args),
         "import" => run_import(&args),
         "replay" => run_replay(&args),

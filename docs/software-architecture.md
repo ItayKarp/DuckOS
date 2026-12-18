@@ -455,7 +455,7 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 
 ## 14. Workspace layout
 
-Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), `dacos-events`, `dacos-rec`, `dacos-ui-model`, `dacos-ui`, `dacos-sim` and `dacos-sync` (history import, replay and report so far) exist; the other crates below are planned:
+Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), `dacos-events`, `dacos-rec`, `dacos-ui-model`, `dacos-ui`, `dacos-sim`, `dacos-library` (the library index and the folder scanner so far) and `dacos-sync` (scan, history import, replay and report so far) exist; the other crates below are planned:
 
 ```
 DACOS/
@@ -466,14 +466,14 @@ DACOS/
 │   ├── dacos-audio/          # reader / decoder / output threads, ALSA, gapless, volume
 │   ├── dacos-events/         # the 16-byte event log format: write + scan (shared by player and Mac)
 │   ├── dacos-rec/            # recommender: pure Rust, no OS dependencies (runs on player and Mac)
-│   ├── dacos-library/        # scanner, tags, SQLite schema, art cache
+│   ├── dacos-library/        # library index with stable ids, folder scanner, tag reading (SQLite browsing and art cache planned)
 │   ├── dacos-ui-model/       # renderer-agnostic view models
 │   ├── dacos-ui/             # Slint screens, off-screen renderer, slide compositor, golden-image tests
 │   ├── dacos-fb/             # device host: fbdev + evdev (planned)
 │   ├── dacos-sim/            # macOS simulator at 240×320
 │   ├── dacos-net/            # wpa_supplicant control, time sync, HTTP
 │   ├── dacos-bt/             # BlueZ / BlueALSA control over D-Bus
-│   └── dacos-sync/           # Mac companion CLI: library-from-history | import | replay | report (analyze, discover planned)
+│   └── dacos-sync/           # Mac companion CLI: scan | library-from-history | import | replay | report (analyze, discover planned)
 ├── os/                       # microSD hook, rootfs build, .upt packer, partition-dump scripts
 ├── docs/
 ├── reports/ · research_notes/

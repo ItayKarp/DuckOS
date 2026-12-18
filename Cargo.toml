@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 dacos-events = { path = "crates/dacos-events" }
+dacos-library = { path = "crates/dacos-library" }
 dacos-rec = { path = "crates/dacos-rec" }
 dacos-ui = { path = "crates/dacos-ui" }
 dacos-ui-model = { path = "crates/dacos-ui-model" }

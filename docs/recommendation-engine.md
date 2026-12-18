@@ -477,7 +477,7 @@ Assumptions: 100–200 M scalar int8 multiply-adds per second and 10 MB/s sequen
 
 ## 7. Evaluation
 
-> **Implementation status (2026-12-18).** `dacos-sync` has `library-from-history`, `import`, `replay` and `report`. They are tested end to end on synthetic exports in all four formats. **They have not been run on a real export**, and the Last.fm, ListenBrainz and Music.app parsers follow those formats as documented, not as checked against real files. §7.5 has the commands and what the first synthetic replay showed.
+> **Implementation status (2026-12-18).** `dacos-sync` has `scan`, `library-from-history`, `import`, `replay` and `report`. They are tested end to end on synthetic exports in all four formats. **They have not been run on a real export**, and the Last.fm, ListenBrainz and Music.app parsers follow those formats as documented, not as checked against real files. §7.5 has the commands and what the first synthetic replay showed.
 
 ### 7.1 Importing history (`dacos-sync import`)
 
@@ -496,7 +496,9 @@ As built:
 - **What each source can say.** Spotify: listening time, why a stream ended, shuffle, and whether you picked the track. Last.fm and ListenBrainz: only that a track was heard, so each scrobble is imported as heard through. Music.app: totals only; each count becomes one play at its last date, or with `--spread-play-counts` that many plays spaced evenly since the track was added (which invents timestamps).
 - **Ghosts** are written to a separate file (`--ghosts`), not to the event log, which can only refer to library tracks. They are not yet fed into artist-level activation.
 - **No music files yet?** `library-from-history` builds a stand-in library from the plays themselves, so replay can run on real listening today. It contains only what was played (nothing owned-but-unheard), and has genre tags only where Music.app supplied them, so its mixes' themes are arbitrary.
-- **The library index** is a tab-separated file (`id, artist, album_artist, album, title, duration_s, year, genres, isrc, mb_recording, path`). The library scanner will write it; until then any tool can.
+- **The library index** is a tab-separated file with one line per track (`id, artist, album_artist, album, title, disc, track, duration_s, year, genres, isrc, mb_recording, path, size, mtime, missing`). `dacos-sync scan` writes it from a folder of music; any other tool can too.
+- **Track ids survive rescans.** A file at a known path keeps its id whatever happens to its tags. A file at a new path whose tags match a track that has gone missing is that track, moved or renamed, and takes over its id. A track whose file is not found is kept and marked missing (and hidden from mixes), so it gets its id back if the file returns; `--forget-missing` drops it, and its id is still never reused.
+- **Scanning has only been tested on generated files** (small WAV and FLAC files tagged with the same library the scanner reads with). It has not been run on a real collection, so odd tagging from other programs is untested.
 
 ### 7.2 Offline replay: a regression test, not a taste test
 
@@ -531,9 +533,13 @@ for each week D in the last 12 months of history:
 Keep exports and everything derived from them in `data/`, which git ignores.
 
 ```bash
+# With music files: read their tags into a library index (rerun after adding music)
+cargo run --release -p dacos-sync -- scan --music /path/to/music --library data/library.tsv
+
 # No music files yet: build a stand-in library from the history itself
 cargo run --release -p dacos-sync -- library-from-history --out data/library.tsv \
     --spotify data/spotify --lastfm data/lastfm.csv --listenbrainz data/listenbrainz --apple-music data/Library.xml
+#   (use a different file name from a scanned library: scan refuses to write over a stand-in)
 
 # Match history to the library and write an event log
 cargo run --release -p dacos-sync -- import --library data/library.tsv --out data/history.log \

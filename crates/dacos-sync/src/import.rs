@@ -408,7 +408,7 @@ pub fn library_from_plays(plays: &[Play]) -> LibIndex {
     for (n, track) in tracks.iter_mut().enumerate() {
         track.id = n as u32 + 1;
     }
-    LibIndex { tracks }
+    LibIndex::new(tracks)
 }
 
 #[cfg(test)]
@@ -430,22 +430,20 @@ mod tests {
         let mut roads = track(1, "Portishead", "Dummy", "Roads", 305);
         roads.isrc = "GBAAA9400001".into();
         roads.mb_recording = "AAAA-1111".into();
-        LibIndex {
-            tracks: vec![
-                roads,
-                track(2, "Portishead", "Roseland NYC Live", "Roads", 351),
-                track(3, "The Beatles", "Abbey Road", "Come Together", 259),
-                track(4, "Björk", "Homogenic", "Jóga", 305),
-                track(5, "Massive Attack", "Mezzanine", "Teardrop", 330),
-                track(
-                    6,
-                    "David Bowie",
-                    "\"Heroes\"",
-                    "\"Heroes\" - 2017 Remaster",
-                    371,
-                ),
-            ],
-        }
+        LibIndex::new(vec![
+            roads,
+            track(2, "Portishead", "Roseland NYC Live", "Roads", 351),
+            track(3, "The Beatles", "Abbey Road", "Come Together", 259),
+            track(4, "Björk", "Homogenic", "Jóga", 305),
+            track(5, "Massive Attack", "Mezzanine", "Teardrop", 330),
+            track(
+                6,
+                "David Bowie",
+                "\"Heroes\"",
+                "\"Heroes\" - 2017 Remaster",
+                371,
+            ),
+        ])
     }
 
     fn scrobble(artist: &str, title: &str) -> Play {
@@ -570,9 +568,10 @@ mod tests {
 
     #[test]
     fn unknown_lengths_fall_back_to_what_was_heard_then_to_a_nominal_length() {
-        let lib = LibIndex {
-            tracks: vec![track(1, "A", "", "One", 0), track(2, "A", "", "Two", 0)],
-        };
+        let lib = LibIndex::new(vec![
+            track(1, "A", "", "One", 0),
+            track(2, "A", "", "Two", 0),
+        ]);
         let mut full = scrobble("A", "One");
         full.listened_ms = Some(200_000);
         let mut partial = scrobble("A", "One");

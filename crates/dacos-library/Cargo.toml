@@ -1,0 +1,10 @@
+[package]
+name = "dacos-library"
+description = "The DACOS music library: scanning folders, reading tags, and the library index with stable track ids"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dacos-rec.workspace = true
+lofty = "0.26"

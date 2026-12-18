@@ -12,8 +12,7 @@
 
 pub mod history;
 pub mod import;
-pub mod libindex;
-pub mod normalize;
+pub use dacos_library::{libindex, normalize};
 pub mod replay;
 pub mod report;
 pub mod timeutil;

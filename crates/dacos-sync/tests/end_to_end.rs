@@ -48,7 +48,7 @@ fn library() -> LibIndex {
             }
         }
     }
-    LibIndex { tracks }
+    LibIndex::new(tracks)
 }
 
 struct Listen {
@@ -439,6 +439,113 @@ fn history_in_four_formats_is_imported_and_replayed() {
     if keep.is_none() {
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A mono 8-bit 8 kHz WAV of silence, with no tags.
+fn wav(seconds: u32) -> Vec<u8> {
+    let data_len = seconds * 8_000;
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    for field in [1u16, 1] {
+        b.extend_from_slice(&field.to_le_bytes()); // PCM, mono
+    }
+    b.extend_from_slice(&8_000u32.to_le_bytes()); // sample rate
+    b.extend_from_slice(&8_000u32.to_le_bytes()); // byte rate
+    for field in [1u16, 8] {
+        b.extend_from_slice(&field.to_le_bytes()); // block align, bits per sample
+    }
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    b.resize(b.len() + data_len as usize, 0x80);
+    b
+}
+
+#[test]
+fn scan_creates_then_updates_a_library_index() {
+    let dir = std::env::temp_dir().join(format!("dacos-sync-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("music/Some Artist/An Album")).unwrap();
+    std::fs::write(dir.join("music/Some Artist/An Album/01 First.wav"), wav(3)).unwrap();
+    std::fs::write(dir.join("music/Some Artist/An Album/02 Second.wav"), wav(4)).unwrap();
+    std::fs::write(
+        dir.join("music/Some Artist/An Album/cover.jpg"),
+        b"not audio",
+    )
+    .unwrap();
+
+    let run = sync(
+        &["scan", "--music", "music", "--library", "library.tsv"],
+        &dir,
+    );
+    assert!(run.ok, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("2 audio files") && run.stdout.contains("2 new"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("Fewer than half the tracks have a genre"),
+        "{}",
+        run.stdout
+    );
+    let first = LibIndex::read(&dir.join("library.tsv")).unwrap();
+    assert_eq!(
+        first
+            .tracks
+            .iter()
+            .map(|t| (t.id, t.title.as_str(), t.duration_s))
+            .collect::<Vec<_>>(),
+        [(1, "01 First", 3), (2, "02 Second", 4)]
+    );
+
+    // A rescan updates the same file in place and keeps the ids.
+    std::fs::write(dir.join("music/Some Artist/An Album/03 Third.wav"), wav(2)).unwrap();
+    std::fs::remove_file(dir.join("music/Some Artist/An Album/01 First.wav")).unwrap();
+    let run = sync(
+        &["scan", "--music", "music", "--library", "library.tsv"],
+        &dir,
+    );
+    assert!(run.ok, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("1 new, 1 unchanged") && run.stdout.contains("1 tracks are missing"),
+        "{}",
+        run.stdout
+    );
+    let second = LibIndex::read(&dir.join("library.tsv")).unwrap();
+    assert_eq!(
+        second
+            .tracks
+            .iter()
+            .map(|t| (t.id, t.missing))
+            .collect::<Vec<_>>(),
+        [(1, true), (2, false), (3, false)]
+    );
+
+    // A stand-in library built from history is never scanned over.
+    std::fs::write(
+        dir.join("standin.tsv"),
+        "id\tartist\ttitle\n1\tSomeone\tSomething\n",
+    )
+    .unwrap();
+    let run = sync(
+        &["scan", "--music", "music", "--library", "standin.tsv"],
+        &dir,
+    );
+    assert!(!run.ok);
+    assert!(run.stderr.contains("stand-in library"), "{}", run.stderr);
+
+    let run = sync(
+        &["scan", "--music", "no-such-folder", "--library", "x.tsv"],
+        &dir,
+    );
+    assert!(!run.ok);
+    assert!(run.stderr.contains("is not a folder"), "{}", run.stderr);
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
