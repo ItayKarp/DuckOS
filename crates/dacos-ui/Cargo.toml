@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 dacos-ui-model.workspace = true
+# To hand Slint's pixel buffer out as plain 16-bit words without copying it.
+bytemuck = "1"
 slint = { version = "1.19", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
 
 [build-dependencies]

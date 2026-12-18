@@ -1,0 +1,836 @@
+//! `dacos fbdemo`: the interface on the player's real panel, driven by a script.
+//!
+//! The first DACOS pixels on the device. It opens the Linux framebuffer,
+//! runs the interface on the invented library and presses buttons on a
+//! timetable (down the home list, into a mix, down its list, play a track,
+//! skip, back out), drawing every changed frame to the panel and timing each
+//! part: rendering, copying into the screen's memory, and the page flip.
+//!
+//! It reads no keys and no touch, and it does not stop whatever else draws
+//! to the screen: pause the stock player first, or the two will draw over
+//! each other. When it ends it puts back what the screen showed before.
+//!
+//! The panel (`jzfb` on the Variations V1) is 240×320 in 16-bit RGB 5-6-5,
+//! the format the interface already renders, with two pages to flip between.
+
+// Off the player only the tests use the tour: there is no panel to run it on.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use std::fmt::Write as _;
+use std::time::Duration;
+
+use dacos_daily::date::DAY;
+use dacos_daily::{Params, build, catalog, demo};
+use dacos_ui::Ui;
+use dacos_ui_model::{App, Button, FakePlayer, Press, PressDetector};
+
+use crate::keys::{KeySource, button_for};
+
+/// The same instant as the self-test, so the same mixes are on screen.
+const NOW: u32 = 20_805 * DAY + 12 * 3600;
+/// 30 frames a second.
+const FRAME: Duration = Duration::from_millis(33);
+/// How often the keys are looked at in live mode.
+const KEY_POLL: Duration = Duration::from_millis(5);
+
+/// One pass through the interface: when (ms from its start) and what is pressed.
+const TOUR: &[(u32, Button, Press)] = &[
+    // Down and back up the home list.
+    (700, Button::Next, Press::Short),
+    (1_000, Button::Next, Press::Short),
+    (1_300, Button::Next, Press::Short),
+    (1_700, Button::Previous, Press::Short),
+    (2_000, Button::Previous, Press::Short),
+    (2_300, Button::Previous, Press::Short),
+    // Into the first mix.
+    (2_900, Button::Play, Press::Short),
+    // Down its list, fast enough to scroll.
+    (3_700, Button::Next, Press::Short),
+    (3_900, Button::Next, Press::Short),
+    (4_100, Button::Next, Press::Short),
+    (4_300, Button::Next, Press::Short),
+    (4_500, Button::Next, Press::Short),
+    (4_700, Button::Next, Press::Short),
+    (4_900, Button::Next, Press::Short),
+    (5_100, Button::Next, Press::Short),
+    // Play that track: Now Playing slides in.
+    (5_700, Button::Play, Press::Short),
+    // Skip twice.
+    (7_500, Button::Next, Press::Short),
+    (8_700, Button::Next, Press::Short),
+    // Back to the mix, then home.
+    (10_000, Button::Play, Press::Long),
+    (11_000, Button::Play, Press::Long),
+];
+/// The tour starts again after this long.
+const TOUR_MS: u32 = 12_000;
+
+/// Spread of a set of timings, in milliseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Spread {
+    pub mean: f64,
+    pub slowest: f64,
+}
+
+fn spread(samples: &[f64]) -> Spread {
+    if samples.is_empty() {
+        return Spread::default();
+    }
+    Spread {
+        mean: samples.iter().sum::<f64>() / samples.len() as f64,
+        slowest: samples.iter().copied().fold(0.0, f64::max),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub device: String,
+    pub panel: String,
+    pub seconds: f64,
+    /// Times round the loop, and how many of them drew a new frame.
+    pub ticks: usize,
+    pub frames: usize,
+    /// Rendering one changed frame (the interface's own work).
+    pub render: Spread,
+    /// Copying it into the screen's memory.
+    pub copy: Spread,
+    /// The page flip that shows it.
+    pub flip: Spread,
+    /// All three together.
+    pub total: Spread,
+    /// Frames whose total was longer than one 30 fps period.
+    pub late: usize,
+    pub presses: usize,
+    /// Live mode: from the kernel seeing a key go down to the frame that
+    /// answers it being on the panel. Empty in the scripted tour.
+    pub press_to_shown: Spread,
+    pub press_samples: usize,
+}
+
+impl Report {
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "dacos fbdemo on {} ({})\n", self.device, self.panel);
+        let _ = writeln!(
+            out,
+            "  ran                    {:>6.1} s, {} button presses",
+            self.seconds, self.presses
+        );
+        if self.press_samples > 0 {
+            // Live mode looks at the keys far more often than it draws.
+            let _ = writeln!(out, "  frames drawn           {:>6}", self.frames);
+        } else {
+            let _ = writeln!(
+                out,
+                "  frames drawn           {:>6}    of {} ticks at 30 a second",
+                self.frames, self.ticks
+            );
+        }
+        for (name, s) in [
+            ("render", self.render),
+            ("copy to the screen", self.copy),
+            ("page flip", self.flip),
+            ("all of a frame", self.total),
+        ] {
+            let _ = writeln!(
+                out,
+                "  {name:<22} {:>6.1} ms  mean, slowest {:.1}",
+                s.mean, s.slowest
+            );
+        }
+        if self.press_samples > 0 {
+            let _ = writeln!(
+                out,
+                "  press to picture       {:>6.1} ms  mean of {}, slowest {:.1}",
+                self.press_to_shown.mean, self.press_samples, self.press_to_shown.slowest
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  frames over 33 ms      {:>6}    ({:.1}%)",
+            self.late,
+            if self.frames == 0 {
+                0.0
+            } else {
+                self.late as f64 * 100.0 / self.frames as f64
+            }
+        );
+        out
+    }
+}
+
+/// Where frames go. The panel on the player; a counter in tests.
+pub trait Screen {
+    /// Shows `frame` (240×320, RGB 5-6-5, row by row). Returns how long the
+    /// copy and the flip took.
+    fn present(&mut self, frame: &[u16]) -> Result<(Duration, Duration), String>;
+    fn describe(&self) -> String;
+}
+
+/// The interface on the invented library, as the self-test builds it.
+pub fn interface() -> Result<Ui, String> {
+    let index = demo::library();
+    let events = demo::history(&index, NOW);
+    let today = build(&index, &events, None, NOW, 0, &Params::default());
+    let shown = catalog(&index, Some(&today), NOW, 0);
+    let mut ui = Ui::new(App::new(shown, Box::new(FakePlayer::new())))
+        .map_err(|e| format!("the interface did not start: {e:?}"))?;
+    ui.set_status("9:07", 82);
+    Ok(ui)
+}
+
+/// Runs the tour for `seconds` of the clock `now_ms` reports, drawing to
+/// `screen`. `wait` is called with the time left in each 33 ms period.
+pub fn tour(
+    ui: &mut Ui,
+    screen: &mut dyn Screen,
+    seconds: u32,
+    mut now_ms: impl FnMut() -> f64,
+    mut wait: impl FnMut(Duration),
+    device: &str,
+) -> Result<Report, String> {
+    let (mut render, mut copy, mut flip, mut total) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut ticks, mut late, mut presses) = (0usize, 0usize, 0usize);
+    let start = now_ms();
+    let mut last = start;
+    let mut next_press = 0usize;
+    let mut lap = 0u32;
+    // The first frame is always shown.
+    let mut must_draw = true;
+    loop {
+        let tick_start = now_ms();
+        let elapsed = tick_start - start;
+        if elapsed >= f64::from(seconds) * 1000.0 {
+            break;
+        }
+        // Presses that have come due.
+        loop {
+            if next_press == TOUR.len() {
+                if elapsed >= f64::from((lap + 1) * TOUR_MS) {
+                    lap += 1;
+                    next_press = 0;
+                }
+                break;
+            }
+            let (at, button, press) = TOUR[next_press];
+            if elapsed < f64::from(lap * TOUR_MS + at) {
+                break;
+            }
+            ui.button(button, press);
+            presses += 1;
+            next_press += 1;
+        }
+
+        let step = (tick_start - last).round().max(0.0) as u32;
+        last = tick_start;
+        let changed = ui.advance(step.max(1)) || must_draw;
+        let rendered = now_ms();
+        ticks += 1;
+        if changed {
+            must_draw = false;
+            let (copied, flipped) = screen.present(ui.frame())?;
+            let done = now_ms();
+            render.push(rendered - tick_start);
+            copy.push(copied.as_secs_f64() * 1000.0);
+            flip.push(flipped.as_secs_f64() * 1000.0);
+            total.push(done - tick_start);
+            if done - tick_start > FRAME.as_secs_f64() * 1000.0 {
+                late += 1;
+            }
+        }
+        let used = Duration::from_secs_f64((now_ms() - tick_start).max(0.0) / 1000.0);
+        wait(FRAME.saturating_sub(used));
+    }
+    Ok(Report {
+        device: device.to_string(),
+        panel: screen.describe(),
+        seconds: (now_ms() - start) / 1000.0,
+        ticks,
+        frames: total.len(),
+        render: spread(&render),
+        copy: spread(&copy),
+        flip: spread(&flip),
+        total: spread(&total),
+        late,
+        presses,
+        press_to_shown: Spread::default(),
+        press_samples: 0,
+    })
+}
+
+/// The interface driven by real keys for up to `seconds`, drawing to `screen`.
+///
+/// `now_ms` is a steady clock for pacing; `wall_ms` is the wall clock, the
+/// one key edges are stamped with. Holding both volume keys ends it early.
+/// Every edge is passed to `log` as text.
+#[allow(clippy::too_many_arguments)]
+pub fn live(
+    ui: &mut Ui,
+    screen: &mut dyn Screen,
+    keys: &mut dyn KeySource,
+    seconds: u32,
+    mut now_ms: impl FnMut() -> f64,
+    mut wall_ms: impl FnMut() -> f64,
+    mut wait: impl FnMut(Duration),
+    mut log: impl FnMut(&str),
+    device: &str,
+) -> Result<Report, String> {
+    let (mut render, mut copy, mut flip, mut total) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut latency = Vec::new();
+    let (mut ticks, mut late, mut presses) = (0usize, 0usize, 0usize);
+    let mut detector = PressDetector::new();
+    let (mut volume_up, mut volume_down) = (false, false);
+    // The key edge the next frame answers, if any.
+    let mut answering: Option<f64> = None;
+    let start = now_ms();
+    let mut last = start;
+    let mut must_draw = true;
+    loop {
+        let tick_start = now_ms();
+        if tick_start - start >= f64::from(seconds) * 1000.0 {
+            log("time is up");
+            break;
+        }
+        for edge in keys.edges() {
+            let button = button_for(edge.code);
+            log(&format!(
+                "key {} {} -> {}",
+                edge.code,
+                if edge.down { "down" } else { "up" },
+                button.map_or("not one of the six".to_string(), |b| format!("{b:?}"))
+            ));
+            let Some(button) = button else { continue };
+            match button {
+                Button::VolumeUp => volume_up = edge.down,
+                Button::VolumeDown => volume_down = edge.down,
+                _ => {}
+            }
+            let press = if edge.down {
+                presses += 1;
+                detector.down(button, tick_start as u64, ui.app().context())
+            } else {
+                detector.up(button)
+            };
+            if let Some(press) = press {
+                ui.button(button, press);
+                answering.get_or_insert(edge.at_ms);
+            }
+        }
+        if volume_up && volume_down {
+            log("both volume keys held: ending");
+            break;
+        }
+        for (button, press) in detector.poll(tick_start as u64) {
+            ui.button(button, press);
+        }
+
+        let step = (tick_start - last).round().max(0.0) as u32;
+        last = tick_start;
+        let changed = ui.advance(step.max(1)) || must_draw;
+        let rendered = now_ms();
+        ticks += 1;
+        if changed {
+            must_draw = false;
+            let (copied, flipped) = screen.present(ui.frame())?;
+            let done = now_ms();
+            if let Some(pressed_at) = answering.take() {
+                latency.push(wall_ms() - pressed_at);
+            }
+            render.push(rendered - tick_start);
+            copy.push(copied.as_secs_f64() * 1000.0);
+            flip.push(flipped.as_secs_f64() * 1000.0);
+            total.push(done - tick_start);
+            if done - tick_start > FRAME.as_secs_f64() * 1000.0 {
+                late += 1;
+            }
+        } else {
+            // A press that changed nothing on screen has no frame to wait for.
+            answering = None;
+        }
+        // Keys are looked at more often than frames are due, so a press
+        // waits at most a few milliseconds before it is acted on.
+        let used = Duration::from_secs_f64((now_ms() - tick_start).max(0.0) / 1000.0);
+        wait(KEY_POLL.saturating_sub(used));
+    }
+    Ok(Report {
+        device: device.to_string(),
+        panel: screen.describe(),
+        seconds: (now_ms() - start) / 1000.0,
+        ticks,
+        frames: total.len(),
+        render: spread(&render),
+        copy: spread(&copy),
+        flip: spread(&flip),
+        total: spread(&total),
+        late,
+        presses,
+        press_to_shown: spread(&latency),
+        press_samples: latency.len(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+mod panel {
+    //! The Linux framebuffer (`/dev/fb0`): two pages, drawn to in turn.
+
+    use std::fs::{File, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    use dacos_ui::{HEIGHT, WIDTH};
+
+    use super::Screen;
+
+    const FBIOGET_VSCREENINFO: u32 = 0x4600;
+    const FBIOGET_FSCREENINFO: u32 = 0x4602;
+    const FBIOPAN_DISPLAY: u32 = 0x4606;
+
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Bitfield {
+        offset: u32,
+        length: u32,
+        msb_right: u32,
+    }
+
+    /// `struct fb_var_screeninfo` from `linux/fb.h`.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Var {
+        xres: u32,
+        yres: u32,
+        xres_virtual: u32,
+        yres_virtual: u32,
+        xoffset: u32,
+        yoffset: u32,
+        bits_per_pixel: u32,
+        grayscale: u32,
+        red: Bitfield,
+        green: Bitfield,
+        blue: Bitfield,
+        transp: Bitfield,
+        nonstd: u32,
+        activate: u32,
+        height: u32,
+        width: u32,
+        accel_flags: u32,
+        pixclock: u32,
+        left_margin: u32,
+        right_margin: u32,
+        upper_margin: u32,
+        lower_margin: u32,
+        hsync_len: u32,
+        vsync_len: u32,
+        sync: u32,
+        vmode: u32,
+        rotate: u32,
+        colorspace: u32,
+        reserved: [u32; 4],
+    }
+
+    /// `struct fb_fix_screeninfo` from `linux/fb.h`.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Fix {
+        id: [u8; 16],
+        smem_start: libc::c_ulong,
+        smem_len: u32,
+        kind: u32,
+        type_aux: u32,
+        visual: u32,
+        xpanstep: u16,
+        ypanstep: u16,
+        ywrapstep: u16,
+        line_length: u32,
+        mmio_start: libc::c_ulong,
+        mmio_len: u32,
+        accel: u32,
+        capabilities: u16,
+        reserved: [u16; 2],
+    }
+
+    pub struct Panel {
+        file: File,
+        var: Var,
+        name: String,
+        memory: *mut u8,
+        length: usize,
+        stride: usize,
+        pages: usize,
+        showing: usize,
+        /// What the screen held, and which page it showed, to put back.
+        before: Vec<u8>,
+        before_yoffset: u32,
+    }
+
+    fn ioctl<T>(file: &File, request: u32, arg: &mut T, what: &str) -> Result<(), String> {
+        // SAFETY: `arg` is a live, exclusively borrowed struct of the type
+        // this request reads or fills, laid out as the kernel declares it.
+        let result = unsafe { libc::ioctl(file.as_raw_fd(), request as _, arg as *mut T) };
+        if result < 0 {
+            return Err(format!("{what}: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    impl Panel {
+        pub fn open(path: &std::path::Path) -> Result<Panel, String> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut var = Var::default();
+            let mut fix = Fix::default();
+            ioctl(
+                &file,
+                FBIOGET_VSCREENINFO,
+                &mut var,
+                "reading the screen mode",
+            )?;
+            ioctl(
+                &file,
+                FBIOGET_FSCREENINFO,
+                &mut fix,
+                "reading the screen layout",
+            )?;
+            let rgb565 = var.bits_per_pixel == 16
+                && (var.red.offset, var.red.length) == (11, 5)
+                && (var.green.offset, var.green.length) == (5, 6)
+                && (var.blue.offset, var.blue.length) == (0, 5);
+            if (var.xres as usize, var.yres as usize) != (WIDTH, HEIGHT) || !rgb565 {
+                return Err(format!(
+                    "the screen is {}x{} at {} bits (red {}/{}, green {}/{}, blue {}/{}); \
+                     this needs {WIDTH}x{HEIGHT} in 16-bit 5-6-5",
+                    var.xres,
+                    var.yres,
+                    var.bits_per_pixel,
+                    var.red.length,
+                    var.red.offset,
+                    var.green.length,
+                    var.green.offset,
+                    var.blue.length,
+                    var.blue.offset
+                ));
+            }
+            let stride = fix.line_length as usize;
+            let pages = (var.yres_virtual as usize / HEIGHT).max(1);
+            let length = stride * HEIGHT * pages;
+            if stride < WIDTH * 2 || (fix.smem_len as usize) < length {
+                return Err(format!(
+                    "the screen's memory is {} bytes with {stride} a row; {length} are needed",
+                    fix.smem_len
+                ));
+            }
+            // SAFETY: a shared mapping of `length` bytes of the framebuffer
+            // device, which is at least that long (checked above). The
+            // result is checked before use and unmapped in `drop`.
+            let memory = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    length,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if memory == libc::MAP_FAILED {
+                return Err(format!(
+                    "mapping the screen's memory: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let memory = memory.cast::<u8>();
+            // SAFETY: `memory` points at `length` mapped, readable bytes.
+            let before = unsafe { std::slice::from_raw_parts(memory, length) }.to_vec();
+            let name = String::from_utf8_lossy(&fix.id)
+                .trim_end_matches('\0')
+                .to_string();
+            Ok(Panel {
+                file,
+                var,
+                name,
+                memory,
+                length,
+                stride,
+                pages,
+                showing: (var.yoffset as usize / HEIGHT).min(pages - 1),
+                before,
+                before_yoffset: var.yoffset,
+            })
+        }
+
+        fn flip_to(&mut self, yoffset: u32) -> Result<(), String> {
+            let mut var = self.var;
+            var.xoffset = 0;
+            var.yoffset = yoffset;
+            ioctl(&self.file, FBIOPAN_DISPLAY, &mut var, "flipping the page")
+        }
+    }
+
+    impl Screen for Panel {
+        fn present(&mut self, frame: &[u16]) -> Result<(Duration, Duration), String> {
+            if frame.len() != WIDTH * HEIGHT {
+                return Err(format!("a frame of {} pixels", frame.len()));
+            }
+            // Draw to the page that is not on show, then flip to it.
+            let page = (self.showing + 1) % self.pages;
+            let start = Instant::now();
+            // SAFETY: the mapping is `length` bytes long and nothing else in
+            // this process refers to it while this slice lives.
+            let memory = unsafe { std::slice::from_raw_parts_mut(self.memory, self.length) };
+            let base = page * HEIGHT * self.stride;
+            for (y, row) in frame.chunks_exact(WIDTH).enumerate() {
+                let out = &mut memory[base + y * self.stride..][..WIDTH * 2];
+                for (bytes, pixel) in out.chunks_exact_mut(2).zip(row) {
+                    bytes.copy_from_slice(&pixel.to_le_bytes());
+                }
+            }
+            let copied = start.elapsed();
+            self.flip_to((page * HEIGHT) as u32)?;
+            self.showing = page;
+            Ok((copied, start.elapsed() - copied))
+        }
+
+        fn describe(&self) -> String {
+            format!(
+                "{}, {}x{}, 16-bit, {} pages, {} bytes a row",
+                self.name, WIDTH, HEIGHT, self.pages, self.stride
+            )
+        }
+    }
+
+    impl Drop for Panel {
+        fn drop(&mut self) {
+            // Put back what was there.
+            // SAFETY: as in `present`.
+            let memory = unsafe { std::slice::from_raw_parts_mut(self.memory, self.length) };
+            memory.copy_from_slice(&self.before);
+            let _ = self.flip_to(self.before_yoffset);
+            // SAFETY: `memory` came from `mmap` with this length and is not
+            // used after this.
+            unsafe { libc::munmap(self.memory.cast(), self.length) };
+        }
+    }
+}
+
+/// Runs the demo on the framebuffer at `device` for `seconds`.
+#[cfg(target_os = "linux")]
+pub fn run(device: &std::path::Path, seconds: u32) -> Result<Report, String> {
+    use std::time::Instant;
+
+    let mut ui = interface()?;
+    let mut screen = panel::Panel::open(device)?;
+    let clock = Instant::now();
+    tour(
+        &mut ui,
+        &mut screen,
+        seconds,
+        || clock.elapsed().as_secs_f64() * 1000.0,
+        std::thread::sleep,
+        &device.display().to_string(),
+    )
+}
+
+/// Runs the interface on the framebuffer at `device`, driven by the player's
+/// own buttons, for up to `seconds`.
+#[cfg(target_os = "linux")]
+pub fn run_live(device: &std::path::Path, seconds: u32) -> Result<Report, String> {
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    let mut ui = interface()?;
+    let mut screen = panel::Panel::open(device)?;
+    let mut keys = crate::keys::Keys::open()?;
+    println!("buttons: {}", keys.describe());
+    let clock = Instant::now();
+    live(
+        &mut ui,
+        &mut screen,
+        &mut keys,
+        seconds,
+        || clock.elapsed().as_secs_f64() * 1000.0,
+        || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+        },
+        std::thread::sleep,
+        |line| println!("  {line}"),
+        &device.display().to_string(),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_live(_device: &std::path::Path, _seconds: u32) -> Result<Report, String> {
+    Err("fbdemo draws to a Linux framebuffer; on this system use the simulator (dacos-sim)".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run(_device: &std::path::Path, _seconds: u32) -> Result<Report, String> {
+    Err("fbdemo draws to a Linux framebuffer; on this system use the simulator (dacos-sim)".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dacos_ui_model::Page;
+    use std::cell::Cell;
+
+    struct Counting {
+        frames: usize,
+        last: Vec<u16>,
+    }
+
+    impl Screen for Counting {
+        fn present(&mut self, frame: &[u16]) -> Result<(Duration, Duration), String> {
+            self.frames += 1;
+            self.last = frame.to_vec();
+            Ok((Duration::from_millis(2), Duration::from_millis(3)))
+        }
+
+        fn describe(&self) -> String {
+            "a counter".into()
+        }
+    }
+
+    #[test]
+    fn the_tour_goes_through_the_interface_and_comes_home() {
+        let mut ui = interface().unwrap();
+        let mut screen = Counting {
+            frames: 0,
+            last: Vec::new(),
+        };
+        // A clock that moves only when the loop waits: 33 ms a tick, exactly.
+        let clock = Cell::new(0.0f64);
+        let report = tour(
+            &mut ui,
+            &mut screen,
+            12,
+            || clock.get(),
+            |_| clock.set(clock.get() + 33.0),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(report.presses, TOUR.len());
+        assert_eq!(report.ticks, 364, "12 s at 33 ms a tick");
+        assert_eq!(report.frames, screen.frames);
+        assert!(
+            report.frames > 60 && report.frames < report.ticks,
+            "it draws the animations and rests in between: {} frames",
+            report.frames
+        );
+        assert_eq!((report.copy.mean, report.flip.mean), (2.0, 3.0));
+        // After the two long presses it is back on the home list.
+        match ui.app().page() {
+            Page::List(list) => assert_eq!(list.title, "Today"),
+            Page::NowPlaying => panic!("still on Now Playing"),
+        }
+        assert_eq!(screen.last, ui.frame());
+        assert!(report.to_text().contains("frames drawn"));
+    }
+
+    struct Script(Vec<(f64, u16, bool)>, std::rc::Rc<Cell<f64>>);
+
+    impl KeySource for Script {
+        fn edges(&mut self) -> Vec<crate::keys::Edge> {
+            let now = self.1.get();
+            let due: Vec<_> = self.0.iter().filter(|e| e.0 <= now).copied().collect();
+            self.0.retain(|e| e.0 > now);
+            due.into_iter()
+                .map(|(at_ms, code, down)| crate::keys::Edge { code, down, at_ms })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn real_keys_drive_the_interface() {
+        use crate::keys::{KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
+
+        let mut ui = interface().unwrap();
+        let home = ui.frame().to_vec();
+        let mut screen = Counting {
+            frames: 0,
+            last: Vec::new(),
+        };
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        // The lower skip key (reported as "previous song") twice, quickly;
+        // Play to open the mix; hold Play to come back; both volume keys to end.
+        let mut keys = Script(
+            vec![
+                (100.0, KEY_PREVIOUSSONG, true),
+                (160.0, KEY_PREVIOUSSONG, false),
+                (300.0, KEY_PREVIOUSSONG, true),
+                (360.0, KEY_PREVIOUSSONG, false),
+                (600.0, KEY_PLAYPAUSE, true),
+                (680.0, KEY_PLAYPAUSE, false),
+                (2_000.0, KEY_PLAYPAUSE, true),
+                (2_700.0, KEY_PLAYPAUSE, false),
+                (4_000.0, KEY_VOLUMEUP, true),
+                (4_050.0, KEY_VOLUMEDOWN, true),
+            ],
+            clock.clone(),
+        );
+        let mut lines = Vec::new();
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        let report = live(
+            &mut ui,
+            &mut screen,
+            &mut keys,
+            60,
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |line| lines.push(line.to_string()),
+            "test",
+        )
+        .unwrap();
+
+        assert!(report.seconds < 5.0, "the volume keys ended it at 4 s");
+        assert_eq!(report.presses, 6);
+        assert!(
+            lines.iter().any(|l| l == "key 165 down -> Next"),
+            "{lines:?}"
+        );
+        assert_eq!(lines.last().unwrap(), "both volume keys held: ending");
+        // Two steps down, into the third mix and back out: the home list
+        // again, with the focus on its third row.
+        match ui.app().page() {
+            Page::List(list) => {
+                assert_eq!(list.title, "Today");
+                assert_eq!(list.focus, 2);
+            }
+            Page::NowPlaying => panic!("on Now Playing"),
+        }
+        assert_ne!(ui.frame(), home.as_slice(), "the focus bar has moved");
+        // The two steps and the short Play; the long press comes from the
+        // clock, not from an edge, so it is not timed.
+        assert_eq!(report.press_samples, 3, "{report:?}");
+        assert!(report.press_to_shown.slowest < 40.0, "{report:?}");
+        assert!(report.to_text().contains("press to picture"));
+    }
+
+    #[test]
+    fn the_tour_plays_a_track_on_the_way() {
+        let mut ui = interface().unwrap();
+        let mut screen = Counting {
+            frames: 0,
+            last: Vec::new(),
+        };
+        let clock = Cell::new(0.0f64);
+        // Stop at 7 s: after the track was started, before backing out.
+        tour(
+            &mut ui,
+            &mut screen,
+            7,
+            || clock.get(),
+            |_| clock.set(clock.get() + 33.0),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(*ui.app().page(), Page::NowPlaying);
+        assert!(ui.app().now_playing().is_some());
+    }
+}

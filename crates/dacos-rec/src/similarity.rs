@@ -112,12 +112,16 @@ impl Similarity for MetadataSimilarity<'_> {
 /// |---|---|---|
 /// | Same artist | 0.3 | always |
 /// | Genre tags (cosine) | 0.6 | both albums are tagged |
-/// | Release years | 0.1 | both have a year |
+/// | Release years | 0.1 | both have a year, and both are tagged or neither is |
 /// | Played together | 0.4 × confidence | different artists, both heard in enough sessions |
 ///
 /// So in a library without tags two albums by different artists are as alike
 /// as their artists are played together, and two albums by one artist are
 /// fully alike; in a tagged library co-play refines what the genres say.
+///
+/// Between a tagged album and an untagged one the release years are left
+/// out. With the genres missing they would be most of the evidence, and an
+/// untagged album would look like every tagged album of its decade.
 ///
 /// **Tracks** by different artists get the tag score plus up to 0.4 for
 /// co-play, which keeps them below two tracks by one artist (0.8).
@@ -173,7 +177,7 @@ impl Similarity for BlendedSimilarity<'_> {
             weight += m.album_genre;
             sum += m.album_genre * sparse_cosine(&x.genres, &y.genres);
         }
-        if x.year != 0 && y.year != 0 {
+        if x.year != 0 && y.year != 0 && x.genres.is_empty() == y.genres.is_empty() {
             weight += m.album_era;
             sum += m.album_era * era_closeness(x, y, m.era_span_years);
         }

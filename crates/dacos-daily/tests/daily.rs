@@ -294,6 +294,138 @@ fn no_history_gives_library_mixes_over_the_whole_collection() {
     }
 }
 
+/// A small collection as people tag them: three kinds of music with a few
+/// artists each, one album under a finer tag of one of them, and albums that
+/// are the only one of their kind. All from the same few years, so release
+/// years say nothing.
+fn small_collection() -> LibIndex {
+    let mut tracks = Vec::new();
+    let mut add = |artist: &str, genre: &str, albums: u32, per_album: u16| {
+        for album in 0..albums {
+            for n in 1..=per_album {
+                tracks.push(dacos_library::LibTrack {
+                    id: tracks.len() as u32 + 1,
+                    artist: artist.to_string(),
+                    album: format!("{artist} {album}"),
+                    title: format!("{artist} {album}.{n}"),
+                    disc: 1,
+                    track: n,
+                    duration_s: 200,
+                    year: 2018 + (tracks.len() % 5) as u16,
+                    genres: if genre.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![genre.to_string()]
+                    },
+                    ..dacos_library::LibTrack::default()
+                });
+            }
+        }
+    };
+    for artist in ["Jay One", "Jay Two", "Jay Three", "Jay Four", "Jay Five"] {
+        add(artist, "Jazz", 2, 4);
+    }
+    add("Vee Jay", "Vocal Jazz", 1, 3);
+    for artist in ["Rocco", "Roxy", "Rourke", "Rhodes"] {
+        add(artist, "Rock", 2, 4);
+    }
+    for artist in ["Poppy", "Pim", "Pax", "Polly"] {
+        add(artist, "Pop", 2, 3);
+    }
+    for (artist, genre) in [
+        ("Lone Latin", "Latin"),
+        ("Lone Dance", "EDM"),
+        ("Lone Score", "Film Soundtrack"),
+        ("Lone East", "Mizrahi"),
+        ("Lone Blank", ""),
+    ] {
+        add(artist, genre, 1, 2);
+    }
+    LibIndex::new(tracks)
+}
+
+#[test]
+fn music_that_is_like_nothing_else_is_left_out_of_the_mixes() {
+    let index = small_collection();
+    let params = Params::default();
+    let today = build(&index, &[], None, NOON, 0, &params);
+    assert!(today.cold);
+
+    // Three mixes, each one kind of music. The albums that are the only one
+    // of their kind used to be put in whichever mix was from the same years.
+    let titles: Vec<&str> = today.mixes.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(titles, ["Jazz", "Rock", "Pop"]);
+    let genre_of = |id: u32| {
+        index
+            .track(id)
+            .unwrap()
+            .genres
+            .first()
+            .cloned()
+            .unwrap_or_default()
+    };
+    for mix in &today.mixes {
+        for pick in &mix.picks {
+            let genre = genre_of(pick.track);
+            assert!(
+                genre.ends_with(&mix.title),
+                "{genre:?} in the {} mix",
+                mix.title
+            );
+        }
+    }
+    let picked = all_tracks(&today);
+    assert!(
+        picked
+            .iter()
+            .all(|&t| !index.track(t).unwrap().artist.starts_with("Lone")),
+    );
+
+    // Without the rule they are in the mixes.
+    let mut forced = Params::default();
+    forced.daily.cluster.min_link = 0.0;
+    let before = build(&index, &[], None, NOON, 0, &forced);
+    assert!(
+        all_tracks(&before)
+            .iter()
+            .any(|&t| index.track(t).unwrap().artist.starts_with("Lone")),
+    );
+
+    // "Vocal Jazz" belongs with "Jazz": its album is in that cluster.
+    let anchors_of = |slot: u8| {
+        &today
+            .clusters
+            .iter()
+            .find(|c| c.slot == slot)
+            .unwrap()
+            .anchors
+    };
+    let artist_of = |id: &u32| index.track(*id).unwrap().artist.as_str();
+    let jazz = today.mixes.iter().find(|m| m.title == "Jazz").unwrap().slot;
+    assert!(anchors_of(jazz).iter().any(|t| artist_of(t) == "Vee Jay"));
+
+    // The five loners are remembered as left out, and saved.
+    let mut left: Vec<&str> = today.left_out.iter().map(artist_of).collect();
+    left.sort_unstable();
+    assert_eq!(
+        left,
+        [
+            "Lone Blank",
+            "Lone Dance",
+            "Lone East",
+            "Lone Latin",
+            "Lone Score"
+        ]
+    );
+    assert_eq!(Today::parse(&today.to_text()).unwrap(), today);
+
+    // They are not news the next day: the clusters stand for their week.
+    let tomorrow = build(&index, &[], Some(&today), NOON + DAY, 0, &params);
+    assert_eq!(tomorrow.clustered_on, today.clustered_on);
+    assert_eq!(tomorrow.clusters, today.clusters);
+    assert_eq!(tomorrow.left_out, today.left_out);
+}
+
 /// The demo library with a second file for every third track, as a card has
 /// when songs are also copied into playlist folders. Returns the index and
 /// (kept id, copy id) for each.

@@ -236,6 +236,7 @@ mod tests {
                     albums: albums.to_vec(),
                 })
                 .collect(),
+            left_out: Vec::new(),
         };
         titles(lib, &names, &scores, &state)
             .into_iter()

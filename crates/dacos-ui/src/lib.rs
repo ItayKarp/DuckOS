@@ -124,7 +124,9 @@ pub struct Ui {
     scroll_stack: Vec<f32>,
     /// What Slint drew last: the current screen, at rest.
     scene: Vec<Rgb565Pixel>,
-    /// What the panel shows: the scene, or a transition frame.
+    /// A transition frame, while one is running. At rest the panel shows the
+    /// scene itself and this is not touched: copying 76,800 pixels on every
+    /// frame cost about a millisecond on the player.
     out: Vec<u16>,
     transition: Option<Transition>,
     /// The button focus bar is visible. It hides when the screen is touched.
@@ -215,7 +217,11 @@ impl Ui {
 
     /// The current frame: `WIDTH × HEIGHT` RGB565 pixels, row by row.
     pub fn frame(&self) -> &[u16] {
-        &self.out
+        if self.transition.is_some() {
+            &self.out
+        } else {
+            bytemuck::cast_slice(&self.scene)
+        }
     }
 
     /// True while a transition or a Slint animation is running, i.e. while the
@@ -321,12 +327,12 @@ impl Ui {
         let changed = match &self.transition {
             Some(t) if now - t.start_ms < TRANSITION_MS => {
                 let progress = ease_out_cubic((now - t.start_ms) as f32 / TRANSITION_MS as f32);
-                let to: Vec<u16> = self.scene.iter().map(|p| p.0).collect();
+                let to: &[u16] = bytemuck::cast_slice(&self.scene);
                 let fixed_rows = self.metrics.status_h as usize;
                 slide(
                     &mut self.out,
                     &t.from,
-                    &to,
+                    to,
                     WIDTH,
                     t.push,
                     progress,
@@ -335,26 +341,16 @@ impl Ui {
                 true
             }
             Some(_) => {
+                // The transition is over: from here the scene is the frame.
                 self.transition = None;
-                self.present_scene();
                 true
             }
-            None if drew => {
-                self.present_scene();
-                true
-            }
-            None => false,
+            None => drew,
         };
         if self.view.window().has_active_animations() {
             self.view.window().request_redraw();
         }
         changed
-    }
-
-    fn present_scene(&mut self) {
-        for (out, pixel) in self.out.iter_mut().zip(&self.scene) {
-            *out = pixel.0;
-        }
     }
 
     fn apply(&mut self, effect: Effect) {
@@ -367,7 +363,7 @@ impl Ui {
                 self.sync_window(false);
             }
             Effect::Pushed | Effect::Popped => {
-                let from = self.out.clone();
+                let from = self.frame().to_vec();
                 let left_at = -self.view.get_list_viewport_y();
                 self.sync_page(true);
                 self.sync_player();

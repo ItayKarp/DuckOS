@@ -75,7 +75,7 @@ pub fn build_daily<S: Similarity>(
             p.cold != cold
                 || p.slots.is_empty()
                 || day.saturating_sub(p.clustered_on) >= params.cluster.recluster_days
-                || unseen_share(&units, &p.slots, &album_id) > params.cluster.unseen_mass_share
+                || unseen_share(&units, p, &album_id) > params.cluster.unseen_mass_share
         }
     };
 
@@ -94,10 +94,19 @@ pub fn build_daily<S: Similarity>(
             prev.map(|p| p.slots.as_slice()),
             params.cluster.max_clusters,
         );
+        // What was looked at and fits nowhere, so that it is not taken for
+        // new music tomorrow.
+        let mut left_out: Vec<AlbumId> = units
+            .iter()
+            .map(|u| album_id(u.album_ix))
+            .filter(|&id| slot_of(&slots, id).is_none())
+            .collect();
+        left_out.sort_unstable();
         ClusterState {
             clustered_on: day,
             cold,
             slots,
+            left_out,
         }
     } else {
         let p = prev.expect("recluster is true without a previous state");
@@ -127,6 +136,7 @@ pub fn build_daily<S: Similarity>(
             clustered_on: p.clustered_on,
             cold,
             slots,
+            left_out: p.left_out.clone(),
         }
     };
 
@@ -165,15 +175,19 @@ fn slot_of(slots: &[Slot], album: AlbumId) -> Option<u8> {
         .map(|s| s.slot)
 }
 
-/// Share of today's activation that sits in albums no slot knows.
-fn unseen_share(units: &[Unit], slots: &[Slot], album_id: &impl Fn(u32) -> AlbumId) -> f32 {
+/// Share of today's activation that sits in albums the last clustering did
+/// not see: in no slot, and not among those it left out.
+fn unseen_share(units: &[Unit], prev: &ClusterState, album_id: &impl Fn(u32) -> AlbumId) -> f32 {
     let total: f32 = units.iter().map(|u| u.mass).sum();
     if total <= 0.0 {
         return 0.0;
     }
     let unseen: f32 = units
         .iter()
-        .filter(|u| slot_of(slots, album_id(u.album_ix)).is_none())
+        .filter(|u| {
+            let id = album_id(u.album_ix);
+            slot_of(&prev.slots, id).is_none() && prev.left_out.binary_search(&id).is_err()
+        })
         .map(|u| u.mass)
         .sum();
     unseen / total

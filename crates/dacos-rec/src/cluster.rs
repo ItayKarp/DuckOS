@@ -25,6 +25,18 @@ pub struct ClusterParams {
     pub recluster_days: u32,
     /// Re-cluster early when this share of activation sits in albums no slot knows.
     pub unseen_mass_share: f32,
+    /// Two groups are merged, and an album joins a group, only if they are
+    /// at least this alike on average. Below it there is no evidence that
+    /// they belong together, and an album that is not this close to any
+    /// group is left out of every cluster instead of being put in the least
+    /// bad one. Just above what two albums get for their release years alone.
+    pub min_link: f32,
+    /// If holding to `min_link` would leave less than this share of the mass
+    /// in any cluster, it is dropped for that clustering. Mixes are there to
+    /// be played: where next to nothing is known to belong together (no
+    /// tags, and listening that shows no pattern), a few loose groups of
+    /// the listener's music are worth more than a few tiny strict ones.
+    pub min_covered_share: f32,
 }
 
 impl Default for ClusterParams {
@@ -38,6 +50,8 @@ impl Default for ClusterParams {
             hysteresis: 0.05,
             recluster_days: 7,
             unseen_mass_share: 0.25,
+            min_link: 0.12,
+            min_covered_share: 0.5,
         }
     }
 }
@@ -69,6 +83,10 @@ pub struct ClusterState {
     /// Built without listening history ("Library Mixes").
     pub cold: bool,
     pub slots: Vec<Slot>,
+    /// Sorted ids of the albums the last full clustering looked at and put
+    /// in no cluster, because nothing was like them. They are not news: they
+    /// do not count towards re-clustering early.
+    pub left_out: Vec<AlbumId>,
 }
 
 /// The albums with positive mass, strongest first, at most `max`.
@@ -123,16 +141,48 @@ fn quantise(s: f32) -> u8 {
     (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+/// A unit that is in no group.
+const NO_GROUP: usize = usize::MAX;
+
 /// Clusters `units` into groups of album indices.
 ///
 /// `sim(a, b)` is the similarity of two album indices in 0..=1. The result is
 /// ordered by mass, heaviest first; each group is sorted. There are between
 /// `min_clusters` and `max_clusters` groups whenever the data allows it, and
-/// fewer when it does not (for example a library with two albums).
+/// fewer when it does not (for example a library with two albums, or one
+/// whose albums have nothing in common).
+///
+/// Not every unit ends up in a group. Groups are only merged while they are
+/// at least `min_link` alike, and a unit whose group is too small to be a mix
+/// joins another only if it is that close to it. The rest are left out,
+/// unless that would be most of the mass (`min_covered_share`): then
+/// everything is grouped as well as it can be.
 pub fn agglomerate(
     units: &[Unit],
     sim: impl Fn(u32, u32) -> f32,
     params: &ClusterParams,
+) -> Vec<Vec<u32>> {
+    let strict = agglomerate_at(units, &sim, params, params.min_link);
+    let mass_of = |album: u32| {
+        units
+            .iter()
+            .find(|u| u.album_ix == album)
+            .map_or(0.0, |u| u.mass)
+    };
+    let total: f32 = units.iter().map(|u| u.mass).sum();
+    let covered: f32 = strict.iter().flatten().map(|&album| mass_of(album)).sum();
+    if params.min_link <= 0.0 || covered >= params.min_covered_share * total {
+        strict
+    } else {
+        agglomerate_at(units, &sim, params, 0.0)
+    }
+}
+
+fn agglomerate_at(
+    units: &[Unit],
+    sim: &impl Fn(u32, u32) -> f32,
+    params: &ClusterParams,
+    min_link: f32,
 ) -> Vec<Vec<u32>> {
     let n = units.len();
     if n == 0 {
@@ -168,7 +218,11 @@ pub fn agglomerate(
                 }
             }
         }
-        let (i, j, _) = best;
+        let (i, j, link) = best;
+        if link < min_link {
+            // What is left has nothing in common. It stays apart.
+            break;
+        }
         for &k in &active {
             if k != i && k != j {
                 let merged =
@@ -188,9 +242,11 @@ pub fn agglomerate(
         .collect();
     let artist: Vec<u32> = units.iter().map(|u| u.artist).collect();
     let mut best: Option<(bool, usize, f32, Vec<usize>)> = None;
-    for k in (1..=n.min(params.max_cut)).rev() {
+    // The tree stops at `roots` groups, so there is no shallower cut than that.
+    let roots = active.len();
+    for k in (roots..=n.min(params.max_cut).max(roots)).rev() {
         let labels = cut(n, &merges, k);
-        let labels = enforce_mass_rule(labels, &unit_mass, &orig, params);
+        let labels = enforce_mass_rule(labels, &unit_mass, &orig, params, min_link);
         let count = distinct(&labels);
         if count > params.max_clusters {
             continue;
@@ -212,12 +268,21 @@ pub fn agglomerate(
             best = Some((in_range, count, score, labels));
         }
     }
-    let labels = best.map(|b| b.3).unwrap_or_else(|| vec![0; n]);
+    let labels = best.map(|b| b.3).unwrap_or_else(|| {
+        // Every cut has more groups than there may be mixes: more unrelated
+        // tastes than slots. The heaviest get the slots and the rest get
+        // none, which is better than two tastes sharing a mix.
+        let labels = enforce_mass_rule(cut(n, &merges, roots), &unit_mass, &orig, params, min_link);
+        keep_heaviest(labels, &unit_mass, params.max_clusters)
+    });
 
     // Turn labels into groups of album indices, heaviest first.
     let mut groups: Vec<(f32, Vec<u32>)> = Vec::new();
     let mut seen: Vec<usize> = Vec::new();
     for (u, &label) in labels.iter().enumerate() {
+        if label == NO_GROUP {
+            continue;
+        }
         let g = match seen.iter().position(|&l| l == label) {
             Some(g) => g,
             None => {
@@ -254,7 +319,7 @@ fn cut(n: usize, merges: &[(usize, usize)], k: usize) -> Vec<usize> {
 }
 
 fn distinct(labels: &[usize]) -> usize {
-    let mut seen: Vec<usize> = labels.to_vec();
+    let mut seen: Vec<usize> = labels.iter().copied().filter(|&l| l != NO_GROUP).collect();
     seen.sort_unstable();
     seen.dedup();
     seen.len()
@@ -280,12 +345,15 @@ fn mean_to_group(u: usize, label: usize, labels: &[usize], mass: &[f32], orig: &
     if den > 0.0 { num / den / 255.0 } else { 0.0 }
 }
 
-/// Dissolves groups below the minimum mass share into their nearest surviving group.
+/// Dissolves groups below the minimum mass share. Each of their units joins
+/// the surviving group it is most like, if it is at least `min_link` like it,
+/// and is otherwise left in no group.
 fn enforce_mass_rule(
     mut labels: Vec<usize>,
     mass: &[f32],
     orig: &Tri<u8>,
     params: &ClusterParams,
+    min_link: f32,
 ) -> Vec<usize> {
     let by_label = group_masses(&labels, mass);
     let total: f32 = mass.iter().sum();
@@ -314,7 +382,28 @@ fn enforce_mass_rule(
                 }
             }
         }
-        labels[u] = best.0;
+        labels[u] = if best.1 >= min_link { best.0 } else { NO_GROUP };
+    }
+    labels
+}
+
+/// Leaves only the `keep` heaviest groups; the units of the others go to no group.
+fn keep_heaviest(mut labels: Vec<usize>, mass: &[f32], keep: usize) -> Vec<usize> {
+    let mut by_label: Vec<(usize, f32)> = Vec::new();
+    for (u, &l) in labels.iter().enumerate() {
+        if l == NO_GROUP {
+            continue;
+        }
+        match by_label.iter_mut().find(|(label, _)| *label == l) {
+            Some((_, m)) => *m += mass[u],
+            None => by_label.push((l, mass[u])),
+        }
+    }
+    by_label.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    for l in &mut labels {
+        if !by_label.iter().take(keep).any(|(label, _)| label == l) {
+            *l = NO_GROUP;
+        }
     }
     labels
 }
@@ -334,22 +423,29 @@ fn enforce_mass_rule(
 /// separated group there is, most of all in a library without tags, where
 /// nothing else comes close. A group of one artist therefore scores like a
 /// group of one album: it is not a taste.
+///
+/// A unit in no group scores zero and still counts in the mean, so a cut is
+/// not better for leaving more out.
 fn separation(labels: &[usize], mass: &[f32], artist: &[u32], orig: &Tri<u8>) -> f32 {
     // Compact the labels to 0..groups.
-    let mut ids: Vec<usize> = labels.to_vec();
+    let mut ids: Vec<usize> = labels.iter().copied().filter(|&l| l != NO_GROUP).collect();
     ids.sort_unstable();
     ids.dedup();
     let group: Vec<usize> = labels
         .iter()
-        .map(|l| ids.binary_search(l).expect("label was collected"))
+        .map(|l| ids.binary_search(l).unwrap_or(NO_GROUP))
         .collect();
 
     let mut sums = vec![(0.0f32, 0.0f32); ids.len()];
     let (mut num, mut den) = (0.0f32, 0.0f32);
     for u in 0..labels.len() {
+        den += mass[u];
+        if group[u] == NO_GROUP {
+            continue;
+        }
         sums.fill((0.0, 0.0));
         for v in 0..labels.len() {
-            if v != u && artist[v] != artist[u] {
+            if v != u && group[v] != NO_GROUP && artist[v] != artist[u] {
                 sums[group[v]].0 += mass[v] * f32::from(orig.get(u, v));
                 sums[group[v]].1 += mass[v];
             }
@@ -367,7 +463,6 @@ fn separation(labels: &[usize], mass: &[f32], artist: &[u32], orig: &Tri<u8>) ->
             .map(mean)
             .fold(0.0f32, f32::max);
         num += mass[u] * (own - nearest_other);
-        den += mass[u];
     }
     if den > 0.0 { num / den } else { 0.0 }
 }
@@ -454,8 +549,9 @@ pub fn assign_slots(
 /// `units` are today's strongest albums and `prev_slot[i]` is the slot unit `i`
 /// was in yesterday, if any. An album stays where it was unless another
 /// cluster is better by the hysteresis margin; an album no slot knows joins
-/// its best cluster. All decisions are made against yesterday's membership, so
-/// the order of `units` does not matter. Returns the new slot of every unit.
+/// its best cluster if it is at least `min_link` like it, and otherwise stays
+/// out. All decisions are made against yesterday's membership, so the order
+/// of `units` does not matter. Returns the new slot of every unit.
 pub fn reassign(
     units: &[Unit],
     prev_slot: &[Option<u8>],
@@ -498,7 +594,7 @@ pub fn reassign(
                 }
             }
             match prev_slot[u] {
-                None => Some(slots[best]),
+                None => (score(best) >= params.min_link).then_some(slots[best]),
                 Some(current) => {
                     let cur = slots.binary_search(&current).expect("slot was collected");
                     if score(best) > score(cur) + params.hysteresis {
@@ -590,12 +686,18 @@ mod tests {
         }
     }
 
+    /// Like [`block_sim`], with a chosen likeness across blocks.
+    fn blocks(block: u32, across: f32) -> impl Fn(u32, u32) -> f32 {
+        move |a, b| if a / block == b / block { 0.9 } else { across }
+    }
+
     #[test]
     fn never_more_than_max_clusters() {
-        // 9 equal blocks: only 6 mixes are allowed, so some blocks must share.
+        // 9 equal blocks that are somewhat alike: only 6 mixes are allowed,
+        // so some blocks share.
         let groups = agglomerate(
             &units(90, |_| 1.0),
-            block_sim(10),
+            blocks(10, 0.3),
             &ClusterParams::default(),
         );
         assert!(groups.len() <= 6 && groups.len() >= 3, "{}", groups.len());
@@ -603,16 +705,66 @@ mod tests {
     }
 
     #[test]
-    fn small_tastes_below_the_mass_rule_are_absorbed() {
-        // Blocks 0-2 are heavy; block 3 has 2% of the mass.
+    fn more_unrelated_tastes_than_slots_leaves_the_lightest_without_a_mix() {
+        // 9 blocks with nothing in common, block b weighing b + 1. Putting
+        // two in one mix would make it a mix of nothing in particular.
+        let groups = agglomerate(
+            &units(90, |ix| (ix / 10 + 1) as f32),
+            block_sim(10),
+            &ClusterParams::default(),
+        );
+        assert_eq!(groups.len(), 6);
+        for g in &groups {
+            assert_eq!(g.len(), 10);
+            assert!(g.iter().all(|&a| a / 10 == g[0] / 10), "{g:?}");
+            assert!(g[0] / 10 >= 3, "the three lightest blocks are out: {g:?}");
+        }
+    }
+
+    #[test]
+    fn small_tastes_below_the_mass_rule_are_absorbed_by_what_they_are_like() {
+        // Blocks 0-2 are heavy; block 3 has 2% of the mass and is a little
+        // like the others.
         let mass = |ix: u32| if ix / 10 == 3 { 0.06 } else { 1.0 };
-        let groups = agglomerate(&units(40, mass), block_sim(10), &ClusterParams::default());
+        let groups = agglomerate(&units(40, mass), blocks(10, 0.3), &ClusterParams::default());
         assert_eq!(groups.len(), 3);
         assert_eq!(
             groups.iter().map(Vec::len).sum::<usize>(),
             40,
             "no album is lost"
         );
+    }
+
+    #[test]
+    fn albums_that_are_like_nothing_else_are_left_out() {
+        // The same, but block 3 has nothing in common with the others: only
+        // what two albums get for their release years. Before this rule its
+        // albums were put in whichever mix was least unlike them.
+        let mass = |ix: u32| if ix / 10 == 3 { 0.06 } else { 1.0 };
+        let groups = agglomerate(&units(40, mass), block_sim(10), &ClusterParams::default());
+        assert_eq!(groups.len(), 3);
+        for g in &groups {
+            assert_eq!(g.len(), 10);
+            assert!(g.iter().all(|&a| a / 10 == g[0] / 10 && a < 30), "{g:?}");
+        }
+    }
+
+    #[test]
+    fn when_nothing_is_like_anything_everything_is_grouped_anyway() {
+        // Holding to the rule here would leave one album in one group and no
+        // mixes worth the name. Loose groups of everything are better.
+        let nothing = |a: u32, b: u32| 0.01 + ((a * 7 + b * 7) % 5) as f32 * 0.01;
+        let groups = agglomerate(&units(30, |_| 1.0), nothing, &ClusterParams::default());
+        assert!((3..=6).contains(&groups.len()), "{groups:?}");
+        assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 30);
+
+        // Held to regardless when told to.
+        let params = ClusterParams {
+            min_covered_share: 0.0,
+            ..ClusterParams::default()
+        };
+        let strict = agglomerate(&units(30, |_| 1.0), nothing, &params);
+        assert_eq!(strict.iter().map(Vec::len).sum::<usize>(), 1);
     }
 
     #[test]
@@ -758,6 +910,24 @@ mod tests {
             }
         };
         assert_eq!(reassign(&u, &prev, strong, &p)[2], Some(1));
+    }
+
+    #[test]
+    fn reassign_leaves_out_an_album_that_is_like_no_cluster() {
+        // Units 0-1 in slot 0, 2-3 in slot 1; unit 4 is new and has only its
+        // release year in common with either.
+        let u = units(5, |_| 1.0);
+        let prev = [Some(0), Some(0), Some(1), Some(1), None];
+        let sim = |a: u32, b: u32| {
+            let (a, b) = (a.min(b), a.max(b));
+            match (a, b) {
+                (0, 1) | (2, 3) => 0.9,
+                (_, 4) => 0.1,
+                _ => 0.0,
+            }
+        };
+        let got = reassign(&u, &prev, sim, &ClusterParams::default());
+        assert_eq!(got, vec![Some(0), Some(0), Some(1), Some(1), None]);
     }
 
     #[test]

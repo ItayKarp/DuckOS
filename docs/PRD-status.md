@@ -3,10 +3,10 @@
 | | |
 |---|---|
 | **What this is** | The living record of what is built, what is not, and what is planned. The [PRD](PRD.md) says what DACOS should be; this file says where it actually stands. |
-| **Last updated** | 2026-12-18 |
-| **Code state described** | commit `8183727` on `main`, plus the change this update is committed with (first build for the player's processor; first scan of the owner's own music; songs stored twice and self-naming reasons fixed) |
-| **Tests** | 235 passing, 2 ignored (timing runs), 0 failing |
-| **Runs on the player?** | **Not known.** A MIPS executable of the whole stack now builds and links on the Mac, but nothing has executed it. The Mac has read the music on the player's memory card over USB (storage mode, 2026-12-18); nothing has run on the player and its system has not been looked at. |
+| **Last updated** | 2026-12-19 |
+| **Code state described** | commit `d6351b5` on `main`, plus the change this update is committed with: coherent mixes and genre families; the flash plan with the firmware and backup tools; `dacos fbdemo` (the interface on the player's panel, driven by its buttons); and the first round of drawing speed |
+| **Tests** | 246 passing, 2 ignored (timing runs), 0 failing |
+| **Runs on the player?** | **As tests from the RAM disk, yes (2026-12-18); nothing is installed.** `dacos selftest` gave the same three checksums as the Mac. `dacos fbdemo` ran the interface on the real panel, and with `--live` the owner drove it for 90 seconds with the player's own six buttons: every button was read, and the picture answers a press in about 35 ms. DACOS has not read a touch or made a sound, the library shown was the invented one, and the stock player was only paused beside it. The player runs stock firmware 1.1 with one start-up script renamed for ADB; all seven flash partitions are backed up. |
 
 ---
 
@@ -50,7 +50,7 @@ This file is only useful if it is true. The rules:
 | Button input | Mostly done | Mapping and short / long / repeat detection. No double press, no remapping. |
 | Audio analysis (embeddings, styles) | Not started | Needed for sound-based similarity and style names. |
 | Discovery | Not started | Only the event kinds are reserved in the log format. |
-| Build for the player's processor | Done on the Mac, never run | Every on-device crate compiles for MIPS, and `dacos` links as a 7.5 MB hard-float MIPS32r2 executable needing nothing newer than glibc 2.18. Whether it runs is unknown. |
+| Build for the player's processor | Done; runs on the player | Every on-device crate compiles for MIPS, and `dacos` links as a 7.5 MB hard-float MIPS32r2 executable. **Run on the owner's player 2026-12-18** (`dacos selftest` from its RAM disk, stock system running beside it): the three checksums equal the Mac's, and the home frame it drew is the Mac's pixel for pixel. |
 | Anything on the device | Not started | No backup, no audio, no framebuffer host. `dacos selftest` is ready to be the first thing run there. |
 | Bluetooth, Wi-Fi, own system image | Not started | Late stages. |
 
@@ -84,15 +84,15 @@ This file is only useful if it is true. The rules:
 | | |
 |---|---|
 | **Status** | Done on synthetic data |
-| **Tests** | 61 unit, 17 end-to-end, 1 doc test, 1 ignored timing run |
-| **Size** | 5,258 lines, no dependencies beyond `std` and `dacos-events` |
+| **Tests** | 65 unit, 17 end-to-end, 1 doc test, 1 ignored timing run |
+| **Size** | 5,446 lines, no dependencies beyond `std` and `dacos-events` |
 
 **Built**
 - **Rewards** (`reward.rs`): each play becomes positive, negative or neutral. Completed (≥ 80% or ≥ 240 s), partial, early skip. Skip weights by context: flick (< 2 s), streak (3 skips in 60 s), replaced, shuffle. Passive plays (auto-advance in a mix, radio, shuffle) and imported plays count half. Scrobbles count for activation only. The classifier streams the log with a five-play window.
 - **Scores** (`scores.rs`): activation (power-law sum, d = 0.5) and valuation (Beta model with priors flowing artist → album → track, 180-day half-life, like bonus). Hidden tracks and artists, "not for this mix" with a 90-day expiry, intentional-only activation, last-play time. One pass over the whole log.
 - **Similarity** (`similarity.rs`): from tags, and from what is played together. Tracks: same album 1.0, same artist 0.8, shared genre 0.3, same decade 0.1, and for different artists up to 0.4 more for co-play. Albums: every kind of evidence a pair has is weighed (same artist 0.3, genre cosine 0.6, closeness in years 0.1, co-play 0.4 × confidence) and the kinds it lacks drop out, so an untagged library runs on co-play and a tagged one is refined by it. Behind a trait so audio similarity can replace it.
 - **Co-play** (`coplay.rs`): one pass cuts the log into sessions (half an hour of silence ends one) and counts, per pair of artists, the sessions that held both. Similarity is how far that is above chance; confidence grows with the number of sessions. Early skips do not count, and neither do plays from the player's own mixes, radio, Discover or whole-library shuffle, so the recommender cannot confirm its own grouping; imported history always counts. Only the 512 most active artists are tracked (about 260 KB).
-- **Clustering** (`cluster.rs`): top 600 albums by activation; mass-weighted average-linkage agglomerative clustering; cut chosen by separation with 3–6 clusters, scored without pairs of albums by one artist (so one artist is never a taste of its own); clusters under 8% of activation dissolved into their nearest; slot numbers kept by trying every placement; daily re-assignment with a hysteresis margin.
+- **Clustering** (`cluster.rs`): top 600 albums by activation; mass-weighted average-linkage agglomerative clustering; cut chosen by separation with 3–6 clusters, scored without pairs of albums by one artist (so one artist is never a taste of its own); clusters under 8% of activation dissolved, their albums joining another cluster only if at least 0.12 like it and otherwise left out of every cluster (nothing is forced in; the rule is dropped when it would leave under half the mass clustered); with more unrelated tastes than slots the heaviest six get them; slot numbers kept by trying every placement; daily re-assignment with a hysteresis margin.
 - **Mix building** (`mix.rs`): kernel-density taste over 60 seeds per cluster; each track assigned to one cluster (ties shared out by track id); a similarity floor against the nearest seed; separate shortlists of 1,500 heard and 1,500 unheard; pools Familiar / Rediscover / Unheard / Filler with quotas 27 / 10 / 13 of 50 and a 15% Unheard floor; Thompson sampling; date-seeded Gumbel noise; diversity penalty; artist cap 7, album cap 2; shortfalls made up from known music first (album cap doubled) before extra unheard; valuation gate; 24-hour rest and 72-hour half score; recent-overlap cap; reason per pick; ordering with three anchors, Unheard spread evenly, artists four apart.
 - **Daily entry point** (`daily.rs`): cold start ("Library Mixes") below 30 positive plays; weekly re-clustering, or early when 25% of activation is in unseen albums; returns the cluster state to carry to the next day.
 - **Deterministic randomness** (`rng.rs`): SplitMix64 seeded by day, slot and track; Gumbel, normal, gamma, beta.
@@ -113,14 +113,15 @@ This file is only useful if it is true. The rules:
 | | |
 |---|---|
 | **Status** | Done on generated files |
-| **Tests** | 20 unit, 9 scan tests |
-| **Size** | 1,796 lines; depends on `lofty` for tags |
+| **Tests** | 22 unit, 9 scan tests |
+| **Size** | 1,965 lines; depends on `lofty` for tags |
 
 **Built**
 - **Library index** (`libindex.rs`): a tab-separated file, one line per track: id, artist, album artist, album, title, disc, track, duration, year, genres, ISRC, MusicBrainz recording id, path, size, mtime, missing flag. A `next_id` line so ids are never reused. Written atomically. Converts to the recommender's library (two spellings of an artist or genre become one; missing tracks are hidden), and gives the genre names and each track's album identity (album artist + title) to whatever needs to show or name them.
 - **Scanner** (`scan.rs`): walks a folder in name order, skips hidden files and folders and symbolic links, reads only files whose size or modification time changed. A known path keeps its id; a file at a new path whose tags match a vanished track takes over its id; a vanished track is kept as missing and gets its id back if the file returns; `forget_missing` drops it.
 - **Tag reading** (`tags.rs`): artist, album artist, album, title, disc, track, duration, year (from several date fields), genres (split on `;`), ISRC, MusicBrainz recording id. Untagged files take their title from the file name and "Unknown Artist". 15 file extensions.
 - **Name normalisation** (`normalize.rs`): strict (case, accents, punctuation) and loose (edition notes, "feat."), plus edit-distance similarity.
+- **Genre families** (`libindex.rs`): a genre of several words belongs to the family named by its last word ("Vocal Jazz" to "Jazz", "Nu Metal" and "Progressive Metal" to "Metal") when that word is a genre of the library or ends another of its genres; "Music" never is. The recommender gets the family as a further tag, so related genres are partly alike instead of unrelated.
 - **Copies** (`copies.rs`): the same song stored twice (the same file in two folders, or one album track in two formats) is recognised: same artist, title, album, disc and track number, and either the same length to within two seconds or the same size to the byte. The copy with the lowest id whose file is present is kept and stands for the others. The recommender gets each song once, a play of either file counts for it, and the lists show it once. Both files keep their lines and ids in the index. The same song on another album, a cut of another length and a cover are kept apart.
 
 **Evidence:** scan tests cover first scan, unchanged rescan, retagging, moving, missing and returning files, forgotten ids, untagged and broken files, duplicate recordings, empty and absent folders. Copies: six unit tests (two folders, two formats, different recordings kept apart, unknown lengths, a missing file, plays of a copy), two end-to-end tests in `dacos-daily`, and the owner's card (41 copies recognised, 100 picks, 100 distinct songs).
@@ -236,9 +237,9 @@ A window showing the panel's exact pixels (`--scale true|1|2|4`); keyboard as th
 
 | | |
 |---|---|
-| **Status** | The four applets are stubs; `selftest` is done on the Mac and builds for the player |
-| **Tests** | 2 unit |
-| **Size** | 343 lines |
+| **Status** | The four applets are stubs; `selftest` and `fbdemo` are done and have run on the player |
+| **Tests** | 6 unit |
+| **Size** | 1,431 lines; `libc` on Linux for the framebuffer and input calls |
 
 Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). None is implemented.
 
@@ -251,6 +252,14 @@ Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). No
 
 **On the Mac:** daily job 11 ms, start and first frame 49 ms, 0.1 ms per slide frame, 0.3 ms per list step. These say nothing about the player.
 
+**`dacos fbdemo`** is the interface on the real panel. It opens `/dev/fb0`, checks that it is 240×320 in 16-bit 5-6-5, and runs a 12-second tour on the invented library at 30 ticks a second: down and up the home list, into a mix, down its list, play a track, skip twice, back out. Each changed frame is copied to the page that is not on show and flipped to; rendering, the copy and the flip are timed separately. It reads no input, and it puts back what the screen showed. The tour itself is tested off the panel (it reaches Now Playing and comes home).
+
+**On the owner's player (2026-12-18), stock player paused:** 61 frames in 12 s; render 6.5 ms on average (slowest 39.8, the first frame of a slide); copy 0.9 ms; **page flip 16.8 ms, every time**; a whole frame 24.2 ms on average, slowest 57.5; 10 of 61 frames (16%) took longer than 33 ms. A second run of 30 s, watched by the owner: 155 frames, 24.1 ms on average, 17 (11%) over 33 ms; **smooth, and it looked right.**
+
+**`dacos fbdemo --live`** hands the interface to the player's own buttons (`keys.rs`). It reads key edges from the two input devices that carry them (`md-gpio-keys`, `jz adc keyboard`), takes those devices for itself while it runs so nothing else acts on the same presses, and turns edges into short, long and repeated presses with the same detector the simulator uses. The keys are looked at every 5 ms. It times each press from the kernel's stamp on the key going down to the answering frame being on the panel. Holding both volume keys ends it. Tested off the player with scripted edges.
+
+**On the owner's player (2026-12-18), driven by the owner for 90 s:** 79 presses, all six buttons read (key codes 114, 115, 116, 163, 164, 165); **press to picture 34.6 ms on average** over 61 presses, slowest 61.2; 101 frames, 26.9 ms on average, 34 (34%) over 33 ms. The two skip keys are named backwards by the kernel, as other owners report; with that allowed for, the owner confirmed Next moves down and Previous up. Before that, a single still frame written by hand was seen on the panel by the owner, right way up and in the right colours.
+
 **Built for the player** with `os/build-mips.sh`: ELF 32-bit little-endian, MIPS32r2, O32, hard-float (FP32), legacy NaN, position-independent, 7.5 MB stripped; needs `libc`, `libm`, `libpthread`, `libdl` at symbol versions up to glibc 2.18. **Never executed.**
 
 ### 2.9 `dacos-daily`: the daily job and what the screens list
@@ -258,8 +267,8 @@ Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). No
 | | |
 |---|---|
 | **Status** | Done on synthetic data |
-| **Tests** | 24 unit, 12 end-to-end |
-| **Size** | 2,825 lines with tests; depends only on the other DACOS crates |
+| **Tests** | 24 unit, 13 end-to-end |
+| **Size** | 2,986 lines with tests; depends only on the other DACOS crates |
 
 The part around the recommender that every host needs: the simulator and the companion use it now, and the player's `rec` applet will be a thin wrapper around it.
 
@@ -289,11 +298,11 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
-| FR-SAFE-1 | Partition-dump script over ADB | P0 | Not started | Planned as the "device backup kit". |
+| FR-SAFE-1 | Partition-dump script over ADB | P0 | Done (run on the owner's unit) | `os/backup/dump-partitions.sh`. Run 2026-12-18: seven partitions, 125 MiB, in 55 s; every 2 MiB piece compared by MD5 on both sides, each partition read a second time on the player and compared, SHA-256 recorded. No automated test (it needs the player). |
 | FR-SAFE-2 | Rescue `v1.upt` from the unit's own dump, tested once | P0 | Not started | Needs FR-SAFE-1 and the device. |
 | FR-SAFE-3 | Run from the microSD with fallback to stock | P0 | Not started | |
-| FR-SAFE-4 | Never write `uboot`, `kernel2`, recovery rootfs, `ota` | P0 | Holds trivially | No DACOS code touches the device yet. Must be enforced in the tooling when it exists. |
-| FR-SAFE-5 | `.upt` packer | P1 | Not started | |
+| FR-SAFE-4 | Never write `uboot`, `kernel2`, recovery rootfs, `ota` | P0 | Holds trivially | No DACOS code touches the device yet. The two flashes so far (2026-12-18) went through the stock updater, which writes `kernel`, `rootfs` and, itself, the `ota` flag last; the backup shows `kernel2` still equal to `kernel` and the flag reading `ota:kernel`. Must be enforced in the tooling when it exists. |
+| FR-SAFE-5 | `.upt` packer | P1 | Done (run on the owner's unit) | `os/upt/upt.py` unpacks, checks, rebuilds and packs. The owner's player accepted and booted a file it packed (2026-12-18). It packs a kernel and a root filesystem it is given; building a DACOS root filesystem is separate and not started. No automated test (the vendor files cannot be in the repository). |
 
 ### 3.2 Playback
 
@@ -327,8 +336,8 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
 | FR-UI-1 | Home, Library, Now Playing, Queue, Discover, Settings | P0 | Partial | Home, library lists and Now Playing work. Settings is five dead rows. Queue and Discover do not exist. |
-| FR-UI-2 | Everything usable from six buttons with a focus bar | P0 | Done (simulator) | Navigation tests drive every screen with buttons only; golden images show the focus bar. |
-| FR-UI-3 | Pressed feedback within one frame | P0 | Partial | Keys act at once. Touch inside lists shows the pressed state after about 100 ms. |
+| FR-UI-2 | Everything usable from six buttons with a focus bar | P0 | Done (simulator) | Navigation tests drive every screen with buttons only; golden images show the focus bar. **On the player 2026-12-18:** the owner moved through lists, into a mix and Now Playing and back with the real buttons. |
+| FR-UI-3 | Pressed feedback within one frame | P0 | Partial | Keys act at once. Touch inside lists shows the pressed state after about 100 ms. On the player, a key press is answered on the panel in 34.6 ms on average: one frame, just over the 33 ms budget. |
 | FR-UI-4 | Drill-down with remembered positions; Now Playing reachable from everywhere | P0 | Partial | Each level remembers its focused row and its scroll position (tested 300 rows down a 1,400-row list). By buttons, Now Playing is reachable from Home only; by touch, from the mini player on any list. |
 | FR-UI-5 | Finger-tracked scrolling with momentum and bounce | P1 | Partial | Lists scroll by touch through Slint's flickable. No bounce. |
 | FR-UI-6 | Push/pop with swipe-back; mini player as a sheet | P1 | Partial | Push and pop slides are done. No swipe-back, no sheet. |
@@ -341,16 +350,16 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
-| FR-BTN-1 | Default mapping | P0 | Done (model) | Tested per context. A proposal still to be tried with real thumbs. |
-| FR-BTN-2 | Short Power: screen off, touch locked, buttons live | P0 | Done (simulator) | Screen goes black, touch is ignored, transport and volume still work. No real backlight. |
-| FR-BTN-3 | Short, long, double, repeat presses | P0 | Partial | Short, long and repeat are done. No double press. |
+| FR-BTN-1 | Default mapping | P0 | Done (tried on the player) | Tested per context. The owner drove the interface with the real buttons for 90 s (2026-12-18): directions right. Whether the mapping is comfortable is still the owner's to say (Q1). |
+| FR-BTN-2 | Short Power: screen off, touch locked, buttons live | P0 | Done (simulator) | Screen goes black, touch is ignored, transport and volume still work. On the player the Power key is read, but the backlight is not switched yet: the frame goes black and the light stays on. |
+| FR-BTN-3 | Short, long, double, repeat presses | P0 | Partial | Short, long and repeat are done, and work from the player's real keys. No double press. |
 | FR-BTN-4 | Remapping stored as TOML | P1 | Not started | |
 
 ### 3.6 Daily Mixes
 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
-| FR-MIX-1 | 3–6 mixes of about 50, each a taste cluster of albums | P0 | Done (synthetic) | |
+| FR-MIX-1 | 3–6 mixes of about 50, each a taste cluster of albums | P0 | Done (synthetic) | On one real library (158 songs, no history) the mixes are coherent but short, 7 to 27 tracks, and can be fewer than three when fewer kinds of music are related. |
 | FR-MIX-2 | Daily refresh after 04:00; identical if regenerated | P0 | Partial | The day turns at 04:00 local time; regeneration at any hour of the day is identical, even after more listening; the mixes are saved and reused until the next day (all tested). Nothing schedules the refresh, and nothing runs on the player. |
 | FR-MIX-3 | Three pools, 15% Unheard floor, Adventurousness | P0 | Done (synthetic) | The setting exists as a parameter; no UI for it. |
 | FR-MIX-4 | Artist and album caps; no track in two mixes; artists 4 apart | P0 | Done, with a change | The album cap doubles for known music when the Familiar quota cannot be met otherwise; both caps double as a last resort for a thin taste. Unheard music keeps the normal album cap except in that last resort. |
@@ -403,10 +412,10 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | Priority | Done | Partial or model only | Not started | Total |
 |---|---|---|---|---|
-| P0 | 13 | 14 | 10 | 37 |
-| P1 | 2 | 3 | 17 | 22 |
+| P0 | 14 | 14 | 9 | 37 |
+| P1 | 3 | 3 | 16 | 22 |
 | P2 | 0 | 0 | 7 | 7 |
-| **All** | **15** | **17** | **34** | **66** |
+| **All** | **17** | **17** | **32** | **66** |
 
 "Done" here includes FR-SAFE-4 (holds trivially) and rows done on synthetic data or in the simulator only. The three companion commands added outside the PRD list are not counted. Recount this table from the rows above whenever a status changes.
 
@@ -431,18 +440,18 @@ From [PRD §3](PRD.md#3-goals-and-non-goals).
 
 ## 5. Performance targets
 
-From [PRD §6](PRD.md#6-non-functional-requirements). **No target has been measured on the player.**
+From [PRD §6](PRD.md#6-non-functional-requirements). **First measurements on the player: 2026-12-18, `dacos selftest`, off-screen, with the stock system running beside it.** Nothing has been measured on the panel or with audio.
 
 | Target | Value | Measured |
 |---|---|---|
 | RAM for all of DACOS, radios off | ≤ 30 MB | Not measured |
 | Root filesystem image | ≤ 45 MiB | No image exists |
 | Play → sound | ≤ 300 ms | No audio |
-| Key or touch → feedback | ≤ 33 ms | Not measured on the device |
-| Full-screen redraw | ≤ 25 ms | Not measured on the device |
-| Transitions | ≥ 30 fps | Not measured on the device |
-| UI process memory | ≤ 10 MB | Not measured |
-| Daily mix job, 50,000 tracks | ≤ 15 s, ≤ 3 MB | Mac only: about 0.29 s. Player: not measured. Heap: not measured anywhere. |
+| Key or touch → feedback | ≤ 33 ms | **Measured on the player 2026-12-18: 34.6 ms on average from key down to the answering frame on the panel** (61 presses, slowest 61.2), with keys polled every 5 ms. Just over. A list step takes about 15 ms to draw and the flip 16.8 ms. Touch not measured. **After the speed changes of 2026-12-19** a list step with redraw is 12.7 ms off-screen on the player (from 15.5); press to picture has not been measured again. |
+| Full-screen redraw | ≤ 25 ms | On the panel (2026-12-18, `dacos fbdemo`): 24.2 ms on average for a changed frame, of which the page flip is a fixed 16.8 ms and the copy 0.9 ms. The slowest, the first frame of a slide, 57.5 ms. |
+| Transitions | ≥ 30 fps | On the panel: most frames fit, 10 of 61 (16%) in the scripted tour took longer than 33 ms (17 of 155, 11%, in a second run), and the owner, watching, saw it smooth. The first frame of each slide draws both screens (about 40 ms) and misses; list steps sit on the limit. The 16.8 ms flip leaves about 15 ms to render in. |
+| UI process memory | ≤ 10 MB | On the player: 7.4 MB peak for the recommender and the interface together in one process (1,411 tracks). 8.5 MB with the build for speed (2026-12-19). |
+| Daily mix job, 50,000 tracks | ≤ 15 s, ≤ 3 MB | Not measured at that size on the player. Measured there: 348 ms for 1,411 tracks and 3,011 plays, against 13.7 ms on the Mac, so the player is about 25 times slower. The Mac takes about 0.29 s for 50,000 tracks, which puts the player near 7 s by that ratio: an estimate, not a measurement. Heap: not measured separately. **Since 2026-12-19 (built for speed): 258 ms** for the same library on the player, about 19 times the Mac. |
 | Underruns in a 24 h soak | 0 | No audio |
 | Cold boot | No worse than stock | Not measured |
 | Battery, wired FLAC | Within 10% of stock | Not measured |
@@ -455,11 +464,11 @@ From [PRD §8](PRD.md#8-release-plan).
 
 ### Stage 0: Safety net — Not started (waiting on the owner and the backup kit)
 
-- [ ] Confirm the SoC, firmware version and module names on the unit
-- [ ] Root ADB
-- [ ] Dump and hash all seven partitions; keep the dumps off the device
+- [x] Confirm the SoC, firmware version and module names on the unit. Read over ADB 2026-12-18: machine `ingenic,x1600_halley6_module_base`, XBurst with FPU, `mips32r2`, kernel `4.4.94+ #245` built 2025-08-13, firmware 1.1, 30 modules loaded. The chip's printed marking (X1600 or X1600E) has not been looked at.
+- [x] Root ADB. Working since 2026-12-18: `adb devices` shows `ingenic_2233` (USB `18d1:d002`) and the shell is `uid=0`. There is no route without a flash on this unit (the About taps lead to a developer mode without ADB; the USB-mode menu is hidden), so it was done by flashing the maker's 1.1 with `etc/init.d/T90adb` renamed to `S90adb`, following [first-flash-plan.md](first-flash-plan.md). The first update attempt failed part-way and the updater started again by itself and finished. While ADB is on, the card does not appear on the Mac as a drive.
+- [x] Dump and hash all seven partitions; keep the dumps off the device. Done 2026-12-18 with `os/backup/dump-partitions.sh`, into `data/backup/2026-12-18-fw1.1-adb/` on the Mac (git-ignored). Checked: `kernel` holds the maker's 1.1 kernel byte for byte, `rootfs` holds the patched image byte for byte, `kernel2` equals `kernel`, the recovery system is a valid squashfs built 2025-08-13, `userdata` is a UBI image. **Still to do by the owner: a second copy somewhere other than this Mac.** The dump is of the patched system; the factory `rootfs` is the maker's published 1.1 image.
 - [ ] Build a rescue package the unit's own recovery accepts
-- [ ] Rehearse Power + Volume Up recovery with a deliberate stock reflash
+- [x] Rehearse Power + Volume Up recovery with a deliberate stock reflash. Done by the owner 2026-12-18: the maker's unmodified 1.1 from the card, entered with Power + Volume Up from off; the update screen ran and the player came back on 1.1. The card's contents were copied to the Mac first.
 - [ ] Look for the USB boot-ROM device and its key combination
 
 **Exit:** a deliberate stock reflash through recovery has succeeded.
@@ -480,7 +489,7 @@ From [PRD §8](PRD.md#8-release-plan).
 - Core screens navigable with six keys: **met** in the simulator.
 - Replay beats the baselines: **not met, and not yet testable.** It has only run on an invented listener. There the mixes beat Random (38% recall against 14%) and trail Activation only (77%), Most recent (74%) and Top played (78%). For a listener who replays a few favourites that is expected, because replay cannot credit the unheard picks, but it is not a pass. Artist-level recall was 99.7% for every method, so it decided nothing.
 
-### Stage 2: Spikes on the stock system — Started on the Mac (S2); nothing on the device
+### Stage 2: Spikes on the stock system — Started: S2 runs on the device; the others not begun
 
 See §7.
 
@@ -525,10 +534,10 @@ From [PRD §8.1](PRD.md#81-first-spikes).
 | # | Spike | Status | Detail |
 |---|---|---|---|
 | S1 | Identity and backup | Not started | Waiting on the owner having the device, and on the backup kit. |
-| S2 | Toolchain: hard-float MIPS hello-world, then compile-check the crates | Partial: the Mac half is done | With a pinned nightly and `-Zbuild-std`, all seven on-device crates compile for `mipsel-unknown-linux-gnu`, test code included, and `dacos` links with `zig cc` against glibc 2.22. Left: run it. `symphonia`, `rusqlite`, `alsa` and `rustls` are not in the tree yet, so they are not checked. |
+| S2 | Toolchain: hard-float MIPS hello-world, then compile-check the crates | Done for what exists | With a pinned nightly and `-Zbuild-std`, all seven on-device crates compile, generate code and link. **Run on the owner's player 2026-12-18** (`dacos selftest` from its RAM disk, stock system running beside it): the three checksums equal the Mac's, and the home frame it drew is the Mac's pixel for pixel. So floats, atomics, the allocator, threads and the C library agree on this processor for everything the self-test touches. Still unchecked on this target: `symphonia`, bundled `rusqlite`, `alsa`, `rustls`. |
 | S3 | Hardware interfaces: framebuffer, input, ALSA without the stock player | Not started | |
 | S4 | Budgets: decode CPU, dot-product speed, card read speed, log scan time | Not started | |
-| S5 | UI stack on the device: redraw time, slide frame rate, tearing, scripts, memory | Not started | The Mac half is done: Slint's software renderer works at 240×320 with a custom platform, and it builds and links for MIPS. `dacos selftest` will give the first redraw, slide and memory figures on the unit. |
+| S5 | UI stack on the device: redraw time, slide frame rate, tearing, scripts, memory | Not started | The Mac half is done: Slint's software renderer works at 240×320 with a custom platform, and it builds and links for MIPS. `dacos selftest` will give the first redraw, slide and memory figures on the unit. **On the player 2026-12-18, off-screen:** the renderer produces the same frames as the Mac; start-up plus first frame 52 to 74 ms, a slide frame 2.8 ms, a list step with redraw 15.5 ms, 7.4 MB peak. Not done: the panel itself (push time, tearing), touch and keys, and text in scripts the embedded font lacks. **On the panel 2026-12-18:** a still frame seen by the owner; then `dacos fbdemo`, 12 s of the scripted interface, 24.2 ms a frame on average with a fixed 16.8 ms flip, 16% of frames late. The flip is refused while the stock system has the screen asleep, and waking it from software works. A second run of 30 s was **watched by the owner: smooth, and it looked right** (155 frames, 24.1 ms on average, 11% over 33 ms, no tearing or stutter reported). Not done: touch and keys, scripts the embedded font lacks, memory with the real shell. Status: **Partial**. **Keys (2026-12-18):** the owner drove it with the six buttons for 90 s; press to picture 34.6 ms on average. Touch still not read. |
 | S6 | Embeddings: Discogs-EffNet through `ort`, golden test, recall test | Not started | |
 | S7 | History: import the owner's exports, match rate, replay | Partial | The tooling is built and tested on synthetic exports. Waiting on real exports. |
 | S8 | Radios: BlueZ on the 4.4 kernel; an HTTPS call from the device | Not started | |
@@ -600,7 +609,10 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | On the invented listener each mix is about 40–55% new-to-you tracks | Same cause as the first finding: four known artists per taste and the artist cap. To be re-read on real history. |
 | A song stored twice is offered twice | **Fixed 2026-12-18** (found on the first real library: 40 of 139 picks were the second copy of a song already in the same mix). Copies are recognised in `dacos-library`. On the same card afterwards: 41 copies recognised, 100 picks, 100 distinct songs. Tests: `a_song_stored_twice_is_listed_and_offered_once`, `mixes_saved_before_copies_were_recognised_still_show_each_song_once`. Not covered: the same song on two albums. |
 | With no listening history, the reason line names the song itself | **Fixed 2026-12-18** (found on the owner's card: 56 of 139 picks read "New · like X" on X itself, and 37 more named their own copy). "Like X" is now given only when X has been played and is not the pick; otherwise the line is "New to you". On the card afterwards all 100 picks read "New to you". Tests: `with_no_history_the_library_itself_is_clustered`, `every_mix_explores_what_is_owned_but_unplayed`, `no_history_gives_library_mixes_over_the_whole_collection`. |
-| Library Mixes on a small library are not coherent | Open; cause not investigated (unchanged by the two fixes above). 62 albums, 47 of them with one or two tracks: "Israeli Rock" holds Nina Simone, Tiësto and Stan Getz; "Alternative" holds Tool, Idan Raichel and Jobim. Genre tags here are one coarse word per track. |
+| Mixes take in music that is like nothing else in them | **Fixed 2026-12-18.** Found on the owner's card (62 albums, 21 genres): "Israeli Rock" held Nina Simone, Tiësto and Stan Getz. Cause: every album had to land in some cluster, so an album that was the only one of its genre went wherever the release years matched. Now an album joins a cluster only if it is at least 0.12 like it, and is otherwise left out; related genre names count as related (genre families). On the card afterwards: five mixes (Rock, Jazz, Pop, Alternative, Metal), every pick of the mix's genre family except two that are there through their artist; 41 albums clustered, 21 left out. Not a library fault and not fixed: wrong tags in the files. Tests: `music_that_is_like_nothing_else_is_left_out_of_the_mixes`, `albums_that_are_like_nothing_else_are_left_out`, `more_unrelated_tastes_than_slots_leaves_the_lightest_without_a_mix`, `reassign_leaves_out_an_album_that_is_like_no_cluster`, `a_genre_belongs_to_the_family_its_last_word_names`. Synthetic tagged replay unchanged (recall 38.3%, NDCG 0.401). |
+| Music left out of every cluster is in no mix | Open, by design for now. On the owner's card that is 21 of 62 albums (Electronic, Indie, Latin, Trip Hop and others with one or two albums each): 80 of 158 songs are in a mix on a given day. They are still in the library lists. A mix for the leftovers, or audio similarity (v1), would bring them in. |
+| Mixes are short on a small library | Open. With 158 songs the mixes are 7 to 27 tracks (target 50); the artist and album caps bind. |
+| Clusters saved by an older build are kept for up to a week | Open, minor. The saved file has no mark of which rules made its clusters, so after a change to the clustering the old clusters are only re-assigned until the weekly clustering. Deleting `today.tsv` forces it. |
 
 ---
 
@@ -650,7 +662,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Thing | Verified how | Not verified |
 |---|---|---|
 | Event log format | Byte-exact tests | Written by a real audio engine |
-| Recommender | Synthetic libraries and listeners | Real listening; the player's CPU and memory; a 32-bit build |
+| Recommender | Synthetic libraries and listeners; one real library with no history; the invented library on the player (same mixes as the Mac, 348 ms) | Real listening; a large library on the player |
 | Scanner | Generated WAV and FLAC files tagged by the same library; one run on the owner's exFAT card over USB (199 FLAC and MP3 files tagged by another program, all read; 41 second copies recognised) | A large collection; more tagging programs; the player reading its own card |
 | History import | Synthetic exports in all four formats | Any real export |
 | Replay and report | Synthetic data | Real history |
@@ -659,8 +671,9 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | UI frames | 14 golden images, pixel for pixel; real mixes checked through the rendered interface and looked at by eye; the owner's library, Hebrew titles included, looked at by eye on the Mac | The device's panel; non-Latin text without a borrowed system font |
 | Simulator window | Opens and exits cleanly in every mode (invented data, own files, another date, no history); captured and measured for scaling (no smoothing; true-pixel mode is one to one) | Driven by hand |
 | Device facts in [hardware.md](hardware.md) | Read from other people's repositories | The owner's own unit |
-| Build for the player | Compiles, generates code and links on the Mac; the executable's header, libraries and glibc versions were read | Running it: on the unit or in an emulator |
-| Anything on the player | — | Everything |
+| Build for the player | Compiles, generates code and links on the Mac; the executable's header, libraries and glibc versions were read; **runs on the owner's unit: three checksums and one whole frame equal to the Mac's** | Anything that touches hardware |
+| Firmware tool (`os/upt/upt.py`) | On the maker's 1.1 and 1.2 files: every MD5 checked on unpack; an unchanged rebuild of the root filesystem is byte-identical to stock for both; a repack holds the same 82 files; the patched 1.1 differs in one name out of 3,973 entries | No automated test (the vendor files cannot be in the repository). Whether the player's updater accepts the result |
+| Anything on the player | The update path, the emergency entry, ADB, the backup and `dacos selftest`, each by a run on the owner's unit (2026-12-18) | The panel, input, audio, radios, power, and DACOS as the running system |
 
 ---
 
@@ -687,7 +700,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Q4 | Which history exports exist? | Answered 2026-12-18: all four (Spotify, Last.fm, ListenBrainz, Music.app). Music files: 199 on the player's card as of 2026-12-18. The stock system also keeps play counts on the card (`.temp/most_played.db`: a count per song, no dates); no importer reads it. |
 | Q5 | ListenBrainz: token only, or submit listens? | Open. |
 | Q6 | Stay on the stock kernel? | Open; not urgent. |
-| Q7 | Does the player keep time across power-off? | Open; a Stage 0 check. |
+| Q7 | Does the player keep time across power-off? | Open. One observation 2026-12-18: three and a half minutes after a restart the system clock read 1 March 2020, so either it was never set or it is not kept. Not yet told apart. |
 
 ---
 
@@ -700,11 +713,12 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | Device facts come from hobby repositories | Open until Stage 0. |
 | USB boot-ROM unbrick unverified; its tool has no macOS build | Open. |
 | Firmware 1.3's recovery refuses the published 1.2 file | Open until the rescue package is built. |
+| ADB on the V1 may need a firmware flash, and the backup needs ADB | **Closed 2026-12-18.** The flash was done as planned in [first-flash-plan.md](first-flash-plan.md): a rehearsal with the maker's own 1.1 through Power + Volume Up, then the patched 1.1. ADB works and the full backup exists. What it cost: one write without a backup, and a first update attempt that failed part-way before the updater's own retry went through (cause not known; a bad read from the card is the likely one). Still standing: the USB rescue is untried and needs a Windows or Ubuntu PC, and **the unit should not be updated by OTA** (1.3 is not published and a 1.3 unit refused the 1.2 file). |
 | Closed audio stack (codec set-up, 8 MiB contiguous buffer, no jack detect) | Open until spike S3. |
-| Rust Tier 3 on an unmaintained LLVM backend | Half answered: with a pinned nightly the standard library and all on-device code compile, generate code and link. Whether that code is correct and fast on the unit is open until it runs there. |
-| 64 MB of RAM with radios on | Open. |
-| Slint unproven on MIPS; western-script text only | Mostly answered for building: it works on the Mac and compiles and links for MIPS (once the system font library is loaded at run time instead of linked). Open: running on the device and its speed there. Non-Latin text is now a known gap, not an unknown: a third of the owner's library is Hebrew, it draws on the Mac only through a macOS font, and the player will have none (see FR-LIB-5). The pre-rendered-glyph fallback would need the icons redone as images. |
-| Tearing-effect signal unknown | Open until spike S5. |
+| Rust Tier 3 on an unmaintained LLVM backend | Answered for today's code: it compiles, links and **runs correctly on the player** (2026-12-18: recommender and renderer give bit-identical results to the Mac). Open for the crates not yet in the build (audio decoding, database, TLS) and for each move of the pinned nightly. |
+| 64 MB of RAM with radios on | Open. First data 2026-12-18: with the stock player running, about 19 MB is available; the DACOS self-test peaks at 7.4 MB (no audio, no database, small library). |
+| Slint unproven on MIPS; western-script text only | Mostly answered for building: it works on the Mac and compiles and links for MIPS (once the system font library is loaded at run time instead of linked). Open: running on the device and its speed there. Non-Latin text is now a known gap, not an unknown: a third of the owner's library is Hebrew, it draws on the Mac only through a macOS font, and the player will have none (see FR-LIB-5). The pre-rendered-glyph fallback would need the icons redone as images. **It runs on the player (2026-12-18):** frames identical to the Mac's, with no system font library present. |
+| Tearing-effect signal unknown | Mostly answered 2026-12-18: the owner watched 30 s of slides and scrolling drawn with page flips and saw it smooth, with no tearing. A flip blocks for 16.8 ms every time, one 60 Hz frame. Whether the driver waits for the panel or the transfer just takes that long is not known, and does not need to be for now. |
 | Bluetooth on a 4.4 kernel | Open until spike S8. |
 | Battery life and suspend | Open. |
 | Recommender budgets are arithmetic; single-user methods unvalidated | Open. Complexity looks right on the Mac; the player and real listening are untested. |
@@ -717,8 +731,8 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 |---|---|
 | The parsers for Last.fm, ListenBrainz and Music.app were written from documentation | Open until run on real exports. |
 | Tag reading tested only on files this project generated | Answered for one collection (the owner's card, 199 files, all read, 2026-12-18). Open for larger collections and other tagging programs. |
-| The stock system's glibc (2.22) is older than the floor Rust documents for this target (2.23) | Answered for the current binary: it needs symbol versions up to 2.18 only. Re-check with `os/build-mips.sh` as dependencies are added. |
-| The MIPS build's float ABI or NaN encoding may not match the stock system's | Open until the stock binaries' ELF flags are read from the dump. The build is O32, hard-float FP32, legacy NaN. |
+| The stock system's glibc (2.22) is older than the floor Rust documents for this target (2.23) | Answered for the current binary: it needs symbol versions up to 2.18 only. Re-check with `os/build-mips.sh` as dependencies are added. **Confirmed by running on the player's glibc 2.22 (2026-12-18).** |
+| The MIPS build's float ABI or NaN encoding may not match the stock system's | **Answered 2026-12-18** from the maker's 1.1 image: `hiby_player` and `libc` are O32, hard-float (FP32), legacy NaN, MIPS32r2, the same as the DACOS build. Running it on the unit is still the proof. |
 | A pinned nightly toolchain will age | Accepted. It is pinned because MIPS gets little upstream testing; moving it is a change to verify. |
 
 ---
@@ -755,6 +769,15 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | 2026-12-18 | `67c757e` | Simulator: checked the live window for smoothing (none); added `--scale true` for a one-to-one view on a Retina display; first frames are always sent to work around a blank first frame. |
 | 2026-12-18 | `8183727` | Real mixes in the simulator. New crate `dacos-daily`: the daily job (day from 04:00, scored as of its start), state carried between days, the saved `today.tsv`, mix names from genre tags, the catalogue built from a library index, an invented library and listener. Simulator: `--library`, `--events`, `--state`, `--date`, `--rebuild`. `dacos-sync mixes`. UI: reason on Now Playing, lists of any length (48-row window), scroll position kept per level; one golden image re-accepted (Home after going back by touch now returns to where it was). Found: a library without genre tags gets arbitrary clusters. |
 | 2026-12-18 | `8183727` | Mixes for libraries without tags. Recommender: similarity from what artists are played together (`coplay.rs`), blended with tags where there are tags; the number of clusters is scored without same-artist album pairs. Used by the daily job and by replay. With all tags removed the invented listener's five tastes are recovered; a tagged library and the synthetic replay are unchanged. |
-| 2026-12-18 | (this change) | First build for the player's processor (spike S2, the Mac half). Pinned nightly and `-Zbuild-std`; `os/build-mips.sh`; `zig cc` as the linker. All seven on-device crates compile for MIPS and `dacos` links (7.5 MB, hard-float MIPS32r2, glibc ≤ 2.18). `dacos selftest` added as the first thing to run on the unit. Slint needed its system font library loaded at run time instead of linked. Found: the pre-rendered-glyph fallback does not build without redoing the icons. Nothing has been executed on MIPS. |
-| 2026-12-18 | (this change) | No code changed. First scan of real music: the card in the owner's player, read over USB in storage mode (199 files, all read). Mixes built from it and looked at on screen. Found: songs stored twice are indexed and offered twice; reasons that name the song itself; incoherent Library Mixes on a small library; Hebrew in a third of the tags, drawn only through a macOS font. Q3 answered. |
-| 2026-12-18 | (this change) | Two faults found on the owner's card, fixed. A song stored twice is recognised (`dacos-library`: `copies.rs`), given to the recommender once, counted once whichever file was played, and listed once; `scan` reports how many copies it saw. A reason no longer names the pick itself or an unplayed track: new reason "New to you" (`Reason::Unheard`, saved as `new` in `today.tsv`). `Kind::subject_is_track` in `dacos-events`. 8 new tests. The player build still compiles; the self-test checksums are unchanged. |
+| 2026-12-18 | `d6351b5` | First build for the player's processor (spike S2, the Mac half). Pinned nightly and `-Zbuild-std`; `os/build-mips.sh`; `zig cc` as the linker. All seven on-device crates compile for MIPS and `dacos` links (7.5 MB, hard-float MIPS32r2, glibc ≤ 2.18). `dacos selftest` added as the first thing to run on the unit. Slint needed its system font library loaded at run time instead of linked. Found: the pre-rendered-glyph fallback does not build without redoing the icons. Nothing has been executed on MIPS. |
+| 2026-12-18 | `d6351b5` | No code changed. First scan of real music: the card in the owner's player, read over USB in storage mode (199 files, all read). Mixes built from it and looked at on screen. Found: songs stored twice are indexed and offered twice; reasons that name the song itself; incoherent Library Mixes on a small library; Hebrew in a third of the tags, drawn only through a macOS font. Q3 answered. |
+| 2026-12-18 | `d6351b5` | Two faults found on the owner's card, fixed. A song stored twice is recognised (`dacos-library`: `copies.rs`), given to the recommender once, counted once whichever file was played, and listed once; `scan` reports how many copies it saw. A reason no longer names the pick itself or an unplayed track: new reason "New to you" (`Reason::Unheard`, saved as `new` in `today.tsv`). `Kind::subject_is_track` in `dacos-events`. 8 new tests. The player build still compiles; the self-test checksums are unchanged. |
+| 2026-12-18 | (this change) | Mix coherence. Clustering no longer forces every album into a cluster: a minimum likeness of 0.12 for merging and joining, albums left out remembered between days (`left_out` in `today.tsv`), the heaviest six of more unrelated tastes, and a fallback to grouping everything when the rule would leave under half the mass clustered. Release years no longer stand in for genre between a tagged and an untagged album. Genre families in `dacos-library`. 7 new tests. Self-test checksums and the synthetic tagged replay are unchanged. |
+| 2026-12-18 | (this change) | Stage 0 planning, no code. `adb` installed on the Mac. The owner's unit is on firmware 1.1 and has no test-mode route to ADB. [first-flash-plan.md](first-flash-plan.md) written: what a patched flash would involve, its stop points and what remains unproven. Nothing downloaded or flashed. |
+| 2026-12-18 | (this change) | Stage 1 of the flash plan, on the Mac only. `os/upt/upt.py`: unpack, check, rebuild and pack `.upt` firmware. Stock 1.1 and 1.2 fetched from the maker and verified; patched 1.1 built and proven to differ by one file name. From the stock image: the binary format matches the DACOS build, glibc 2.22 and its loader are there, there is no fontconfig, and why the About taps gave no ADB. `squashfs` and `xorriso` installed. Nothing flashed. |
+| 2026-12-18 | (this change) | Stages 2 and 3 of the flash plan. The card's 259 files copied to the Mac. The owner reflashed the maker's unmodified 1.1 with Power + Volume Up: the updater ran and the player is back on 1.1. First write to the player, and the emergency entry is proven on this unit. |
+| 2026-12-18 | (this change) | Stages 4 and 5 of the flash plan. The owner flashed the patched 1.1; root ADB works. `os/backup/dump-partitions.sh` written and run: all seven partitions on the Mac with hashes, checked against the firmware files. FR-SAFE-1 and FR-SAFE-5 done; tally recounted (17 / 17 / 32). No DACOS code has run on the player yet. |
+| 2026-12-18 | (this change) | **First DACOS code on the player.** `dacos selftest` pushed to the RAM disk over ADB and run twice: exit 0, the three checksums equal the Mac's, the home frame identical pixel for pixel; daily job 348 ms, list step with redraw 15.5 ms, slide frame 2.8 ms, 7.4 MB peak. Spike S2 done for what exists; first numbers in the performance table. Nothing installed; the test files were removed. |
+| 2026-12-18 | (this change) | **First DACOS pixels on the panel.** A still frame written to `/dev/fb0` was seen by the owner. New applet `dacos fbdemo` (framebuffer, page flipping, a scripted tour, timings; 2 tests) ran on the player: 24.2 ms a frame on average, the flip a fixed 16.8 ms, 16% of frames over 33 ms. Found: the panel is exactly the format the interface renders; the flip is refused while the screen is asleep; waking it through `blank` works. |
+| 2026-12-18 | (this change) | **The player's buttons drive DACOS.** `keys.rs` reads the six buttons from the Linux input devices; `dacos fbdemo --live` runs the interface on the panel under them and times press to picture (2 new tests). The owner drove it for 90 s: all six read, directions right, 34.6 ms from press to picture on average, a third of frames over 33 ms. The skip keys' swapped kernel names are confirmed on this unit. |
+| 2026-12-19 | (this change) | **Drawing speed, first round.** The release build is now optimised for speed, not size (`opt-level = 3`): on the player the daily job went from 348 to 258 ms and the executable from 7.6 to 8.5 MB. The interface no longer copies its finished frame on every draw. Together, on the player: a list step with redraw 15.5 → 12.7 ms, the slowest slide frame 39 → 33 ms, same checksums. **Not finished:** a smaller row window measured 11.5 ms on average but 18 ms when the window moves; the fix (each row keeps its slot, so moving the window rewrites one row) is designed and not built. The panel timings in §5 are from before this change. |

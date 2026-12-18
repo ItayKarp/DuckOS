@@ -191,6 +191,12 @@ pub fn build(
                 .collect(),
         })
         .collect();
+    let left_out = daily
+        .state
+        .left_out
+        .iter()
+        .filter_map(|&id| first_track[lib.album_ix(id)?])
+        .collect();
 
     Today {
         day,
@@ -199,6 +205,7 @@ pub fn build(
         clustered_on: daily.state.clustered_on,
         inputs: inputs_of(index, events),
         clusters,
+        left_out,
         mixes,
         recent: past,
     }
@@ -228,10 +235,19 @@ fn cluster_state(prev: &Today, lib: &Library, copies: &Copies) -> Option<Cluster
             })
         })
         .collect();
+    let mut left_out: Vec<AlbumId> = prev
+        .left_out
+        .iter()
+        .filter_map(|&track| lib.track_ix(copies.kept(track)))
+        .map(|ix| lib.albums()[lib.album_of(ix)].id)
+        .filter(|&album| taken.insert(album))
+        .collect();
+    left_out.sort_unstable();
     (!slots.is_empty()).then_some(ClusterState {
         clustered_on: prev.clustered_on,
         cold: prev.cold,
         slots,
+        left_out,
     })
 }
 

@@ -67,9 +67,9 @@ For a long time the only flash write the project needs is installing the run-fro
 | Compiler | Pinned nightly (`nightly-2026-12-17`: rustc 1.102, LLVM 23.1.8) + `-Zbuild-std=std,panic_abort` | All MIPS targets are Tier 3: no prebuilt `std`, no upstream testing |
 | C library | Stock glibc 2.22 while running under the stock rootfs; DACOS's own newer glibc once it ships its own rootfs | Rust documents its floor for this target as kernel 4.4 / glibc 2.23, so the stock system sits at the edge |
 | Linker / sysroot | For Rust binaries: **`zig cc`** on the Mac, targeting `mipsel-linux-gnueabihf` with glibc 2.22 (`os/toolchain/zig-cc-mipsel`). For the kernel and rootfs later: a `mipsel-linux-gnu` GCC toolchain in a Linux container | zig brings its own C library stubs for any glibc version, so no sysroot or container is needed to link. Kernel and rootfs builds still need a case-sensitive filesystem |
-| Profile | `panic = "abort"`, LTO, `codegen-units = 1`; `opt-level = "s"` by default, `3` for decoder, DSP, renderer and dot-product hot paths | Size and speed where each matters |
+| Profile | `panic = "abort"`, LTO, `codegen-units = 1`, **`opt-level = 3`** (since 2026-12-19). The first plan was `"s"` with single hot crates raised to `3`, but most of what runs is hot. Measured on the player against `"s"`: the daily job 26% faster, a list step 13% faster, the executable 8.5 MB against 7.6. | Speed, at a cost in size the 45 MiB system image can afford |
 
-**The first build (2026-12-18, spike S2, the Mac half).** `os/build-mips.sh` builds everything meant for the player; `os/build-mips.sh check` only compile-checks it.
+**The first build (2026-12-18, spike S2), and its first run on the player the same day.** `os/build-mips.sh` builds everything meant for the player; `os/build-mips.sh check` only compile-checks it.
 
 | Question | Answer |
 |---|---|
@@ -78,7 +78,9 @@ For a long time the only flash write the project needs is installing the run-fro
 | Does LLVM generate MIPS code for them? | Yes, optimised, with LTO. |
 | Does it link? | Yes: `dacos` is a 7.5 MB stripped executable (ELF 32-bit little-endian, MIPS32r2, O32, position-independent, hard-float FP32, legacy NaN). |
 | Which C library does it need? | `libc`, `libm`, `libpthread`, `libdl`, with symbol versions up to **glibc 2.18**. The stock system has 2.22, so the documented floor of 2.23 for this Rust target does not bite this binary. |
-| Does it run? | **Not known.** Nothing has executed it. A build that links can still crash, compute wrongly or be too slow. |
+| Does it run? | **Yes, on the owner's player (2026-12-18).** `dacos selftest`, pushed to the RAM disk over ADB with the stock system running: exit 0, and the mixes, the home frame and the mix frame have the same checksums as on the Mac. The home frame was also pulled back and is identical pixel for pixel. So the recommender's arithmetic and the renderer behave the same on the MIPS processor with glibc 2.22 as on the Mac. |
+| How fast, how big? | Daily job on the invented library (1,411 tracks, 3,011 plays): 348 ms, against 13.7 ms on the Mac, about 25 times slower. Start-up plus first frame: 52 to 74 ms. A slide frame: 2.8 ms on average (the first, which draws both screens, 40 ms). A list step with its redraw: 15.5 ms. Peak memory for recommender and interface in one process: 7.4 MB. All off-screen: pushing frames to the panel is not in these numbers. |
+| Does it draw on the panel? | **Yes (2026-12-18).** The framebuffer is 240×320 in 16-bit 5-6-5 with two pages, exactly what the interface renders, so a frame is copied as it is and shown with a page flip. `dacos fbdemo` ran the scripted interface on it: 6.5 ms to render a changed frame on average, 0.9 ms to copy it, and **16.8 ms for the flip, every time**, so 24.2 ms a frame; 16% of frames went over 33 ms (the first frame of a slide, which draws both screens, and list steps). The flip leaves about 15 ms to render in, which is the number to design the renderer's work around. |
 
 Three things had to be worked out:
 
@@ -93,7 +95,7 @@ Three things had to be worked out:
 - **No 64-bit atomics** on 32-bit MIPS. Crates using `AtomicU64` need `portable-atomic`.
 - **LLVM's MIPS backend had no maintainer** as of a 2024 review. Pin the toolchain and keep an on-device test suite; a miscompilation can arrive in any nightly.
 - **No SIMD.** All DSP and dot products are scalar.
-- **Compile and link for this target (not yet run):** Slint 1.19 with its software renderer, `lofty`.
+- **Run on the player:** Slint 1.19 with its software renderer (off-screen). **Compiles and links, not yet exercised there:** `lofty` (the self-test reads no files).
 - **Unconfirmed on this target:** `symphonia`, bundled `rusqlite`, `alsa`, `rustls`. `ring` 0.17.7 is reported to compile for `mipsel`. Each is compile-checked with `os/build-mips.sh check` when it is first added.
 
 ---
@@ -500,7 +502,7 @@ Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), 
 DACOS/
 ├── Cargo.toml                # [workspace]
 ├── crates/
-│   ├── dacos/                # the multi-call binary: audiod | shell | rec | init (planned), selftest (exists)
+│   ├── dacos/                # the multi-call binary: audiod | shell | rec | init (planned), selftest and fbdemo (exist)
 │   ├── dacos-ipc/            # message schema + socket transport + Action enum
 │   ├── dacos-audio/          # reader / decoder / output threads, ALSA, gapless, volume
 │   ├── dacos-events/         # the 16-byte event log format: write + scan (shared by player and Mac)
@@ -515,7 +517,7 @@ DACOS/
 │   ├── dacos-bt/             # BlueZ / BlueALSA control over D-Bus
 │   └── dacos-sync/           # Mac companion CLI: scan | library-from-history | import | replay | report | mixes (analyze, discover planned)
 ├── .cargo/config.toml        # names the linker for the player's target; nothing else
-├── os/                       # build-mips.sh and toolchain/ (exist); microSD hook, rootfs build, .upt packer, partition-dump scripts (planned)
+├── os/                       # build-mips.sh, toolchain/, upt/ (unpack and pack .upt firmware) and backup/ (dump every partition over ADB) exist; microSD hook and rootfs build (planned)
 ├── docs/
 ├── reports/ · research_notes/
 ```

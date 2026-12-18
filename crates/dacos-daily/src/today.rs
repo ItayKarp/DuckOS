@@ -16,6 +16,7 @@
 //! clustered_on <day>
 //! inputs <library next_id> <library tracks> <events>
 //! cluster <slot> <track id> <track id> ...
+//! left_out <track id> <track id> ...
 //! mix <slot> <title> <subtitle>
 //! pick <slot> <track id> <F|R|U|X> <familiar | rediscover <unix> | artist | similar <track id> | fits>
 //! recent <day> <slot> <track id> <track id> ...
@@ -100,6 +101,9 @@ pub struct Today {
     pub inputs: Inputs,
     /// Ordered by slot.
     pub clusters: Vec<Cluster>,
+    /// The albums the last clustering put in no cluster, as one track from
+    /// each: music that is like nothing else in the library.
+    pub left_out: Vec<TrackId>,
     /// Ordered by slot. A slot whose mix came out empty is left out.
     pub mixes: Vec<SavedMix>,
     /// Earlier days' mixes, newest first.
@@ -173,6 +177,9 @@ impl Today {
         for c in &self.clusters {
             let _ = writeln!(out, "cluster\t{}\t{}", c.slot, ids(&c.anchors));
         }
+        if !self.left_out.is_empty() {
+            let _ = writeln!(out, "left_out\t{}", ids(&self.left_out));
+        }
         for m in &self.mixes {
             let _ = writeln!(
                 out,
@@ -238,6 +245,10 @@ impl Today {
                     slot: num(1)? as u8,
                     anchors: parse_ids(f.get(2).copied().unwrap_or("")).map_err(|e| fail(&e))?,
                 }),
+                "left_out" => {
+                    today.left_out =
+                        parse_ids(f.get(1).copied().unwrap_or("")).map_err(|e| fail(&e))?
+                }
                 "mix" => today.mixes.push(SavedMix {
                     slot: num(1)? as u8,
                     title: f.get(2).copied().unwrap_or("").to_string(),
@@ -327,6 +338,7 @@ mod tests {
                     anchors: vec![300],
                 },
             ],
+            left_out: vec![12, 500],
             mixes: vec![
                 SavedMix {
                     slot: 0,

@@ -690,6 +690,7 @@ dependencies = [
  "dacos-daily",
  "dacos-ui",
  "dacos-ui-model",
+ "libc",
 ]
 
 [[package]]
@@ -754,6 +755,7 @@ dependencies = [
 name = "dacos-ui"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "dacos-ui-model",
  "fontique",
  "png",

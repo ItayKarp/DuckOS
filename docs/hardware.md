@@ -120,26 +120,31 @@ A sibling TempoTec V3 was reported hard-bricked in October 2025 with no working 
 
 ## 7. Unknowns to resolve on the unit
 
-- [ ] SoC marking (X1600 vs X1600E) and firmware version (1.2 vs 1.3: the recovery's compatibility check differs)
+- [ ] SoC marking (X1600 vs X1600E): not looked at. Firmware version: **1.1** on the owner's unit. Read over ADB 2026-12-18: machine `ingenic,x1600_halley6_module_base`, XBurst with FPU, ISA `mips1 mips2 mips32r2`, no extra instruction sets listed, BogoMIPS 1099, 64 MB (56.9 MB usable), kernel `4.4.94+ #245 PREEMPT` built 2025-08-13.
 - [ ] UART pads (`ttyS2` at 3,000,000 baud gives a root shell; nobody has located the pads)
 - [ ] USB boot-ROM key combination
 - [ ] Audio master-clock arrangement (SoC PLL or dedicated oscillators), and whether an "HBC3000" FPGA sits in the audio path
 - [ ] Which sample rates and formats `hw_params` really accepts (the vendor's 384 kHz / DSD256 claims are marketing until read from the device)
 - [ ] What codec set-up `hiby_player` does itself, i.e. whether audio works with the stock player stopped
-- [ ] Whether the panel's tearing-effect (TE) signal is wired and whether the driver offers a vsync wait or page flip
+- [ ] Whether the panel's tearing-effect (TE) signal is wired and whether the driver offers a vsync wait or page flip. **Page flip: yes** (2026-12-18). The framebuffer `jzfb` is 240×320, 16-bit RGB 5-6-5, 480 bytes a row, with a 240×640 virtual screen: two pages, flipped with `FBIOPAN_DISPLAY`. A flip blocks for 16.8 ms every time (one 60 Hz frame). The owner watched 30 s of slides and scrolling drawn this way and saw no tearing. Whether the 16.8 ms is a wait for the panel or the length of the transfer is not known.
 - [ ] Jack detection
-- [ ] Whether the clock survives power-off (battery-backed RTC in the PMIC)
+- [ ] Whether the clock survives power-off (battery-backed RTC in the PMIC). One observation 2026-12-18: shortly after a restart the clock read 1 March 2020. Never set, or not kept; not yet told apart.
 - [ ] Whether the USB-C port supplies 5 V in host mode
 - [ ] Suspend-to-RAM reliability under a custom userspace
 - [ ] Whether there is a vibration motor (none reported)
-- [ ] The float ABI and NaN encoding of the stock binaries (read the ELF flags of `hiby_player` and `libc.so.6` from the dump). The DACOS build is O32, hard-float (FP32), legacy NaN; they must agree.
-- [ ] That `/lib/ld.so.1`, `libm.so.6`, `libpthread.so.0` and `libdl.so.2` exist in the stock rootfs at glibc 2.22, and whether `libfontconfig` does (DACOS runs without it)
-- [ ] Whether `dacos selftest` runs at all: the first DACOS code on the unit, and it touches no hardware ([software-architecture.md §4](software-architecture.md#4-toolchain))
+- [x] The float ABI and NaN encoding of the stock binaries. Read from the maker's 1.1 image (2026-12-18): `hiby_player` and `libc` are MIPS32r2, O32, hard-float (FP32), legacy NaN, loader `/lib/ld.so.1`. The DACOS build is the same.
+- [x] That `/lib/ld.so.1`, `libm.so.6`, `libpthread.so.0` and `libdl.so.2` exist in the stock rootfs at glibc 2.22: they do, in the maker's 1.1 image (2026-12-18). `libfontconfig` and `libfreetype` do not, so DACOS must carry its own fonts. `libasound` is there.
+- [x] Whether `dacos selftest` runs at all. **It does (2026-12-18):** run from `/tmp` over ADB, exit 0, the same three checksums as the Mac and an identical frame; 348 ms for the daily job on the invented library, 7.4 MB peak ([software-architecture.md §4](software-architecture.md#4-toolchain)).
 
 **Seen on the owner's unit so far (2026-12-18, from the Mac, nothing run on the player):**
 
 - In the stock system's storage mode the player is a plain USB mass-storage device: vendor `0x22e1`, product `0x0101`, named "V1 U-DISK", one interface (class 8), high speed (480 Mb/s). Only the memory card is exposed; there is no ADB interface in this mode.
 - With a USB-C to USB-C cable and the wrong mode, the Mac and the player only charge each other and no USB device appears.
+- Firmware **1.1** (the owner read it from the About page). Tapping the About title does not bring up a test mode on it, so there is no ADB without a flash; see [first-flash-plan.md](first-flash-plan.md).
+- From the maker's 1.1 image, not yet from the unit: kernel `Linux-4.4.94+`; 29 driver modules including `lcd_st7789_8080_8bit`, `cst8xx_touch`, `codec_cs43198_dual`, `x1600_tempotec_v1_sound_card`, `sa_sound_hbc3000`, `axp2101`, `cw2015`, `cywdhd` and `tcs1421_add`; the USB-mode menu that would switch ADB on is hidden by `"usb_mode":0` in `usr/resource/set_functions.json`. Full list in [first-flash-plan.md §7](first-flash-plan.md#7-results-of-stage-1-2026-12-18).
+- Over ADB (2026-12-18): the partition table matches §4 (`uboot` 512 KiB, `kernel` 5 MiB, `rootfs` 45 MiB, `kernel2` 5 MiB, `rootfs2` 24 MiB, `ota` 512 KiB, `userdata` 45 MiB; 128 KiB erase blocks). The recovery system's partition is named `rootfs2` on this unit. Boot loader U-Boot SPL 2013.07. With the stock player running, about 19 MB of memory is available and the RAM disk at `/tmp` holds up to 27.8 MB. A full backup of all seven partitions is on the Mac.
+- The screen, over ADB (2026-12-18): bytes written to `/dev/fb0` appear on the panel, right way up and in the right colours (the owner saw a DACOS frame). While the stock system has the screen asleep, a page flip is refused with "device or resource busy"; writing `0` to `/sys/class/graphics/fb0/blank` wakes the panel and `4` puts it back. The backlight is `/sys/class/backlight/backlight_pwm0/brightness`, 0 to 101 (the stock system had it at 35, and at 0 when asleep). The stock player holds `/dev/fb0`, `/dev/sa_hgl_dma` and four input devices (`/dev/input/event0` to `event3`) open. Pausing it with a stop signal and continuing it afterwards works and avoids restarting it.
+- The buttons (2026-12-18, read by `dacos fbdemo --live` while the owner pressed them): `md-gpio-keys` (`/dev/input/event0`) carries Power (key 116) and the lower skip key (165); `jz adc keyboard` (`event2`) carries the upper skip key (163), Play (164), Volume Down (114) and Volume Up (115). **The skip keys are named backwards:** the one the stock system treats as Previous reports `KEY_NEXTSONG` (163) and Next reports `KEY_PREVIOUSSONG` (165); confirmed on this unit. Only key-down and key-up are reported, no repeats. The touch panel is `hyn_ts` on `event1` and the headset remote `earpods_adc` on `event3`; neither has been read by DACOS. A program can take an input device for itself (`EVIOCGRAB`), which keeps the paused stock player from acting on the same presses.
 - The card is 256 GB, exFAT. The stock system keeps a play-count database on it at `.temp/most_played.db` (SQLite; one table, `most_played`: path, name, a count and two numbers that look like positions in the track, no dates).
 
 ---
