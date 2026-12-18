@@ -7,6 +7,7 @@
 | **Date** | 2026-12-18 (v0.1: 2026-11-10) |
 | **Owner** | ItayKarp |
 | **Design docs** | [Target hardware](hardware.md) · [Software architecture](software-architecture.md) · [Recommendation engine](recommendation-engine.md) |
+| **Status** | [PRD-status.md](PRD-status.md): what is built, what is not, and what is planned, kept current with development |
 | **Research** | [reports/DACOS on TempoTec V1.md](../reports/DACOS%20on%20TempoTec%20V1.md) |
 | **Previous design** | [archive/v0.1-custom-hardware](archive/v0.1-custom-hardware/PRD.md) (custom i.MX 8ULP board, colour e-ink, GPUI) |
 
