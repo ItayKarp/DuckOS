@@ -41,6 +41,9 @@ const KEYS: [(Key, Button); 9] = [
 
 struct Options {
     scale: Scale,
+    /// Show one device pixel per pixel of a Retina display: the window is half
+    /// the size in points, so nothing is enlarged.
+    true_pixels: bool,
     /// Quit after this many milliseconds (for automated smoke tests).
     exit_after_ms: Option<u64>,
 }
@@ -48,6 +51,7 @@ struct Options {
 fn parse_args() -> Result<Options, String> {
     let mut options = Options {
         scale: Scale::X2,
+        true_pixels: false,
         exit_after_ms: None,
     };
     let mut args = std::env::args().skip(1);
@@ -55,10 +59,14 @@ fn parse_args() -> Result<Options, String> {
         match arg.as_str() {
             "--scale" => {
                 options.scale = match args.next().as_deref() {
+                    Some("true") => {
+                        options.true_pixels = true;
+                        Scale::X1
+                    }
                     Some("1") => Scale::X1,
                     Some("2") => Scale::X2,
                     Some("4") => Scale::X4,
-                    other => return Err(format!("--scale takes 1, 2 or 4, not {other:?}")),
+                    other => return Err(format!("--scale takes true, 1, 2 or 4, not {other:?}")),
                 }
             }
             "--exit-after-ms" => {
@@ -70,7 +78,20 @@ fn parse_args() -> Result<Options, String> {
                 );
             }
             "-h" | "--help" => {
-                println!("usage: dacos-sim [--scale 1|2|4]\n");
+                println!("usage: dacos-sim [--scale true|1|2|4]\n");
+                println!(
+                    "  --scale true    One device pixel per screen pixel on a Retina display."
+                );
+                println!(
+                    "                  Nothing is enlarged, so this is the closest to the real"
+                );
+                println!(
+                    "                  sharpness (the window is small: about 80% of life size)."
+                );
+                println!(
+                    "  --scale 1|2|4   Enlarged 2x, 4x or 8x on a Retina display (default 2)."
+                );
+                println!("                  Easier to use; looks blockier than the real panel.\n");
                 println!("  Up / Down       Previous / Next");
                 println!("  Enter or Space  Play (hold: back)");
                 println!("  = / -           Volume up / down");
@@ -126,10 +147,19 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut ui = Ui::new(app)?;
     ui.set_status(&local_clock(), 82);
 
+    // In true-pixel mode the window is half the panel's size in points. On a
+    // Retina display that is exactly the panel's pixel count, so the frame is
+    // shown one to one. (On a non-Retina display it would be shrunk instead.)
+    let shrink = if options.true_pixels { 2 } else { 1 };
+    let title = if options.true_pixels {
+        "DACOS"
+    } else {
+        "DACOS simulator · ↑↓ move · Enter select (hold: back) · = − volume · P screen"
+    };
     let mut window = Window::new(
-        "DACOS simulator · ↑↓ move · Enter select (hold: back) · = − volume · P screen",
-        WIDTH,
-        HEIGHT,
+        title,
+        WIDTH / shrink,
+        HEIGHT / shrink,
         WindowOptions {
             scale: options.scale,
             ..WindowOptions::default()
@@ -139,6 +169,9 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut pixels = vec![0u32; WIDTH * HEIGHT];
     let mut dirty = true;
+    // The window library shows nothing for the first frame or two after it
+    // sizes its texture, so the first few frames are always sent.
+    let mut warm_up = 4u8;
     let mut detector = PressDetector::new();
     let mut touching = false;
     let mut last_touch = (0.0f32, 0.0f32);
@@ -184,7 +217,10 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 
         // Mouse → touch.
         let down = window.get_mouse_down(MouseButton::Left);
-        if let Some((x, y)) = window.get_mouse_pos(MouseMode::Clamp) {
+        let pointer = window
+            .get_mouse_pos(MouseMode::Clamp)
+            .map(|(x, y)| (x * shrink as f32, y * shrink as f32));
+        if let Some((x, y)) = pointer {
             if down && !touching {
                 ui.touch(Touch::Down, x, y);
             } else if down && (x, y) != last_touch {
@@ -207,7 +243,8 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         if ui.advance(elapsed_ms) {
             dirty = true;
         }
-        if dirty {
+        if dirty || warm_up > 0 {
+            warm_up = warm_up.saturating_sub(1);
             for (out, &pixel) in pixels.iter_mut().zip(ui.frame()) {
                 let [r, g, b] = rgb565_to_rgb888(pixel);
                 *out = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);

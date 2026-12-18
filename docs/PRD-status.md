@@ -4,7 +4,7 @@
 |---|---|
 | **What this is** | The living record of what is built, what is not, and what is planned. The [PRD](PRD.md) says what DACOS should be; this file says where it actually stands. |
 | **Last updated** | 2026-12-18 |
-| **Code state described** | commit `f517a71` on `main` |
+| **Code state described** | commit `fc77698` on `main`, plus the simulator change this update is committed with |
 | **Tests** | 167 passing, 1 ignored (a timing run), 0 failing |
 | **Runs on the player?** | **No.** Nothing here has touched the TempoTec Variations V1 yet. |
 
@@ -200,11 +200,18 @@ This file is only useful if it is true. The rules:
 |---|---|
 | **Status** | Done |
 | **Tests** | None of its own; the frames are covered by `dacos-ui`'s golden test |
-| **Size** | 240 lines; depends on `minifb`, `png`, `libc` |
+| **Size** | 277 lines; depends on `minifb`, `png`, `libc` |
 
-A window at the panel's exact pixels with nearest-neighbour scaling (`--scale 1|2|4`); keyboard as the six buttons; mouse as touch; screenshots with S; local time in the status bar.
+A window showing the panel's exact pixels (`--scale true|1|2|4`); keyboard as the six buttons; mouse as touch; screenshots with S; local time in the status bar.
 
-**Verification gap:** it was confirmed to open and exit cleanly. Nobody has yet driven the live window by hand; keyboard and mouse are tested through the UI code, not through the window.
+- `--scale 2` (default), `1` and `4` enlarge the frame without smoothing. On a Retina Mac one device pixel becomes a 4×4, 2×2 or 8×8 block of screen pixels, so the picture looks blockier and softer than the real panel will.
+- `--scale true` shows one device pixel per Retina screen pixel. Nothing is enlarged, so it is the closest view of the real sharpness, at about 80% of life size. On a non-Retina display it would shrink the frame instead.
+
+**Verified by capturing the live window (2026-12-18):** at the default scale, 99.7% of device pixels were perfectly uniform blocks (the rest are the window's edge), so the window does not smooth the image. In true-pixel mode the captured window matched the golden home frame: 92.6% of pixels identical, 100% within the small colour shift the display profile adds.
+
+**Workaround in place:** the window library shows nothing for the first frame after it sizes its texture, so the simulator always sends its first few frames.
+
+**Verification gap:** nobody has yet driven the live window by hand; keyboard and mouse are tested through the UI code, not through the window.
 
 ### 2.8 `dacos`: the on-device binary
 
@@ -574,7 +581,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | History import | Synthetic exports in all four formats | Any real export |
 | Replay and report | Synthetic data | Real history |
 | UI frames | 14 golden images, pixel for pixel | The device's panel; real fonts for non-Latin text |
-| Simulator window | Opens and exits cleanly | Driven by hand |
+| Simulator window | Opens and exits cleanly; captured and measured for scaling (no smoothing; true-pixel mode is one to one) | Driven by hand |
 | Device facts in [hardware.md](hardware.md) | Read from other people's repositories | The owner's own unit |
 | Anything on the player | — | Everything |
 
@@ -659,4 +666,5 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | 2026-12-18 | `b77ffc2` | Design docs rewritten for the V1 (originals archived). Cargo workspace. Event log frozen. Recommender v0. View models, Slint screens, slide compositor, simulator, golden images. |
 | 2026-12-18 | `ca0a373` | `dacos-sync`: history import (four sources), stand-in library, replay, report. Recommender: scrobbles as their own ending, shortfall filled from known music first, tied tracks shared out. |
 | 2026-12-18 | `f517a71` | `dacos-library`: library index with stable ids, folder scanner, tag reading. `dacos-sync scan`. |
-| 2026-12-18 | (this change) | This status tracker added. |
+| 2026-12-18 | `fc77698` | This status tracker and `CLAUDE.md` added. |
+| 2026-12-18 | (this change) | Simulator: checked the live window for smoothing (none); added `--scale true` for a one-to-one view on a Retina display; first frames are always sent to work around a blank first frame. |

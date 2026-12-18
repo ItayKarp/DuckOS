@@ -350,7 +350,7 @@ cargo run --release -p dacos-sim
 | S | Save a screenshot (not a device button) |
 | Mouse | Touch |
 
-`--scale 1|2|4` sets the window size; the frame is always the panel's exact pixels, enlarged without smoothing.
+`--scale 1|2|4` sets the window size; the frame is always the panel's exact pixels, enlarged without smoothing (checked by capturing the window). Enlarged, it looks blockier and softer than the real panel will: the panel shows the same pixels at about 200 per inch. `--scale true` shows one device pixel per screen pixel on a Retina display, which is the closest view of the real sharpness, at about 80% of life size.
 
 **How it is put together**
 - `dacos-ui-model` holds everything that is not drawing: the drill-down stack, the button mapping, press detection (short / long / repeat), an invented demo catalogue and a fake player that advances a clock.
