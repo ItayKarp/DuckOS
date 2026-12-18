@@ -47,6 +47,9 @@ impl Default for ClusterParams {
 pub struct Unit {
     pub album_ix: u32,
     pub mass: f32,
+    /// The album's artist. Two albums by one artist say nothing about
+    /// whether a group is a taste, so cuts are scored without such pairs.
+    pub artist: u32,
 }
 
 /// One mix's cluster.
@@ -69,7 +72,8 @@ pub struct ClusterState {
 }
 
 /// The albums with positive mass, strongest first, at most `max`.
-pub fn top_units(mass: &[f32], max: usize) -> Vec<Unit> {
+/// `artist_of` gives the artist of an album index.
+pub fn top_units(mass: &[f32], artist_of: impl Fn(usize) -> u32, max: usize) -> Vec<Unit> {
     let mut units: Vec<Unit> = mass
         .iter()
         .enumerate()
@@ -77,6 +81,7 @@ pub fn top_units(mass: &[f32], max: usize) -> Vec<Unit> {
         .map(|(ix, &m)| Unit {
             album_ix: ix as u32,
             mass: m,
+            artist: artist_of(ix),
         })
         .collect();
     units.sort_by(|a, b| b.mass.total_cmp(&a.mass).then(a.album_ix.cmp(&b.album_ix)));
@@ -181,6 +186,7 @@ pub fn agglomerate(
         .iter()
         .map(|u| u.mass.max(f32::MIN_POSITIVE))
         .collect();
+    let artist: Vec<u32> = units.iter().map(|u| u.artist).collect();
     let mut best: Option<(bool, usize, f32, Vec<usize>)> = None;
     for k in (1..=n.min(params.max_cut)).rev() {
         let labels = cut(n, &merges, k);
@@ -190,7 +196,7 @@ pub fn agglomerate(
             continue;
         }
         let in_range = count >= params.min_clusters;
-        let score = separation(&labels, &unit_mass, &orig);
+        let score = separation(&labels, &unit_mass, &artist, &orig);
         // Prefer a cluster count in range; then the better separation; with no
         // cut in range, the most clusters. Ties keep the earlier (deeper) cut.
         let better = match &best {
@@ -322,7 +328,13 @@ fn enforce_mass_rule(
 /// subtraction makes splitting a taste in two cost more than it gains: the
 /// other half becomes a very close "nearest other group". A unit alone in its
 /// group has nothing to be similar to, so one-album clusters score badly.
-fn separation(labels: &[usize], mass: &[f32], orig: &Tri<u8>) -> f32 {
+///
+/// Pairs of albums by one artist are left out altogether. They are always
+/// very alike, and counting them makes "one artist" look like the best-
+/// separated group there is, most of all in a library without tags, where
+/// nothing else comes close. A group of one artist therefore scores like a
+/// group of one album: it is not a taste.
+fn separation(labels: &[usize], mass: &[f32], artist: &[u32], orig: &Tri<u8>) -> f32 {
     // Compact the labels to 0..groups.
     let mut ids: Vec<usize> = labels.to_vec();
     ids.sort_unstable();
@@ -337,7 +349,7 @@ fn separation(labels: &[usize], mass: &[f32], orig: &Tri<u8>) -> f32 {
     for u in 0..labels.len() {
         sums.fill((0.0, 0.0));
         for v in 0..labels.len() {
-            if v != u {
+            if v != u && artist[v] != artist[u] {
                 sums[group[v]].0 += mass[v] * f32::from(orig.get(u, v));
                 sums[group[v]].1 += mass[v];
             }
@@ -514,13 +526,49 @@ mod tests {
             .map(|ix| Unit {
                 album_ix: ix,
                 mass: mass(ix),
+                // Every album its own artist, unless a test says otherwise.
+                artist: ix,
             })
             .collect()
     }
 
     #[test]
+    fn one_artists_albums_are_not_a_taste_of_their_own() {
+        // Two tastes of three artists, two albums each: album = taste·6 + artist·2 + n.
+        // Albums by one artist are identical; other albums of the taste are
+        // only fairly alike, as with co-play and no tags.
+        let sim = |a: u32, b: u32| {
+            if a / 2 == b / 2 {
+                1.0
+            } else if a / 6 == b / 6 {
+                0.35
+            } else {
+                0.0
+            }
+        };
+        let mut twelve = units(12, |_| 1.0);
+        for unit in &mut twelve {
+            unit.artist = unit.album_ix / 2;
+        }
+        let params = ClusterParams {
+            min_clusters: 1,
+            ..ClusterParams::default()
+        };
+        let groups = agglomerate(&twelve, sim, &params);
+        assert_eq!(
+            groups,
+            vec![vec![0, 1, 2, 3, 4, 5], vec![6, 7, 8, 9, 10, 11]]
+        );
+
+        // Scored with every album its own artist, the same data falls apart
+        // into one group per artist: the behaviour this rule exists to stop.
+        let groups = agglomerate(&units(12, |_| 1.0), sim, &params);
+        assert_eq!(groups.len(), 6);
+    }
+
+    #[test]
     fn top_units_sorts_by_mass_and_drops_zero() {
-        let got = top_units(&[0.0, 3.0, 1.0, 3.0, 0.5], 3);
+        let got = top_units(&[0.0, 3.0, 1.0, 3.0, 0.5], |ix| ix as u32, 3);
         assert_eq!(
             got.iter().map(|u| u.album_ix).collect::<Vec<_>>(),
             [1, 3, 2]

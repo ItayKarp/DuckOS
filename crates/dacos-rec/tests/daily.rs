@@ -9,8 +9,8 @@ use std::io::Cursor;
 use dacos_events::{Context, Event, Kind, Reader, Writer};
 use dacos_rec::rng::Rng;
 use dacos_rec::{
-    ClusterState, Daily, DailyParams, Library, MetadataSimilarity, Mix, Pool, ScoreParams, Scores,
-    Track, build_daily,
+    BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, Daily, DailyParams, Library,
+    MetadataSimilarity, Mix, Pool, ScoreParams, Scores, Track, build_daily,
 };
 
 const NOW: u32 = 1_800_000_000;
@@ -705,6 +705,170 @@ fn scores_are_the_same_whether_events_come_from_memory_or_a_log_file() {
 
 /// Not a correctness test: prints how long the daily job takes on this
 /// machine for a 50,000-track library. Run with
+/// The library of [`library`] with every genre tag and year removed, as a
+/// library built from a streaming history is.
+fn untagged_library() -> Library {
+    Library::new(
+        library()
+            .tracks()
+            .iter()
+            .map(|t| Track {
+                genres: [0; 3],
+                year: 0,
+                ..*t
+            })
+            .collect(),
+    )
+}
+
+/// Two sittings a day for 120 days. Each sitting stays in one of the three
+/// tastes and moves between its five known artists, as a listener does who
+/// puts on "some jazz" rather than one album.
+fn history_in_sittings(seed: u64) -> Vec<Event> {
+    let mut rng = Rng::new(seed);
+    let mut events = Vec::new();
+    for day in (2..122u32).rev() {
+        for sitting in 0..2u32 {
+            let genre = match rng.below(10) {
+                0..=4 => 0,
+                5..=7 => 1,
+                _ => 2,
+            };
+            let start = NOW - day * DAY + sitting * 8 * 3600;
+            for n in 0..6u32 {
+                let artist = rng.below(5) as u32;
+                let album = rng.below(2) as u32;
+                let track = rng.below(TRACKS_PER_ALBUM as usize) as u32;
+                let id = 1
+                    + genre * TRACKS_PER_GENRE
+                    + artist * ALBUMS_PER_ARTIST * TRACKS_PER_ALBUM
+                    + album * TRACKS_PER_ALBUM
+                    + track;
+                let finished = rng.below(10) < 8;
+                let mut e = Event::play(
+                    id,
+                    start + n * 250,
+                    if finished { 240 } else { 12 },
+                    240,
+                    if finished {
+                        Kind::Finished
+                    } else {
+                        Kind::Skipped
+                    },
+                );
+                e.context = Context::Queue;
+                e.user_started = n == 0;
+                events.push(e);
+            }
+        }
+    }
+    events
+}
+
+fn run_blended(lib: &Library, events: &[Event], prev: Option<&ClusterState>, day: u32) -> Daily {
+    let now = day * DAY + DAY / 2;
+    let scores = Scores::compute(lib, events.iter().copied(), now, &ScoreParams::default());
+    let coplay = CoPlay::compute(
+        lib,
+        &scores,
+        events.iter().copied(),
+        &CoPlayParams::default(),
+    );
+    let sim = BlendedSimilarity::new(lib, &coplay);
+    build_daily(lib, &scores, &sim, prev, &[], day, &DailyParams::default())
+}
+
+#[test]
+fn an_untagged_library_is_grouped_by_what_is_played_together() {
+    let lib = untagged_library();
+    let events = history_in_sittings(5);
+
+    // Tags alone have nothing to go on: whatever comes out is not three tastes.
+    let by_tags = run(&lib, events.clone(), None, TODAY);
+    let pure = |daily: &Daily| {
+        daily
+            .mixes
+            .iter()
+            .filter(|m| dominant_genre(m).1 >= 0.95)
+            .count()
+    };
+    let sizes =
+        |daily: &Daily| -> Vec<usize> { daily.mixes.iter().map(|m| m.picks.len()).collect() };
+    assert!(
+        by_tags.mixes.len() != 3 || pure(&by_tags) < 3,
+        "tags alone were not expected to find the tastes: {:?}",
+        sizes(&by_tags)
+    );
+
+    // With co-play the three tastes come out, each in its own mix.
+    let daily = run_blended(&lib, &events, None, TODAY);
+    assert_eq!(daily.mixes.len(), 3, "sizes {:?}", sizes(&daily));
+    let mut found = HashSet::new();
+    for mix in &daily.mixes {
+        let (genre, share) = dominant_genre(mix);
+        assert!(share >= 0.95, "slot {}: {share:.2} of one taste", mix.slot);
+        assert!(found.insert(genre), "two mixes for taste {genre}");
+        assert!(
+            mix.picks.len() >= 40,
+            "slot {} has {} tracks",
+            mix.slot,
+            mix.picks.len()
+        );
+        // The known artists of the taste are all there.
+        let artists: HashSet<u32> = mix.picks.iter().map(|p| artist_of(p.track)).collect();
+        assert!(
+            artists.len() >= 5,
+            "slot {} draws on {} artists",
+            mix.slot,
+            artists.len()
+        );
+    }
+    assert_eq!(found, HashSet::from([0, 1, 2]));
+    let tracks = all_tracks(&daily.mixes);
+    assert_eq!(tracks.iter().collect::<HashSet<_>>().len(), tracks.len());
+
+    // And they stay put from day to day.
+    let mut state = daily.state.clone();
+    for step in 1..=8u32 {
+        let next = run_blended(&lib, &events, Some(&state), TODAY + step);
+        assert_eq!(next.mixes.len(), 3);
+        for (before, after) in daily.mixes.iter().zip(&next.mixes) {
+            assert_eq!(before.slot, after.slot);
+            assert_eq!(dominant_genre(before).0, dominant_genre(after).0);
+        }
+        state = next.state;
+    }
+}
+
+#[test]
+fn co_play_does_not_disturb_a_tagged_library() {
+    // The usual tagged library, with listening that mixes all three tastes in
+    // every sitting: co-play says nothing in particular, and genre still rules.
+    let lib = library();
+    let events = history(1, 2);
+    let daily = run_blended(&lib, &events, None, TODAY);
+    assert_eq!(daily.mixes.len(), 3);
+    for mix in &daily.mixes {
+        assert_eq!(mix.picks.len(), 50);
+        assert_eq!(
+            dominant_genre(mix).1,
+            1.0,
+            "slot {} holds one genre",
+            mix.slot
+        );
+    }
+    // And with listening that keeps to one taste per sitting, the same.
+    let daily = run_blended(&lib, &history_in_sittings(5), None, TODAY);
+    assert_eq!(daily.mixes.len(), 3);
+    for mix in &daily.mixes {
+        assert_eq!(dominant_genre(mix).1, 1.0);
+        assert!(
+            mix.picks.iter().any(|p| p.pool == Pool::Unheard),
+            "unheard music still gets in"
+        );
+    }
+}
+
 /// `cargo test --release -p dacos-rec -- --ignored --nocapture large`.
 #[test]
 #[ignore]
@@ -754,9 +918,11 @@ fn large_library_timing() {
     }
 
     let t0 = std::time::Instant::now();
-    let scores = Scores::compute(&lib, events, NOW, &ScoreParams::default());
+    let scores = Scores::compute(&lib, events.iter().copied(), NOW, &ScoreParams::default());
     let t1 = std::time::Instant::now();
-    let sim = MetadataSimilarity::new(&lib);
+    let coplay = CoPlay::compute(&lib, &scores, events, &CoPlayParams::default());
+    let t2 = std::time::Instant::now();
+    let sim = BlendedSimilarity::new(&lib, &coplay);
     let daily = build_daily(
         &lib,
         &scores,
@@ -766,12 +932,16 @@ fn large_library_timing() {
         TODAY,
         &DailyParams::default(),
     );
-    let t2 = std::time::Instant::now();
+    let t3 = std::time::Instant::now();
     println!(
-        "50,000 tracks, 365,000 events: scores {:?}, clustering + {} mixes {:?}",
+        "50,000 tracks, 365,000 events: scores {:?}, co-play {:?} ({} sessions, {} artists), \
+         clustering + {} mixes {:?}",
         t1 - t0,
+        t2 - t1,
+        coplay.sessions(),
+        coplay.informed_artists(),
         daily.mixes.len(),
-        t2 - t1
+        t3 - t2
     );
     for mix in &daily.mixes {
         let count = |pool| mix.picks.iter().filter(|p| p.pool == pool).count();

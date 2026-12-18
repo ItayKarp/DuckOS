@@ -688,6 +688,16 @@ name = "dacos"
 version = "0.1.0"
 
 [[package]]
+name = "dacos-daily"
+version = "0.1.0"
+dependencies = [
+ "dacos-events",
+ "dacos-library",
+ "dacos-rec",
+ "dacos-ui-model",
+]
+
+[[package]]
 name = "dacos-events"
 version = "0.1.0"
 
@@ -710,6 +720,10 @@ dependencies = [
 name = "dacos-sim"
 version = "0.1.0"
 dependencies = [
+ "dacos-daily",
+ "dacos-events",
+ "dacos-library",
+ "dacos-rec",
  "dacos-ui",
  "dacos-ui-model",
  "libc",
@@ -721,6 +735,7 @@ dependencies = [
 name = "dacos-sync"
 version = "0.1.0"
 dependencies = [
+ "dacos-daily",
  "dacos-events",
  "dacos-library",
  "dacos-rec",

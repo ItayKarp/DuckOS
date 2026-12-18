@@ -161,9 +161,9 @@ after all files:
 
 | Stage | Track similarity |
 |---|---|
-| **v0 (no audio analysis yet)** | Metadata only: same album 1.0 · same artist 0.8 · shared genre tag 0.3 · same decade 0.1 |
+| **v0 (no audio analysis yet)** | Metadata: same album 1.0 · same artist 0.8 · shared genre tag 0.3 · same decade 0.1. For two tracks by different artists, up to 0.4 more for how much the artists are played together (§3.5) |
 | **v1** | Cosine of the 64-d int8 vectors: `i8 × i8` accumulated in `i32` (maximum 64 × 127² ≈ 1.03 M, no overflow) |
-| **v2** | v1 blended with co-play (sparse track edges, album-level PMI) |
+| **v2** | v1 blended with co-play (sparse track edges; the artist-level part was brought forward into v0) |
 
 Brute force is fine: one query against 50,000 vectors is 3.2 M multiply-adds, an estimated 20–30 ms. No approximate-nearest-neighbour index is needed.
 
@@ -241,6 +241,12 @@ Satiation stays a separate rule because recency inside the activation formula wo
 
 - **Time of day:** per-track context is too sparse. Keep one small table per cluster (4 dayparts × weekday/weekend, with add-one smoothing) and use it only to order mixes on the home screen. The **output route** (Bluetooth vs wired) is a free extra context signal; log it from day one even though v0 ignores it.
 - **Co-play:** track-level co-occurrence embeddings are not feasible for one listener (about 2.5 plays per track on average). Use co-play two cheaper ways: top-8 co-played tracks by positive PMI for the few hundred most-played tracks, and album-level PMI as a clustering signal. Ignore adjacent tracks of one album played in album order.
+  - **Built in v0, at artist level** (`crates/dacos-rec/src/coplay.rs`). It was brought forward from v2 because a library built from a streaming history has no tags at all, and then nothing else links two artists (§7.5). Artist pairs replaced album pairs: one listener's album pairs are too sparse, and two albums by one artist are already close.
+  - One pass over the log cuts it into **sessions** (half an hour of silence ends one) and counts the sessions that held both artists of a pair. Similarity is how far that count is above chance, as a share of how far it could be: `max(0, both − chance) / (√(n_a·n_b) − chance + 3)`, with `chance = n_a·n_b / N`. It is 0 for two artists who meet only as often as chance would have it (so an artist heard in every session is related to no one in particular) and approaches 1 for two always heard together. The `+ 3` pulls thin evidence towards zero.
+  - **Confidence** grows with the number of sessions (full at a geometric mean of 8), and scales the weight co-play gets. An artist with fewer than 2 sessions says nothing.
+  - **Which plays count:** heard for 30 s or half the track, and chosen by the listener. Plays from a Daily Mix, a radio, Discover or whole-library shuffle on the player are left out, because the recommender put those artists side by side and counting them would let it confirm its own grouping (§4.7). Imported history counts whatever its context.
+  - **Bounded for the player:** only the 512 most active artists are tracked, two bytes a pair, about 260 KB. A session is closed at 32 artists so one long shuffle does not tie everything together.
+  - Not built: the top-8 co-played tracks per track.
 - **Clock:** decay needs trustworthy time. The V1 has Wi-Fi, so network time is available once Wi-Fi is brought up; before that the companion sets the clock at each sync. Whether the V1 keeps time across power-off is unknown, so when the clock is untrusted the engine falls back to counting "listening days".
 
 ---
@@ -257,14 +263,30 @@ v0.1 clustered 500 individual tracks with randomly seeded k-means. That lets one
    W(a,b) = 0.5·cos(audio_a, audio_b) + 0.3·cos(style_a, style_b) + 0.2·coplay_pmi(a,b)
    ```
    Missing components drop out and the rest are renormalised. In v0, `style` comes from file genre tags and there is no audio term.
+
+   **What v0 computes.** Each kind of evidence that exists for a pair of albums is weighed, and the weights of the kinds that are missing drop out:
+
+   | Evidence | Weight | There when |
+   |---|---|---|
+   | Same artist | 0.3 | always |
+   | Genre tags (cosine) | 0.6 | both albums are tagged |
+   | Release years (within 20 years) | 0.1 | both have a year |
+   | Played together (§3.5) | 0.4 × confidence | different artists, both heard in enough sessions |
+
+   In a library without tags, two albums by different artists are as alike as their artists are played together, and two albums by one artist are fully alike. In a tagged library co-play refines what the genres say: two artists of one genre who are never heard in the same sitting drift apart, and genre still counts for more.
 3. **Algorithm:** average-linkage agglomerative clustering, activation-weighted. Deterministic, no initialisation.
-4. **Choosing K:** try each cut of the tree, dissolve clusters holding less than 8% of activation mass into their nearest neighbour, and keep the cut with 3…6 clusters that has the best **separation**: each album's similarity to its own cluster minus its similarity to the nearest other cluster, weighted by activation. (Within-cluster similarity alone always prefers the maximum six clusters, because sub-groups of one taste are tighter than the taste as a whole. Building v0 showed this.)
+4. **Choosing K:** try each cut of the tree, dissolve clusters holding less than 8% of activation mass into their nearest neighbour, and keep the cut with 3…6 clusters that has the best **separation**: each album's similarity to its own cluster minus its similarity to the nearest other cluster, weighted by activation. (Within-cluster similarity alone always prefers the maximum six clusters, because sub-groups of one taste are tighter than the taste as a whole. Building v0 showed this.) **Pairs of albums by one artist are left out of this score.** They are always very alike, and counting them makes "one artist" look like the best-separated group there is; in a library without tags, where nothing else comes close, the clustering settled on one-artist groups until this was changed. A group of one artist now scores like a group of one album: it is not a taste.
 5. **Stability:**
    - Re-cluster **weekly**, or when more than 25% of activation mass sits in albums not seen at the last clustering.
    - **Daily, only re-assign:** an album keeps yesterday's cluster unless another is better by a margin (hysteresis, e.g. 0.05).
    - Match new clusters to old slots by brute force over at most 720 permutations. The Hungarian algorithm is unnecessary.
    - A slot keeps its number and colour until its cluster dies.
 6. **Naming:** title = the one or two Discogs styles with the highest lift in the cluster, e.g. "Hard Bop · Modal". Subtitle = top three artists. Fallback: "Daily Mix N".
+   - **v0 uses the genre tags in the files** in place of detected styles. A genre's score is its share of the cluster's listening times its lift (how much more common it is in this cluster than across all clusters). It must be on at least a quarter of the cluster's listening, and untagged albums count against it, so that a few tagged albums cannot name a cluster of untagged ones.
+   - **A title is at most 18 characters,** which is what fits a row of the 240-pixel screen. A second genre is added only if it scores at least half as much as the first and the pair fits; otherwise the first stands alone ("Folk", not "Folk · Singer-Son…").
+   - Two clusters that come out with the same title are told apart by decade ("Rock · 70s", "Rock · 2010s") if their eras differ; otherwise the later slot is numbered.
+   - With no usable tags the title is "Daily Mix N", or "Library Mix N" during cold start, numbered by slot so it stays put.
+   - A slot keeps its title between weekly clusterings, so one album changing cluster never renames a mix. The subtitle is rebuilt daily from the artists with the most picks.
 7. Cutting the same tree one level deeper gives **sub-styles** for the calibration step below.
 
 Not chosen: HDBSCAN (cluster count uncontrollable), mixture models (random starts), Leiden on a graph (randomised, no verified Rust implementation). No published evidence compares clustering methods on one person's library, so the hysteresis margin and name stability are things to measure in replay.
@@ -327,6 +349,9 @@ method:     greedy chain → 2-opt → or-opt (single-track moves), n = 50
 ### 4.4 Refresh and feedback during the day
 
 - The `mixes` job is due when the local date has changed since its last success and local time is ≥ 04:00. It runs at the next idle moment as a short-lived `dacos rec` process.
+- **A day runs from 04:00 to 04:00, and listening is scored as of the start of the day,** not as of the moment the job runs. Plays after that instant count from tomorrow. So the mixes of a day do not depend on when in the day they are built, and building them again gives the same mixes even after more listening. (Scoring as of "now" was tried first: built at noon and again at three, the mixes differed slightly.)
+- **The result is saved** as `/.dacos/today.tsv` and used as it is until the day changes. It holds the mixes in play order with each pick's pool and reason, each slot's cluster, and the last three mixes of each slot for the limit on repeats. Clusters are saved as one track from each album, because album numbers change when the library changes and track ids do not. A file that cannot be read is replaced, not fatal.
+- All of this is built and tested on the Mac in `crates/dacos-daily`. The scheduler and the `dacos rec` applet around it are not.
 - A **skip** or **like** updates the scores for tomorrow; today's mix keeps its order.
 - **"Not for this mix"** removes the track from that queue now and adds a negative weight for that cluster only.
 - **Hide** removes the track everywhere, now.
@@ -346,6 +371,8 @@ Every pick stores `(reason code u8, reference id u24)`. The reference falls out 
 | DISCOVER_SIMILAR | "Fans of *artist* also play this" |
 | DISCOVER_GAP | "An album by *artist* you don't have" |
 | DISCOVER_FRESH | "New release from *artist*" |
+
+**What v0 shows.** Now Playing has one line of about 24 characters for the reason, so the texts are shorter: "On repeat lately" · "Not played since Mar" (the year instead of the month once it is more than eleven months ago) · "New · artist you play" · "New · like *track*" · "Fits this mix". The line appears for a track started from a mix and not for the same track started from an album or from Songs. With tag-only similarity every same-genre track is equally close to every seed, so "like *track*" usually names the mix's strongest track; it becomes meaningful with audio similarity.
 
 ### 4.6 Cold start
 
@@ -550,7 +577,16 @@ cargo run --release -p dacos-sync -- replay --library data/library.tsv --events 
 
 # Skip rates and listening time from any event log (later: the player's own)
 cargo run --release -p dacos-sync -- report --events data/history.log
+
+# Today's mixes as text, with the reason for every track; kept in today.tsv until tomorrow
+cargo run --release -p dacos-sync -- mixes --library data/library.tsv --events data/history.log \
+    --state data/today.tsv --utc-offset 2
+
+# The same mixes on the simulated player (it reads and writes the same today.tsv)
+cargo run --release -p dacos-sim -- --library data/library.tsv --events data/history.log
 ```
+
+`mixes` and the simulator also take `--date YYYY-MM-DD` to look at another day without saving, and both run on an invented library and listener when given no `--library`.
 
 `replay` prints three tables: how well the mixes and four baselines (activation only, most recent, top played, random) predicted the following week at track and artist level; how well valuation predicted whether played tracks were finished; and the mixes' own structure (pool shares, diversity, slot stability, library coverage).
 
@@ -565,6 +601,21 @@ Whether 46% unheard is a fault is a product question, not a bug: a listener who 
 
 A third change came out of writing the tests for these: tracks equally close to several clusters are now shared out between them (§4.2).
 
+**A finding from putting the mixes on screen, and its fix: a library without genre tags got arbitrary clusters.** A stand-in library built from history has no genres and no years unless the history came from Music.app, and v0's only link between two different artists was a shared genre or decade. On the synthetic stand-in library (248 tracks, one of them with a genre) the day's mixes were one of 50 tracks drawn from 20 albums of every style and three of 8 tracks from 2 albums each.
+
+Two changes fixed it. Similarity now includes how much two artists are played together (§3.5), and the choice of how many clusters to make no longer counts two albums by one artist as evidence of a taste (§4.1).
+
+| Library | Listener | Before | After |
+|---|---|---|---|
+| Invented, all tags removed | Keeps to one taste per sitting (five tastes) | Arbitrary groups | Five mixes of 39–50 tracks, each 100% one taste |
+| Invented, tagged | The same | Five mixes, one per genre | The same five mixes, the same pool counts |
+| Synthetic stand-in, untagged | Picks a style at random for every play | 50 / 8 / 8 / 8 tracks | 32 / 36 / 32 tracks, still mixed in style |
+| Synthetic tagged library (the replay above) | The same random listener | Recall 37.9%, pools 39 / 4 / 45 / 12 | Recall 38.3%, pools 39 / 4 / 45 / 12 |
+
+The third row is the honest limit: co-play finds the pattern in the listening, and that listener has none (440 of its 614 sittings mix styles), so its mixes are even in size and still arbitrary in content. How much pattern real listening has is unknown until real history is imported.
+
+**What an untagged library still cannot do:** reach music by artists never played (in a stand-in library there is none anyway, since it holds only what was played), and name its mixes (they are "Daily Mix N").
+
 Recall for the mixes was well above random (38% against 14%) and well below ranking by activation alone (77%). For a listener who replays a few favourites that is expected: the mixes spend much of their length on music not heard before, which replay cannot credit (§7.2).
 
 ---
@@ -575,8 +626,8 @@ Recall for the mixes was well above random (38% against 14%) and well below rank
 |---|---|---|---|
 | Data | Event log (**first**), history import | Analyzer, sidecars, golden test | Co-play edges, album PMI |
 | Scores | Activation + valuation + satiation | Neighbour priors for unheard tracks | Thompson sampling on pool quotas |
-| Similarity | Metadata only | 64-d int8 audio + styles | + co-play |
-| Clustering | Agglomerative on genre tags | Blended audio + style; style-based names | + co-play term |
+| Similarity | Metadata + artist co-play | 64-d int8 audio + styles | + track-level co-play |
+| Clustering | Agglomerative on genre tags and artist co-play | Blended audio + style; style-based names | |
 | Mixes | Three pools, caps, Gumbel, reason codes; ordering by artist spacing | Kernel-density taste, calibration, outro→intro sequencing with an energy arc | Live skip-aware reordering; "right now" shelf |
 | Discovery | — | — | Companion pool, weekly pick, wishlist round trip; later Wi-Fi refresh |
 | Evaluation | Replay harness and baselines | Recall test for quantisation | Interleaving harness |
@@ -615,22 +666,26 @@ Recall for the mixes was well above random (38% against 14%) and well below rank
 
 ## 10. What v0 does and does not implement
 
-Built and tested in `crates/dacos-rec` (62 unit and end-to-end tests on synthetic libraries):
+Built and tested in `crates/dacos-rec` (78 unit and end-to-end tests on synthetic libraries) and, for the last three rows, `crates/dacos-daily` (34 tests on an invented library and listener):
 
 | Part | State in v0 |
 |---|---|
 | Event rewards (§3.1) | Implemented, including flick, streak, "replaced", shuffle and imported weights, and scrobbles as activation-only evidence. The classifier streams the log with a five-play window. |
 | Activation and valuation (§3.2–3.4) | Implemented. The intent multiplier applies to both. |
-| Similarity (§2.4) | Tag-only: same album 1.0, same artist 0.8, shared genre 0.3, same decade 0.1. Albums: 0.6 genre cosine + 0.3 same artist + 0.1 closeness in years. |
-| Clustering (§4.1) | Implemented with the separation criterion, the 8% mass rule, slot matching by permutation, daily re-assignment with hysteresis, weekly re-clustering, and early re-clustering when 25% of activation is in unseen albums. |
+| Similarity (§2.4, §4.1) | Tags: same album 1.0, same artist 0.8, shared genre 0.3, same decade 0.1; albums weigh genre cosine 0.6, same artist 0.3, closeness in years 0.1. Plus artist co-play: up to 0.4 between tracks, weight 0.4 × confidence between albums. Evidence that is missing for a pair drops out and the rest is renormalised. |
+| Co-play (§3.5) | Sessions cut at 30 minutes of silence; per artist pair, sessions together above chance; confidence from the number of sessions; the recommender's own mixes excluded; 512 artists tracked. |
+| Clustering (§4.1) | Implemented with the separation criterion (scored without same-artist pairs), the 8% mass rule, slot matching by permutation, daily re-assignment with hysteresis, weekly re-clustering, and early re-clustering when 25% of activation is in unseen albums. |
 | Mix building (§4.2) | Three pools with quotas, the 15% Unheard floor, Thompson sampling, date-seeded Gumbel noise, diversity penalty, artist/album caps, shortfalls made up from known music first, ties shared between clusters, the recent-overlap cap, the valuation gate, satiation, "not for this mix", hide. |
 | Sequencing (§4.3) | Anchors, even spread of Unheard, artist spacing. No tempo, energy or key. |
 | Cold start (§4.6) | Library Mixes below 30 positive plays. The switch to personal mixes is all at once, not cluster by cluster. |
-| Reasons (§4.5) | Stored per pick: Familiar, Rediscover (last played), Unheard from a known artist, Unheard close to a seed, Fits. |
+| Reasons (§4.5) | Stored per pick: Familiar, Rediscover (last played), Unheard from a known artist, Unheard close to a seed, Fits. Shown as one short line on Now Playing. |
+| Daily job (§4.4) | The day from 04:00, scored as of its start; yesterday's clusters and each slot's last three mixes carried forward; saved to a file and reused until the day or the inputs change. No scheduler yet. |
+| Names (§4.1) | From genre tags: share × lift, at most 18 characters, decade to tell same-genre clusters apart, numbered when there are no tags. Kept per slot between clusterings. |
+| Catalogue for the interface | Artists, albums and songs from the library index; compilations under album artist and guests; missing files left out. |
 
-**Not in v0:** audio similarity and style-based names; calibration on sub-styles; co-play; the neighbour prior for never-played tracks; the per-track cap of 2 mix appearances in 7 days; the 90-minute passive-listening guard (the log has no button-press signal); the "listening days" fallback (plays logged with an untrusted clock get a nominal age of 30 days); time-of-day tables; discovery; history import and the replay harness.
+**Not in v0:** audio similarity and style-based names; calibration on sub-styles; track-level co-play (the top-8 co-played tracks per track); the neighbour prior for never-played tracks; the per-track cap of 2 mix appearances in 7 days; the 90-minute passive-listening guard (the log has no button-press signal); the "listening days" fallback (plays logged with an untrusted clock get a nominal age of 30 days); time-of-day tables; discovery; removing a hidden or "not for this mix" track from today's saved mix at once (it acts at the next build).
 
-**Measured on the development Mac, not the player:** for a synthetic 50,000-track library with 365,000 events, scoring took about 40 ms and clustering plus six mixes about 220 ms (release build). This says the algorithms have the intended complexity; it says nothing yet about the player's CPU, where §6's estimates still stand until spike S4.
+**Measured on the development Mac, not the player:** for a synthetic 50,000-track library with 365,000 events, scoring took about 40 ms, co-play about 30 ms and clustering plus the mixes about 220 ms (release build). This says the algorithms have the intended complexity; it says nothing yet about the player's CPU, where §6's estimates still stand until spike S4.
 
 **Determinism caveat:** the random integer stream is identical on every platform, but the float maths (`ln`, `exp`, `powf`) goes through each platform's library. A mix regenerated on the same machine is identical; the Mac and the player may differ in a tie.
 

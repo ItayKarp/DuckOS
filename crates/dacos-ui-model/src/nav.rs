@@ -51,6 +51,8 @@ pub struct ListPage {
     pub rows: Vec<Row>,
     /// Row the button focus is on.
     pub focus: usize,
+    /// The mix this page lists, if it is one.
+    pub mix: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,9 @@ pub struct NowPlaying {
     pub artist: String,
     pub album: String,
     pub tint: Tint,
+    /// Why this track is playing, when it came from a mix ("New to you").
+    /// Empty otherwise.
+    pub reason: String,
     pub state: PlayerState,
 }
 
@@ -87,6 +92,8 @@ pub struct App {
     player: Box<dyn Player>,
     stack: Vec<Page>,
     screen_on: bool,
+    /// The mix the current queue was started from, if any.
+    queue_mix: Option<u8>,
 }
 
 impl App {
@@ -96,6 +103,7 @@ impl App {
             player,
             stack: Vec::new(),
             screen_on: true,
+            queue_mix: None,
         };
         let home = app.home();
         app.stack.push(Page::List(home));
@@ -145,6 +153,10 @@ impl App {
             artist: self.catalog.artist_name(track.artist).to_string(),
             album: album.title.clone(),
             tint: album.tint,
+            reason: self
+                .queue_mix
+                .and_then(|slot| self.catalog.mix(slot))
+                .map_or(String::new(), |mix| mix.reason_for(track.id).to_string()),
             state,
         })
     }
@@ -219,6 +231,7 @@ impl App {
                 };
                 let start = tracks.iter().position(|&t| t == wanted).unwrap_or(0);
                 let queue = self.catalog.queue_of(&tracks);
+                self.queue_mix = list.mix;
                 self.player.play_queue(queue, start);
                 self.open_now_playing()
             }
@@ -264,7 +277,7 @@ impl App {
         if self.player.state().track.is_some() {
             rows.push(row("Now Playing", "", true, None, None, Action::NowPlaying));
         }
-        for mix in &self.catalog.mixes {
+        for mix in self.catalog.mixes() {
             rows.push(row(
                 &mix.title,
                 &mix.subtitle,
@@ -287,6 +300,7 @@ impl App {
             large_title: true,
             rows,
             focus: 0,
+            mix: None,
         }
     }
 
@@ -317,7 +331,7 @@ impl App {
         let (title, rows): (String, Vec<Row>) = match target {
             Target::Artists => (
                 "Artists".into(),
-                c.artists
+                c.artists()
                     .iter()
                     .map(|a| {
                         row(
@@ -333,7 +347,7 @@ impl App {
             ),
             Target::Albums => (
                 "Albums".into(),
-                c.albums
+                c.albums()
                     .iter()
                     .map(|a| {
                         let action = Action::Open(Target::Album(a.id));
@@ -350,7 +364,7 @@ impl App {
             ),
             Target::Songs => (
                 "Songs".into(),
-                c.tracks.iter().map(|t| track_row(t.id, true)).collect(),
+                c.tracks().iter().map(|t| track_row(t.id, true)).collect(),
             ),
             Target::Settings => (
                 "Settings".into(),
@@ -380,7 +394,7 @@ impl App {
                 c.tracks_on(id).map(|t| track_row(t.id, false)).collect(),
             ),
             Target::Mix(slot) => {
-                let mix = c.mixes.iter().find(|m| m.slot == slot);
+                let mix = c.mix(slot);
                 (
                     mix.map_or(String::new(), |m| m.title.clone()),
                     mix.map_or(Vec::new(), |m| {
@@ -394,6 +408,10 @@ impl App {
             large_title: false,
             rows,
             focus: 0,
+            mix: match target {
+                Target::Mix(slot) => Some(slot),
+                _ => None,
+            },
         }
     }
 }
@@ -614,5 +632,51 @@ mod tests {
             app.tick(10 * 60 * 1000),
             "ten minutes is past the end of any demo track"
         );
+    }
+
+    #[test]
+    fn now_playing_explains_a_track_only_when_it_was_started_from_a_mix() {
+        let d = demo();
+        let mut mixes = d.mixes().to_vec();
+        mixes[0].reasons = (0..mixes[0].tracks.len())
+            .map(|i| format!("reason {i}"))
+            .collect();
+        let shared = mixes[0].tracks[1];
+        let catalog = crate::Catalog::new(
+            d.artists().to_vec(),
+            d.albums().to_vec(),
+            d.tracks().to_vec(),
+            mixes,
+        );
+        let mut app = App::new(catalog, Box::new(FakePlayer::new()));
+
+        // Open the first mix and play its second track.
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).mix, Some(0));
+        app.handle(Command::Down);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        let np = app.now_playing().unwrap();
+        assert_eq!(np.state.track, Some(shared));
+        assert_eq!(np.reason, "reason 1");
+
+        // The reason follows the queue.
+        app.handle(Command::NextTrack);
+        assert_eq!(app.now_playing().unwrap().reason, "reason 2");
+
+        // The same track played from Songs carries no reason.
+        app.handle(Command::Back);
+        app.handle(Command::Back);
+        focus_on(&mut app, "Songs");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).mix, None);
+        let row = list(&app)
+            .rows
+            .iter()
+            .position(|r| r.track == Some(shared))
+            .unwrap();
+        assert_eq!(app.activate(row), Effect::Pushed);
+        let np = app.now_playing().unwrap();
+        assert_eq!(np.state.track, Some(shared));
+        assert_eq!(np.reason, "");
     }
 }

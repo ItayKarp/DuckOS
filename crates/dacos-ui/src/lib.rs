@@ -38,6 +38,12 @@ pub const TRANSITION_MS: u64 = 320;
 const ROW_HEIGHT: f32 = 44.0;
 const ROW_HEIGHT_TWO_LINE: f32 = 54.0;
 
+/// How many rows of a list the renderer holds at a time. A list of any
+/// length costs the same to draw; the window follows the scroll position.
+const WINDOW_ROWS: usize = 48;
+/// The window is moved when the screen comes within this many rows of its edge.
+const WINDOW_MARGIN: usize = 8;
+
 /// A touch on the panel, in panel pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Touch {
@@ -111,6 +117,11 @@ pub struct Ui {
     clock_ms: Rc<Cell<u64>>,
     requests: Rc<RefCell<Vec<Request>>>,
     rows: Rc<VecModel<RowData>>,
+    /// Which row of the page `rows[0]` is.
+    window_first: usize,
+    /// Where each list below the top of the stack was scrolled to when it was
+    /// left, so going back shows it as it was.
+    scroll_stack: Vec<f32>,
     /// What Slint drew last: the current screen, at rest.
     scene: Vec<Rgb565Pixel>,
     /// What the panel shows: the scene, or a transition frame.
@@ -183,6 +194,8 @@ impl Ui {
             clock_ms,
             requests,
             rows,
+            window_first: 0,
+            scroll_stack: Vec::new(),
             scene: vec![Rgb565Pixel(0); WIDTH * HEIGHT],
             out: vec![0; WIDTH * HEIGHT],
             transition: None,
@@ -297,6 +310,8 @@ impl Ui {
         self.sync_player();
 
         slint::platform::update_timers_and_animations();
+        // A flick may have scrolled the list since the last frame.
+        self.sync_window(false);
         let scene = &mut self.scene;
         let drew = self.window.draw_if_needed(|renderer| {
             renderer.render(scene.as_mut_slice(), WIDTH);
@@ -349,13 +364,27 @@ impl Ui {
                 self.sync_page(false);
                 self.sync_player();
                 self.keep_focus_visible();
+                self.sync_window(false);
             }
             Effect::Pushed | Effect::Popped => {
                 let from = self.out.clone();
+                let left_at = -self.view.get_list_viewport_y();
                 self.sync_page(true);
                 self.sync_player();
-                self.view.set_list_viewport_y(0.0);
+                // A new screen starts at the top; going back returns to where
+                // the list was, not merely to its focused row.
+                let scroll = if effect == Effect::Pushed {
+                    self.scroll_stack.push(left_at);
+                    0.0
+                } else {
+                    self.scroll_stack.pop().unwrap_or(0.0)
+                };
+                if let Some((_, max_scroll)) = self.list_extent() {
+                    self.view
+                        .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
+                }
                 self.keep_focus_visible();
+                self.sync_window(true);
                 if self.app.screen_on() {
                     self.transition = Some(Transition {
                         push: effect == Effect::Pushed,
@@ -367,13 +396,68 @@ impl Ui {
         }
     }
 
+    /// Gives the renderer the rows around what is on screen. Does nothing if
+    /// the rows it already has still cover the screen, unless `refresh` asks
+    /// for their contents to be written again (a new page, or a change in
+    /// which track is playing).
+    fn sync_window(&mut self, refresh: bool) {
+        let Page::List(list) = self.app.page() else {
+            return;
+        };
+        let total = list.rows.len();
+        let len = total.min(WINDOW_ROWS);
+        let max_first = total - len;
+        let row_height = self.view.get_list_row_height().max(1.0);
+        let scroll = (-self.view.get_list_viewport_y()).max(0.0);
+        let first_visible = ((scroll / row_height) as usize).min(total.saturating_sub(1));
+        let on_screen = (HEIGHT as f32 / row_height).ceil() as usize + 1;
+
+        let first = self.window_first.min(max_first);
+        let room_above = if first == 0 { 0 } else { WINDOW_MARGIN };
+        let room_below = if first == max_first { 0 } else { WINDOW_MARGIN };
+        let covered = first_visible >= first + room_above
+            && first_visible + on_screen + room_below <= first + len;
+        let first = if covered {
+            first
+        } else {
+            first_visible
+                .saturating_sub(len.saturating_sub(on_screen) / 2)
+                .min(max_first)
+        };
+        if !refresh && first == self.window_first && self.rows.row_count() == len {
+            return;
+        }
+
+        let playing = self.app.player_state().track;
+        let data = list.rows[first..first + len].iter().map(|r| RowData {
+            title: r.title.as_str().into(),
+            subtitle: r.subtitle.as_str().into(),
+            chevron: r.chevron,
+            has_art: r.tint.is_some(),
+            art: color(r.tint.unwrap_or([0, 0, 0])),
+            playing: r.track.is_some() && r.track == playing,
+        });
+        if self.rows.row_count() == len {
+            // Same number of rows: rewrite them in place, so the row items
+            // stay alive under a finger that is scrolling.
+            for (i, row) in data.enumerate() {
+                if self.rows.row_data(i).as_ref() != Some(&row) {
+                    self.rows.set_row_data(i, row);
+                }
+            }
+        } else {
+            self.rows.set_vec(data.collect::<Vec<_>>());
+        }
+        self.window_first = first;
+        self.view.set_list_first_row(first as i32);
+    }
+
     /// Pushes the current page into the Slint properties.
     fn sync_page(&mut self, rebuild_rows: bool) {
         self.view.set_screen_on(self.app.screen_on());
         match self.app.page() {
             Page::NowPlaying => self.view.set_screen(1),
             Page::List(list) => {
-                let playing = self.app.player_state().track;
                 self.view.set_screen(0);
                 self.view.set_list_title(list.title.as_str().into());
                 self.view.set_list_large_title(list.large_title);
@@ -384,46 +468,23 @@ impl Ui {
                 } else {
                     ROW_HEIGHT
                 });
-                if rebuild_rows {
-                    let rows: Vec<RowData> = list
-                        .rows
-                        .iter()
-                        .map(|r| RowData {
-                            title: r.title.as_str().into(),
-                            subtitle: r.subtitle.as_str().into(),
-                            chevron: r.chevron,
-                            has_art: r.tint.is_some(),
-                            art: color(r.tint.unwrap_or([0, 0, 0])),
-                            playing: r.track.is_some() && r.track == playing,
-                        })
-                        .collect();
-                    self.rows.set_vec(rows);
-                }
+                self.view.set_list_row_count(list.rows.len() as i32);
                 let focus = if self.show_focus {
                     list.focus as i32
                 } else {
                     -1
                 };
                 self.view.set_list_focus(focus);
+                if rebuild_rows {
+                    self.sync_window(true);
+                }
             }
         }
     }
 
     /// Marks the row of the track that is playing, after a track change.
     fn mark_playing_rows(&mut self) {
-        let Page::List(list) = self.app.page() else {
-            return;
-        };
-        let playing = self.app.player_state().track;
-        for (i, row) in list.rows.iter().enumerate() {
-            let is_playing = row.track.is_some() && row.track == playing;
-            if let Some(mut data) = self.rows.row_data(i)
-                && data.playing != is_playing
-            {
-                data.playing = is_playing;
-                self.rows.set_row_data(i, data);
-            }
-        }
+        self.sync_window(true);
     }
 
     /// Pushes playback state into the Slint properties. Values are rounded to
@@ -454,17 +515,21 @@ impl Ui {
         let left = state.duration_ms.saturating_sub(state.position_ms);
         self.view
             .set_remaining(format!("-{}", clock_text(left)).into());
-        self.view
-            .set_queue_text(format!("{} of {}", state.queue_index + 1, state.queue_len).into());
+        // From a mix, the header says why the track is there; otherwise where
+        // it is in the queue.
+        let header = if np.reason.is_empty() {
+            format!("{} of {}", state.queue_index + 1, state.queue_len)
+        } else {
+            np.reason.clone()
+        };
+        self.view.set_queue_text(header.into());
     }
 
-    /// Scrolls the list just enough to show the focused row.
-    fn keep_focus_visible(&mut self) {
-        if !self.show_focus {
-            return;
-        }
+    /// The height of the list's visible part and how far it can scroll, for
+    /// the page on screen. `None` on a page that is not a list.
+    fn list_extent(&self) -> Option<(f32, f32)> {
         let Page::List(list) = self.app.page() else {
-            return;
+            return None;
         };
         let m = &self.metrics;
         let header = if list.large_title {
@@ -478,6 +543,21 @@ impl Ui {
             0.0
         };
         let visible = HEIGHT as f32 - m.status_h - header - inset;
+        let content = list.rows.len() as f32 * self.view.get_list_row_height();
+        Some((visible, (content - visible).max(0.0)))
+    }
+
+    /// Scrolls the list just enough to show the focused row.
+    fn keep_focus_visible(&mut self) {
+        if !self.show_focus {
+            return;
+        }
+        let Page::List(list) = self.app.page() else {
+            return;
+        };
+        let Some((visible, max_scroll)) = self.list_extent() else {
+            return;
+        };
         let row_height = self.view.get_list_row_height();
         let top = list.focus as f32 * row_height;
         let bottom = top + row_height;
@@ -487,7 +567,6 @@ impl Ui {
         } else if bottom > scroll + visible {
             scroll = bottom - visible;
         }
-        let max_scroll = (list.rows.len() as f32 * row_height - visible).max(0.0);
         self.view
             .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
     }

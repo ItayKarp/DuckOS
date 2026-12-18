@@ -1,0 +1,548 @@
+//! The daily job end to end, on the invented library and listener.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use dacos_daily::date::DAY;
+use dacos_daily::{Params, RefreshOptions, Today, build, catalog, demo, refresh};
+use dacos_events::Event;
+use dacos_library::LibIndex;
+use dacos_rec::Pool;
+
+const TODAY: u32 = 20_805;
+const NOON: u32 = TODAY * DAY + 12 * 3600;
+
+fn setup() -> (LibIndex, Vec<Event>) {
+    let index = demo::library();
+    let events = demo::history(&index, NOON);
+    (index, events)
+}
+
+fn first_build() -> (LibIndex, Vec<Event>, Today) {
+    let (index, events) = setup();
+    let today = build(&index, &events, None, NOON, 0, &Params::default());
+    (index, events, today)
+}
+
+fn all_tracks(today: &Today) -> Vec<u32> {
+    today
+        .mixes
+        .iter()
+        .flat_map(|m| m.picks.iter().map(|p| p.track))
+        .collect()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dacos-daily-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn the_listeners_tastes_become_named_mixes() {
+    let (index, events, today) = first_build();
+    assert_eq!(today.day, TODAY);
+    assert!(!today.cold);
+    assert_eq!(today.inputs.events, events.len() as u64);
+    assert!(
+        (3..=6).contains(&today.mixes.len()),
+        "{} mixes",
+        today.mixes.len()
+    );
+
+    let titles: Vec<&str> = today.mixes.iter().map(|m| m.title.as_str()).collect();
+    for genre in ["Hard Bop", "Dream Pop", "Trip Hop", "Folk", "Soul"] {
+        assert!(
+            titles.iter().any(|t| t.starts_with(genre)),
+            "no mix named for {genre}: {titles:?}"
+        );
+    }
+    let distinct: HashSet<&str> = titles.iter().copied().collect();
+    assert_eq!(distinct.len(), titles.len(), "no two mixes share a name");
+
+    // Every mix is made of its own genre, names real artists, and no track is in two mixes.
+    for mix in &today.mixes {
+        assert!(
+            mix.picks.len() >= 40,
+            "{}: {} tracks",
+            mix.title,
+            mix.picks.len()
+        );
+        let genre = mix.title.split(" · ").next().unwrap();
+        for pick in &mix.picks {
+            let track = index.track(pick.track).expect("picks are library tracks");
+            assert!(
+                track.genres.iter().any(|g| g == genre),
+                "{} in {}",
+                track.title,
+                mix.title
+            );
+        }
+        let first_named = mix.subtitle.split(", ").next().unwrap();
+        assert!(
+            mix.picks
+                .iter()
+                .any(|p| index.track(p.track).unwrap().artist == first_named)
+        );
+        assert!(mix.subtitle.ends_with(" and more"));
+    }
+    let tracks = all_tracks(&today);
+    assert_eq!(tracks.iter().collect::<HashSet<_>>().len(), tracks.len());
+
+    // The styles never played are in no mix.
+    for &track in &tracks {
+        let genre = index.track(track).unwrap().genres[0].as_str();
+        assert!(!["Ambient", "Post-Punk", "Techno"].contains(&genre));
+    }
+}
+
+#[test]
+fn an_old_favourite_comes_back_as_rediscoveries() {
+    let (_, _, today) = first_build();
+    let folk = today
+        .mixes
+        .iter()
+        .find(|m| m.title.starts_with("Folk"))
+        .unwrap();
+    let rediscovered = folk
+        .picks
+        .iter()
+        .filter(|p| p.pool == Pool::Rediscover)
+        .count();
+    let familiar = folk
+        .picks
+        .iter()
+        .filter(|p| p.pool == Pool::Familiar)
+        .count();
+    assert!(rediscovered >= 10, "{rediscovered} rediscoveries");
+    assert_eq!(familiar, 0, "nothing in it was played in four months");
+
+    let jazz = today
+        .mixes
+        .iter()
+        .find(|m| m.title.starts_with("Hard Bop"))
+        .unwrap();
+    assert!(
+        jazz.picks
+            .iter()
+            .filter(|p| p.pool == Pool::Familiar)
+            .count()
+            >= 15
+    );
+    assert!(
+        jazz.picks
+            .iter()
+            .filter(|p| p.pool == Pool::Unheard)
+            .count()
+            >= 8
+    );
+}
+
+#[test]
+fn the_same_day_gives_the_same_mixes_and_the_next_day_different_ones() {
+    let (index, events, today) = first_build();
+    // Later the same day, after more listening: nothing changes.
+    let mut later_events = events.clone();
+    for (n, pick) in today.mixes[0].picks.iter().take(6).enumerate() {
+        let time = NOON + 600 * n as u32;
+        later_events.push(Event::play(
+            pick.track,
+            time,
+            5,
+            200,
+            dacos_events::Kind::Skipped,
+        ));
+    }
+    let again = build(
+        &index,
+        &later_events,
+        None,
+        NOON + 3 * 3600,
+        0,
+        &Params::default(),
+    );
+    assert!(
+        again.mixes == today.mixes,
+        "regenerating later the same day changes nothing"
+    );
+    assert!(again.clusters == today.clusters);
+    assert_eq!(again.built_at, NOON + 3 * 3600);
+
+    // Tomorrow, carrying today's state forward.
+    let tomorrow_noon = NOON + DAY;
+    let events = demo::history(&index, tomorrow_noon);
+    let tomorrow = build(
+        &index,
+        &events,
+        Some(&today),
+        tomorrow_noon,
+        0,
+        &Params::default(),
+    );
+    assert_eq!(tomorrow.day, TODAY + 1);
+    assert_eq!(
+        tomorrow.clustered_on, today.clustered_on,
+        "no full clustering a day later"
+    );
+
+    // Every slot keeps its number and its name.
+    let names = |t: &Today| -> Vec<(u8, String)> {
+        t.mixes.iter().map(|m| (m.slot, m.title.clone())).collect()
+    };
+    assert_eq!(names(&tomorrow), names(&today));
+
+    // The mixes moved on, within the limit on repeats.
+    assert!(tomorrow.mixes != today.mixes, "there is daily variety");
+    for (new, old) in tomorrow.mixes.iter().zip(&today.mixes) {
+        let before: HashSet<u32> = old.picks.iter().map(|p| p.track).collect();
+        let repeats = new
+            .picks
+            .iter()
+            .filter(|p| before.contains(&p.track))
+            .count();
+        let share = repeats as f32 / new.picks.len() as f32;
+        assert!(
+            share <= 0.5,
+            "{}: {share:.2} of tomorrow's mix repeats today's",
+            new.title
+        );
+    }
+
+    // Today's mixes are remembered as recent, newest first.
+    assert_eq!(tomorrow.recent.len(), today.mixes.len());
+    assert!(tomorrow.recent.iter().all(|r| r.day == TODAY));
+    assert_eq!(
+        tomorrow.recent[0].tracks,
+        today.mixes[0]
+            .picks
+            .iter()
+            .map(|p| p.track)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_week_of_days_keeps_slots_stable_and_history_short() {
+    let (index, _, mut state) = first_build();
+    let first_names: Vec<(u8, String)> = state
+        .mixes
+        .iter()
+        .map(|m| (m.slot, m.title.clone()))
+        .collect();
+    for step in 1..=9u32 {
+        let now = NOON + step * DAY;
+        let events = demo::history(&index, now);
+        state = build(&index, &events, Some(&state), now, 0, &Params::default());
+        // The file form is what is really carried from day to day.
+        state = Today::parse(&state.to_text()).unwrap();
+    }
+    assert_eq!(state.day, TODAY + 9);
+    assert!(
+        state.clustered_on > TODAY,
+        "a full clustering ran within the week"
+    );
+    let slots: Vec<u8> = state.mixes.iter().map(|m| m.slot).collect();
+    assert_eq!(
+        slots,
+        first_names.iter().map(|(s, _)| *s).collect::<Vec<_>>()
+    );
+    for ((_, before), mix) in first_names.iter().zip(&state.mixes) {
+        let genre = before.split(" · ").next().unwrap();
+        assert!(
+            mix.title.starts_with(genre),
+            "{before} became {}",
+            mix.title
+        );
+    }
+    for mix in &state.mixes {
+        let kept = state.recent.iter().filter(|r| r.slot == mix.slot).count();
+        assert_eq!(kept, 3, "three earlier mixes per slot, no more");
+    }
+    assert!(state.recent.windows(2).all(|w| w[0].day >= w[1].day));
+}
+
+#[test]
+fn no_history_gives_library_mixes_over_the_whole_collection() {
+    let index = demo::library();
+    let today = build(&index, &[], None, NOON, 0, &Params::default());
+    assert!(today.cold);
+    assert!((3..=6).contains(&today.mixes.len()));
+    let genres: HashSet<&str> = all_tracks(&today)
+        .iter()
+        .map(|&t| index.track(t).unwrap().genres[0].as_str())
+        .collect();
+    assert!(
+        genres.len() >= 4,
+        "drawn from across the library: {genres:?}"
+    );
+    assert!(
+        today
+            .mixes
+            .iter()
+            .all(|m| !m.title.is_empty() && !m.picks.is_empty())
+    );
+}
+
+#[test]
+fn a_library_without_tags_is_still_grouped_into_the_listeners_tastes() {
+    // As a library built from a streaming history is: no genres, no years.
+    let (tagged, events) = setup();
+    let mut index = tagged.clone();
+    for track in &mut index.tracks {
+        track.genres.clear();
+        track.year = 0;
+    }
+    let today = build(&index, &events, None, NOON, 0, &Params::default());
+
+    // Nothing to name the mixes with, so they are numbered.
+    assert!(
+        (3..=6).contains(&today.mixes.len()),
+        "{} mixes",
+        today.mixes.len()
+    );
+    for mix in &today.mixes {
+        assert_eq!(mix.title, format!("Daily Mix {}", mix.slot + 1));
+        assert!(!mix.subtitle.is_empty());
+    }
+
+    // But each holds one taste, found from what was played together. The
+    // taste of a track is the genre it had before the tags were removed.
+    let taste_of = |track: u32| tagged.track(track).unwrap().genres[0].as_str();
+    let mut found = HashSet::new();
+    for mix in &today.mixes {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for pick in &mix.picks {
+            let taste = taste_of(pick.track);
+            match counts.iter_mut().find(|c| c.0 == taste) {
+                Some(c) => c.1 += 1,
+                None => counts.push((taste, 1)),
+            }
+        }
+        counts.sort_by_key(|c| std::cmp::Reverse(c.1));
+        let (taste, most) = counts[0];
+        let share = most as f32 / mix.picks.len() as f32;
+        assert!(
+            share >= 0.95,
+            "{}: {share:.2} {taste}, {counts:?}",
+            mix.title
+        );
+        assert!(
+            mix.picks.len() >= 30,
+            "{}: {} tracks",
+            mix.title,
+            mix.picks.len()
+        );
+        found.insert(taste);
+    }
+    for taste in ["Hard Bop", "Dream Pop", "Trip Hop", "Folk", "Soul"] {
+        assert!(found.contains(taste), "no mix for {taste}: {found:?}");
+    }
+
+    // Without tags there is no way to reach music by artists never played,
+    // so every pick is by an artist the listener knows.
+    let known: HashSet<&str> = events
+        .iter()
+        .map(|e| index.track(e.subject).unwrap().artist.as_str())
+        .collect();
+    for track in all_tracks(&today) {
+        assert!(known.contains(index.track(track).unwrap().artist.as_str()));
+    }
+}
+
+#[test]
+fn the_clusters_survive_the_library_changing_underneath() {
+    let (index, _, today) = first_build();
+
+    // Next day: an artist's files are gone, another album is retitled (so
+    // album numbering shifts), and new music has arrived.
+    let mut changed = index.clone();
+    for track in &mut changed.tracks {
+        if track.artist == "Renzo Albiani" {
+            track.missing = true;
+        }
+        if track.artist == "Marrow Lake" {
+            track.album = format!("{} (Deluxe)", track.album);
+        }
+    }
+    let first_new_id = changed.next_id();
+    for number in 1..=10u16 {
+        let mut track = index.tracks[0].clone();
+        track.id = first_new_id + u32::from(number) - 1;
+        track.artist = "A New Arrival".into();
+        track.album = "Aardvark Sessions".into();
+        track.title = format!("Take {number}");
+        track.track = number;
+        track.path = format!("new/{number}.flac");
+        changed.tracks.push(track);
+    }
+    let changed = LibIndex::parse(&changed.to_tsv()).unwrap();
+
+    let now = NOON + DAY;
+    let events = demo::history(&index, now);
+    let tomorrow = build(&changed, &events, Some(&today), now, 0, &Params::default());
+    assert_eq!(
+        tomorrow.clustered_on, today.clustered_on,
+        "the old clusters were recognised"
+    );
+    let names = |t: &Today| -> Vec<(u8, String)> {
+        t.mixes.iter().map(|m| (m.slot, m.title.clone())).collect()
+    };
+    assert_eq!(names(&tomorrow), names(&today));
+    for track in all_tracks(&tomorrow) {
+        assert_ne!(changed.track(track).unwrap().artist, "Renzo Albiani");
+    }
+
+    // And the screens only list what is there.
+    let shown = catalog(&changed, Some(&tomorrow), now, 0);
+    assert!(shown.artists().iter().all(|a| a.name != "Renzo Albiani"));
+    assert!(shown.artists().iter().any(|a| a.name == "A New Arrival"));
+    for mix in shown.mixes() {
+        assert_eq!(mix.tracks.len(), mix.reasons.len());
+        assert!(mix.tracks.iter().all(|&t| shown.track(t).is_some()));
+    }
+}
+
+#[test]
+fn refresh_keeps_todays_mixes_until_the_day_or_the_inputs_change() {
+    let (index, events) = setup();
+    let dir = scratch("refresh");
+    let state = dir.join("today.tsv");
+    let params = Params::default();
+    let go = |events: &[Event], now: u32, options: RefreshOptions| {
+        refresh(&index, events, Some(&state), now, 0, &params, options).unwrap()
+    };
+
+    let first = go(&events, NOON, RefreshOptions::default());
+    assert!(!first.loaded);
+    assert!(first.warning.is_none());
+    assert!(Today::read(&state).unwrap() == first.today);
+
+    // Later the same day: the saved mixes are used as they are.
+    let second = go(&events, NOON + 5 * 3600, RefreshOptions::default());
+    assert!(second.loaded);
+    assert!(second.today == first.today);
+
+    // Before 04:00 the next morning it is still the same day.
+    let small_hours = (TODAY + 1) * DAY + 3 * 3600;
+    assert!(go(&events, small_hours, RefreshOptions::default()).loaded);
+
+    // More listening arrived (a new import): build again, same day.
+    let mut more = events.clone();
+    more.push(Event::play(
+        1,
+        NOON - 60,
+        200,
+        200,
+        dacos_events::Kind::Finished,
+    ));
+    let third = go(&more, NOON + 6 * 3600, RefreshOptions::default());
+    assert!(!third.loaded);
+    assert_eq!(third.today.inputs.events, events.len() as u64 + 1);
+    assert!(
+        third.today.recent.is_empty(),
+        "today's own earlier mix is not history"
+    );
+
+    // Looking at another date without saving leaves the file alone.
+    let preview = go(
+        &more,
+        NOON + 3 * DAY,
+        RefreshOptions {
+            force: false,
+            save: false,
+        },
+    );
+    assert!(!preview.loaded);
+    assert_eq!(preview.today.day, TODAY + 3);
+    assert!(
+        Today::read(&state).unwrap() == third.today,
+        "a preview is not saved"
+    );
+
+    // The next day: new mixes, with yesterday's remembered.
+    let next = go(&more, NOON + DAY, RefreshOptions::default());
+    assert!(!next.loaded);
+    assert_eq!(next.today.day, TODAY + 1);
+    assert!(!next.today.recent.is_empty());
+    assert!(Today::read(&state).unwrap() == next.today);
+
+    // Forcing rebuilds even when nothing changed, and gives the same mixes.
+    let forced = go(
+        &more,
+        NOON + DAY + 60,
+        RefreshOptions {
+            force: true,
+            save: true,
+        },
+    );
+    assert!(!forced.loaded);
+    assert!(forced.today.mixes == next.today.mixes);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_damaged_saved_file_is_reported_and_replaced() {
+    let (index, events) = setup();
+    let dir = scratch("damaged");
+    let state = dir.join("today.tsv");
+    std::fs::write(&state, "not a mixes file\n").unwrap();
+    let got = refresh(
+        &index,
+        &events,
+        Some(&state),
+        NOON,
+        0,
+        &Params::default(),
+        RefreshOptions::default(),
+    )
+    .unwrap();
+    assert!(!got.loaded);
+    assert!(got.warning.unwrap().contains("ignoring the saved mixes"));
+    assert!(Today::read(&state).unwrap() == got.today);
+
+    // With nowhere to save, it still builds.
+    let unsaved = refresh(
+        &index,
+        &events,
+        None,
+        NOON,
+        0,
+        &Params::default(),
+        RefreshOptions::default(),
+    )
+    .unwrap();
+    assert!(unsaved.today.mixes == got.today.mixes);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_catalogue_shows_the_mixes_with_a_reason_for_every_track() {
+    let (index, _, today) = first_build();
+    let shown = catalog(&index, Some(&today), NOON, 0);
+    assert_eq!(shown.artists().len(), 48);
+    assert_eq!(shown.tracks().len(), index.tracks.len());
+    assert_eq!(shown.mixes().len(), today.mixes.len());
+    let mut seen = HashSet::new();
+    for (mix, saved) in shown.mixes().iter().zip(&today.mixes) {
+        assert_eq!(mix.title, saved.title);
+        assert_eq!(mix.tracks.len(), saved.picks.len());
+        assert_eq!(mix.reasons.len(), mix.tracks.len());
+        for reason in &mix.reasons {
+            assert!(!reason.is_empty());
+            assert!(
+                reason.chars().count() <= 30,
+                "too long for the header: {reason}"
+            );
+            seen.insert(reason.split(' ').next().unwrap().to_string());
+        }
+    }
+    // Familiar, rediscovered and new picks are all explained.
+    for start in ["On", "Not", "New"] {
+        assert!(
+            seen.contains(start),
+            "no reason starting with {start:?}: {seen:?}"
+        );
+    }
+}

@@ -19,8 +19,8 @@ use dacos_rec::mix::Pool;
 use dacos_rec::reward::classify_all;
 use dacos_rec::rng::{self, Rng};
 use dacos_rec::{
-    ClusterState, DailyParams, Library, MetadataSimilarity, Mix, Outcome, ScoreParams, Scores,
-    Similarity, TrackId, build_daily,
+    BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, DailyParams, Library,
+    MetadataSimilarity, Mix, Outcome, ScoreParams, Scores, Similarity, TrackId, build_daily,
 };
 
 const DAY: u32 = 86_400;
@@ -257,7 +257,9 @@ pub fn replay(lib: &Library, events: &[Event], options: &ReplayOptions) -> Resul
         ));
     }
 
-    let sim = MetadataSimilarity::new(lib);
+    // Diversity is always measured on tags alone, so the figure means the
+    // same whatever the mixes were built with.
+    let tag_sim = MetadataSimilarity::new(lib);
     let reward = &options.score.reward;
     let before = |time: u32| events.partition_point(|e| e.time < time);
     let visible: Vec<usize> = (0..lib.len()).collect();
@@ -311,6 +313,14 @@ pub fn replay(lib: &Library, events: &[Event], options: &ReplayOptions) -> Resul
             .iter()
             .map(|(slot, mixes)| (*slot, mixes.iter().flatten().copied().collect()))
             .collect();
+        // Co-play is fitted on the past only, like the scores.
+        let coplay = CoPlay::compute(
+            lib,
+            &scores,
+            events[..train_end].iter().copied(),
+            &CoPlayParams::default(),
+        );
+        let sim = BlendedSimilarity::new(lib, &coplay);
         let daily = build_daily(
             lib,
             &scores,
@@ -441,7 +451,7 @@ pub fn replay(lib: &Library, events: &[Event], options: &ReplayOptions) -> Resul
             for (i, &a) in ixs.iter().enumerate() {
                 ever_recommended[a] = true;
                 for &b in &ixs[i + 1..] {
-                    distance += 1.0 - f64::from(sim.track(a, b));
+                    distance += 1.0 - f64::from(tag_sim.track(a, b));
                     pairs += 1;
                 }
             }

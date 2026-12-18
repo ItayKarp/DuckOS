@@ -1,9 +1,12 @@
 //! How alike two tracks or two albums are, on a 0..=1 scale.
 //!
-//! v0 has no audio analysis, so similarity comes from tags alone. v1 adds a
-//! second implementation backed by the 64-d int8 vectors the Mac companion
-//! writes; clustering and mix building only see the [`Similarity`] trait.
+//! v0 has no audio analysis, so similarity comes from tags
+//! ([`MetadataSimilarity`]) and from which artists are played together
+//! ([`BlendedSimilarity`], which adds [`CoPlay`] to the tags). v1 adds an
+//! implementation backed by the 64-d int8 vectors the Mac companion writes;
+//! clustering and mix building only see the [`Similarity`] trait.
 
+use crate::coplay::CoPlay;
 use crate::library::{Album, GenreId, Library};
 
 pub trait Similarity {
@@ -100,6 +103,92 @@ impl Similarity for MetadataSimilarity<'_> {
     }
 }
 
+/// Tags and co-play together (docs/recommendation-engine.md §2.4 and §4.1).
+///
+/// **Albums** are compared on every kind of evidence there is for the pair,
+/// and the weights of the kinds that are missing drop out:
+///
+/// | Evidence | Weight | There when |
+/// |---|---|---|
+/// | Same artist | 0.3 | always |
+/// | Genre tags (cosine) | 0.6 | both albums are tagged |
+/// | Release years | 0.1 | both have a year |
+/// | Played together | 0.4 × confidence | different artists, both heard in enough sessions |
+///
+/// So in a library without tags two albums by different artists are as alike
+/// as their artists are played together, and two albums by one artist are
+/// fully alike; in a tagged library co-play refines what the genres say.
+///
+/// **Tracks** by different artists get the tag score plus up to 0.4 for
+/// co-play, which keeps them below two tracks by one artist (0.8).
+#[derive(Debug, Clone)]
+pub struct BlendedSimilarity<'a> {
+    lib: &'a Library,
+    pub meta: MetadataSimilarity<'a>,
+    coplay: &'a CoPlay,
+    /// Weight of co-play between albums, at full confidence.
+    pub album_coplay: f32,
+    /// Most that co-play adds between two tracks.
+    pub track_coplay: f32,
+}
+
+impl<'a> BlendedSimilarity<'a> {
+    pub fn new(lib: &'a Library, coplay: &'a CoPlay) -> Self {
+        BlendedSimilarity {
+            lib,
+            meta: MetadataSimilarity::new(lib),
+            coplay,
+            album_coplay: 0.4,
+            track_coplay: 0.4,
+        }
+    }
+}
+
+impl Similarity for BlendedSimilarity<'_> {
+    fn track(&self, a: usize, b: usize) -> f32 {
+        let tags = self.meta.track(a, b);
+        let (artist_a, artist_b) = (self.lib.artist_of(a), self.lib.artist_of(b));
+        if artist_a == artist_b {
+            return tags;
+        }
+        match self.coplay.artists(artist_a, artist_b) {
+            Some((together, confidence)) => {
+                // Stays just under two tracks by one artist.
+                (tags + self.track_coplay * confidence * together).min(self.meta.same_artist - 0.01)
+            }
+            None => tags,
+        }
+    }
+
+    fn album(&self, a: usize, b: usize) -> f32 {
+        if a == b {
+            return 1.0;
+        }
+        let m = &self.meta;
+        let (x, y) = (&self.lib.albums()[a], &self.lib.albums()[b]);
+        let same_artist = x.artist_ix == y.artist_ix;
+        let mut weight = m.album_artist;
+        let mut sum = if same_artist { m.album_artist } else { 0.0 };
+        if !x.genres.is_empty() && !y.genres.is_empty() {
+            weight += m.album_genre;
+            sum += m.album_genre * sparse_cosine(&x.genres, &y.genres);
+        }
+        if x.year != 0 && y.year != 0 {
+            weight += m.album_era;
+            sum += m.album_era * era_closeness(x, y, m.era_span_years);
+        }
+        if !same_artist
+            && let Some((together, confidence)) = self
+                .coplay
+                .artists(x.artist_ix as usize, y.artist_ix as usize)
+        {
+            weight += self.album_coplay * confidence;
+            sum += self.album_coplay * confidence * together;
+        }
+        if weight > 0.0 { sum / weight } else { 0.0 }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,5 +246,157 @@ mod tests {
         assert!(other_genre_same_era > unrelated);
         assert!((0.0..=1.0).contains(&same_artist_same_genre));
         assert_eq!(s.album(a20, a10), s.album(a10, a20), "symmetric");
+    }
+
+    mod blended {
+        use super::*;
+        use crate::coplay::CoPlayParams;
+        use crate::scores::{ScoreParams, Scores};
+        use dacos_events::{Event, Kind};
+
+        const NOW: u32 = 1_800_000_000;
+
+        /// Six artists, two albums each (album = artist × 2 + 0..2), five
+        /// tracks an album. `tags(artist)` gives the genre and year.
+        fn lib(tags: impl Fn(u32) -> (u16, u16)) -> Library {
+            Library::new(
+                (0..60u32)
+                    .map(|i| {
+                        let artist = i / 10;
+                        let (genre, year) = tags(artist);
+                        track(i + 1, artist, i / 5, [genre, 0, 0], year)
+                    })
+                    .collect(),
+            )
+        }
+
+        /// Twenty days: artists 0, 1, 2 in the morning, artists 3 and 4 in the
+        /// evening. Artist 5 is never played.
+        fn listening() -> Vec<Event> {
+            let mut events = Vec::new();
+            for day in (1..=20u32).rev() {
+                let morning = NOW - day * 86_400;
+                for (k, artist) in [0u32, 1, 2, 0, 1, 2].into_iter().enumerate() {
+                    let id = artist * 10 + 1 + (day + k as u32) % 10;
+                    events.push(Event::play(
+                        id,
+                        morning + k as u32 * 210,
+                        200,
+                        200,
+                        Kind::Finished,
+                    ));
+                }
+                for (k, artist) in [3u32, 4, 3, 4].into_iter().enumerate() {
+                    let id = artist * 10 + 1 + (day + k as u32) % 10;
+                    let time = morning + 36_000 + k as u32 * 210;
+                    events.push(Event::play(id, time, 200, 200, Kind::Finished));
+                }
+            }
+            events
+        }
+
+        fn coplay(l: &Library) -> CoPlay {
+            let events = listening();
+            let scores = Scores::compute(l, events.iter().copied(), NOW, &ScoreParams::default());
+            CoPlay::compute(l, &scores, events, &CoPlayParams::default())
+        }
+
+        /// The first album and the first track of an artist.
+        fn album(artist: usize) -> usize {
+            artist * 2
+        }
+        fn first(artist: usize) -> usize {
+            artist * 10
+        }
+
+        #[test]
+        fn without_tags_albums_are_as_alike_as_their_artists_are_played_together() {
+            let l = lib(|_| (0, 0));
+            let (c, plain) = (coplay(&l), MetadataSimilarity::new(&l));
+            let s = BlendedSimilarity::new(&l, &c);
+
+            assert_eq!(
+                plain.album(album(0), album(1)),
+                0.0,
+                "tags alone see nothing"
+            );
+            let together = s.album(album(0), album(1));
+            assert!(together > 0.15, "{together}");
+            assert_eq!(
+                s.album(album(0), album(3)),
+                0.0,
+                "never in the same sitting"
+            );
+            assert_eq!(
+                s.album(album(0), album(5)),
+                0.0,
+                "never played: nothing known"
+            );
+            assert_eq!(
+                s.album(album(0), album(0) + 1),
+                1.0,
+                "two albums by one artist"
+            );
+            assert_eq!(s.album(album(1), album(0)), together, "symmetric");
+            assert!(s.album(album(3), album(4)) > 0.15);
+
+            // Tracks follow: a co-played artist's track is closer than a stranger's,
+            // and never as close as the artist's own.
+            let near = s.track(first(0), first(1));
+            assert!(
+                near > 0.1 && near < s.track(first(0), first(0) + 5),
+                "{near}"
+            );
+            assert_eq!(s.track(first(0), first(3)), 0.0);
+            assert_eq!(
+                s.track(first(0), first(0) + 5),
+                0.8,
+                "same artist, other album"
+            );
+            assert_eq!(s.track(first(0), first(0) + 1), 1.0, "same album");
+        }
+
+        #[test]
+        fn with_tags_co_play_refines_what_the_genres_say() {
+            // Artists 0–3 share a genre and an era; 4 and 5 have another.
+            let l = lib(|artist| if artist < 4 { (7, 1990) } else { (9, 1990) });
+            let c = coplay(&l);
+            let s = BlendedSimilarity::new(&l, &c);
+
+            let same_genre_together = s.album(album(0), album(1));
+            let same_genre_apart = s.album(album(0), album(3));
+            let other_genre_together = s.album(album(3), album(4));
+            let other_genre_unknown = s.album(album(0), album(5));
+            assert!(same_genre_together > same_genre_apart);
+            assert!(
+                same_genre_apart > other_genre_together,
+                "genre still counts for more"
+            );
+            assert!(other_genre_together > other_genre_unknown);
+            for value in [same_genre_together, same_genre_apart, other_genre_together] {
+                assert!((0.0..=1.0).contains(&value));
+            }
+        }
+
+        #[test]
+        fn with_no_listening_it_is_the_tag_similarity_rescaled() {
+            let l = super::lib();
+            let none = CoPlay::none(&l);
+            let (s, plain) = (
+                BlendedSimilarity::new(&l, &none),
+                MetadataSimilarity::new(&l),
+            );
+            // Every album there has genres and a year, so nothing drops out.
+            for a in 0..l.albums().len() {
+                for b in 0..l.albums().len() {
+                    assert!((s.album(a, b) - plain.album(a, b)).abs() < 1e-6);
+                }
+            }
+            for a in 0..l.len() {
+                for b in 0..l.len() {
+                    assert_eq!(s.track(a, b), plain.track(a, b));
+                }
+            }
+        }
     }
 }

@@ -1,15 +1,19 @@
-//! The DACOS recommender, v0: tags and listening history only.
+//! The DACOS recommender, v0: tags and listening history only (no audio analysis).
 //!
 //! Pure Rust with no OS dependencies beyond `std`, so the identical code runs
 //! on the player and in the Mac replay harness. The design, with the reasons
 //! behind every rule, is in `docs/recommendation-engine.md`.
 //!
-//! The daily job is three steps:
+//! The daily job:
 //!
 //! ```text
 //! event log ──► Scores::compute ──► build_daily ──► mixes + cluster state
-//!               (activation,        (album clusters,
-//!                valuation)          three-pool mixes)
+//!     │         (activation,        (album clusters,
+//!     │          valuation)          three-pool mixes)
+//!     │                                  ▲
+//!     └───────► CoPlay::compute ──► BlendedSimilarity
+//!               (which artists are   (tags + co-play;
+//!                played together)     MetadataSimilarity is tags alone)
 //! ```
 //!
 //! ```
@@ -46,10 +50,11 @@
 //!
 //! Not in v0 (see the roadmap in the design doc): audio similarity and
 //! style-based mix names, calibration on sub-styles, tempo/energy/key
-//! sequencing, co-play, the per-track weekly exposure cap, the "listening
-//! days" fallback for an untrusted clock, and discovery.
+//! sequencing, track-level co-play, the per-track weekly exposure cap, the
+//! "listening days" fallback for an untrusted clock, and discovery.
 
 pub mod cluster;
+pub mod coplay;
 pub mod daily;
 pub mod library;
 pub mod mix;
@@ -59,9 +64,10 @@ pub mod scores;
 pub mod similarity;
 
 pub use cluster::{ClusterParams, ClusterState, Slot};
+pub use coplay::{CoPlay, CoPlayParams};
 pub use daily::{Daily, DailyParams, build_daily};
 pub use library::{Album, AlbumId, ArtistId, GenreId, Library, Track, TrackId};
 pub use mix::{Mix, MixParams, Pick, Pool, Reason};
 pub use reward::{Outcome, Reward, RewardParams};
 pub use scores::{ScoreParams, Scores, TrackScore};
-pub use similarity::{MetadataSimilarity, Similarity};
+pub use similarity::{BlendedSimilarity, MetadataSimilarity, Similarity};

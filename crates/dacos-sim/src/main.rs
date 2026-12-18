@@ -17,14 +17,25 @@
 //! | Esc            | Quit                                       |
 //!
 //! The mouse is the touchscreen.
+//!
+//! What it shows is real recommender output. With no arguments that is the
+//! invented library and listener from `dacos-daily`, run through the daily
+//! job. With `--library` (and `--events`) it is your own library index and
+//! event log, and today's mixes are saved beside the library so they stay the
+//! same until tomorrow, as they will on the player.
 
 use std::fs::File;
 use std::io::BufWriter;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use dacos_daily::date::{DAY, format_day, parse_date};
+use dacos_daily::{Params, RefreshOptions, demo, local_day, refresh};
+use dacos_events::{Event, Reader};
+use dacos_library::LibIndex;
 use dacos_ui::{HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
-use dacos_ui_model::{App, Button, FakePlayer, PressDetector, catalog};
+use dacos_ui_model::{App, Button, Catalog, FakePlayer, PressDetector};
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 const KEYS: [(Key, Button); 9] = [
@@ -46,6 +57,16 @@ struct Options {
     true_pixels: bool,
     /// Quit after this many milliseconds (for automated smoke tests).
     exit_after_ms: Option<u64>,
+    /// A library index to show instead of the invented one.
+    library: Option<PathBuf>,
+    /// Event logs to build the mixes from.
+    events: Vec<PathBuf>,
+    /// Where today's mixes are kept. Defaults to `today.tsv` beside the library.
+    state: Option<PathBuf>,
+    /// Show the mixes of this local day instead of today's, without saving.
+    date: Option<u32>,
+    /// Build the mixes again even if the saved ones are today's.
+    rebuild: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -53,6 +74,11 @@ fn parse_args() -> Result<Options, String> {
         scale: Scale::X2,
         true_pixels: false,
         exit_after_ms: None,
+        library: None,
+        events: Vec::new(),
+        state: None,
+        date: None,
+        rebuild: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -77,8 +103,39 @@ fn parse_args() -> Result<Options, String> {
                         .map_err(|_| format!("not a number: {value}"))?,
                 );
             }
+            "--library" => {
+                options.library = Some(args.next().ok_or("--library needs a file")?.into());
+            }
+            "--events" => {
+                options
+                    .events
+                    .push(args.next().ok_or("--events needs a file")?.into());
+            }
+            "--state" => {
+                options.state = Some(args.next().ok_or("--state needs a file")?.into());
+            }
+            "--date" => {
+                let value = args.next().ok_or("--date needs a date")?;
+                options.date =
+                    Some(parse_date(&value).ok_or(format!("not a date (YYYY-MM-DD): {value}"))?);
+            }
+            "--rebuild" => options.rebuild = true,
             "-h" | "--help" => {
-                println!("usage: dacos-sim [--scale true|1|2|4]\n");
+                println!("usage: dacos-sim [--library <library.tsv> [--events <events.log>]...]");
+                println!("                 [--date YYYY-MM-DD] [--rebuild] [--scale true|1|2|4]\n");
+                println!("  With no --library, an invented library and listener are shown.\n");
+                println!("  --library FILE  A library index made by dacos-sync (scan or");
+                println!("                  library-from-history).");
+                println!(
+                    "  --events FILE   An event log made by dacos-sync import. May be repeated."
+                );
+                println!("                  Without one you get Library Mixes.");
+                println!("  --state FILE    Where today's mixes are kept between runs");
+                println!("                  (default: today.tsv beside the library).");
+                println!(
+                    "  --date DATE     Show that day's mixes instead of today's. Nothing is saved."
+                );
+                println!("  --rebuild       Build today's mixes again even if they are saved.\n");
                 println!(
                     "  --scale true    One device pixel per screen pixel on a Retina display."
                 );
@@ -104,7 +161,105 @@ fn parse_args() -> Result<Options, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
+    if options.library.is_none() && (!options.events.is_empty() || options.state.is_some()) {
+        return Err("--events and --state need --library".to_string());
+    }
     Ok(options)
+}
+
+/// Seconds the local time zone is ahead of UTC at `unix_seconds`.
+fn utc_offset_s(unix_seconds: u32) -> i32 {
+    // SAFETY: `localtime_r` is given valid pointers to locals, and `tm` is
+    // fully written before it is read.
+    unsafe {
+        let time = libc::time_t::from(unix_seconds);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i32
+    }
+}
+
+/// The music and mixes to show, and a few lines saying where they came from.
+fn load(options: &Options) -> Result<Catalog, String> {
+    let mut now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32);
+    let mut offset = utc_offset_s(now);
+    if let Some(day) = options.date {
+        // Noon of that day, local time.
+        now = (i64::from(day) * i64::from(DAY) + 12 * 3600 - i64::from(offset)).max(0) as u32;
+        offset = utc_offset_s(now);
+    }
+
+    let (index, events, state) = match &options.library {
+        None => {
+            let index = demo::library();
+            let events = demo::history(&index, now);
+            println!("library  invented, {} tracks", index.tracks.len());
+            println!("history  invented listener, {} plays", events.len());
+            (index, events, None)
+        }
+        Some(path) => {
+            let index = LibIndex::read(path)?;
+            println!("library  {}, {} tracks", path.display(), index.tracks.len());
+            let mut events: Vec<Event> = Vec::new();
+            for log in &options.events {
+                let context = |e: std::io::Error| format!("{}: {e}", log.display());
+                for event in Reader::open(log).map_err(context)? {
+                    events.push(event.map_err(context)?);
+                }
+            }
+            match options.events.as_slice() {
+                [] => println!("history  none given: these are Library Mixes"),
+                logs => println!(
+                    "history  {} event log(s), {} records",
+                    logs.len(),
+                    events.len()
+                ),
+            }
+            let state = options
+                .state
+                .clone()
+                .unwrap_or_else(|| path.with_file_name("today.tsv"));
+            (index, events, Some(state))
+        }
+    };
+
+    let refresh_options = RefreshOptions {
+        force: options.rebuild,
+        save: options.date.is_none(),
+    };
+    let got = refresh(
+        &index,
+        &events,
+        state.as_deref(),
+        now,
+        offset,
+        &Params::default(),
+        refresh_options,
+    )?;
+    if let Some(warning) = &got.warning {
+        eprintln!("dacos-sim: {warning}");
+    }
+    let day = format_day(local_day(now, offset));
+    let how = match (&state, got.loaded, refresh_options.save) {
+        (Some(path), true, _) => format!("loaded from {}", path.display()),
+        (Some(path), false, true) => format!("built now, saved to {}", path.display()),
+        (Some(_), false, false) => "built for a look at another day, not saved".to_string(),
+        (None, ..) => "built now, not saved".to_string(),
+    };
+    let kind = if got.today.cold {
+        "Library Mixes"
+    } else {
+        "mixes"
+    };
+    println!("{kind} for {day}  {how}");
+    for mix in &got.today.mixes {
+        println!("  {:<28} {} tracks", mix.title, mix.picks.len());
+    }
+    Ok(dacos_daily::catalog(&index, Some(&got.today), now, offset))
 }
 
 /// Local wall-clock time as `H:MM`.
@@ -143,7 +298,7 @@ fn save_screenshot(ui: &Ui, number: u32) -> std::io::Result<String> {
 }
 
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::new(catalog::demo(), Box::new(FakePlayer::new()));
+    let app = App::new(load(&options)?, Box::new(FakePlayer::new()));
     let mut ui = Ui::new(app)?;
     ui.set_status(&local_clock(), 82);
 

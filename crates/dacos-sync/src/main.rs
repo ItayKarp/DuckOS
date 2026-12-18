@@ -2,13 +2,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use dacos_daily::date::parse_date;
+use dacos_daily::{Params, RefreshOptions, demo, refresh};
 use dacos_events::{Event, Reader, Writer};
 use dacos_library::{ScanOptions, scan};
 use dacos_rec::RewardParams;
 use dacos_sync::history::{self, Play, Source};
 use dacos_sync::import::{ImportOptions, ImportReport, import, library_from_plays};
 use dacos_sync::libindex::LibIndex;
+use dacos_sync::mixes;
 use dacos_sync::replay::{ReplayOptions, replay};
 use dacos_sync::report::summarize;
 use dacos_sync::timeutil::format_date;
@@ -37,6 +41,13 @@ USAGE
   dacos-sync report --events <events.log>...
       Skip rates and listening time from an event log.
 
+  dacos-sync mixes [--library <library.tsv> [--events <events.log>...]]
+                   [--state <today.tsv>] [--date YYYY-MM-DD] [--utc-offset <hours>]
+      Print today's mixes with the reason for every track. With --state the
+      mixes are kept in that file until tomorrow (the simulator reads the same
+      file); --force builds them again. --date shows another day and saves
+      nothing. With no --library, an invented library and listener are used.
+
 HISTORY SOURCES (each takes a file or a folder, and may be repeated)
   --spotify <path>        Extended streaming history (Streaming_History_Audio_*.json)
   --listenbrainz <path>   ListenBrainz export (.jsonl or .json)
@@ -62,6 +73,8 @@ struct Args {
     ghosts: Option<PathBuf>,
     events: Vec<PathBuf>,
     json: Option<PathBuf>,
+    state: Option<PathBuf>,
+    date: Option<String>,
     utc_offset_hours: f32,
     weeks: Option<usize>,
     step_days: Option<u32>,
@@ -96,6 +109,8 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--ghosts" => args.ghosts = Some(value("a file")?.into()),
             "--events" => args.events.push(value("a file")?.into()),
             "--json" => args.json = Some(value("a file")?.into()),
+            "--state" => args.state = Some(value("a file")?.into()),
+            "--date" => args.date = Some(value("a date")?),
             "--utc-offset" => args.utc_offset_hours = number(value("hours")?)?,
             "--weeks" => args.weeks = Some(number(value("a number")?)? as usize),
             "--step-days" => args.step_days = Some(number(value("a number")?)? as u32),
@@ -407,6 +422,58 @@ fn run_report(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn run_mixes(args: &Args) -> Result<(), String> {
+    let offset = (args.utc_offset_hours * 3600.0) as i32;
+    let mut now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32);
+    if let Some(date) = &args.date {
+        let day = parse_date(date).ok_or(format!("`{date}` is not a date (YYYY-MM-DD)"))?;
+        // Noon of that day, local time.
+        now = (i64::from(day) * 86_400 + 12 * 3600 - i64::from(offset)).max(0) as u32;
+    }
+    let (index, events) = match &args.library {
+        Some(path) => {
+            let events = if args.events.is_empty() {
+                Vec::new()
+            } else {
+                read_events(&args.events)?
+            };
+            (LibIndex::read(path)?, events)
+        }
+        None if args.events.is_empty() && args.state.is_none() => {
+            let index = demo::library();
+            let events = demo::history(&index, now);
+            println!("(No --library given: an invented library and listener.)\n");
+            (index, events)
+        }
+        None => return Err("--events and --state need --library".to_string()),
+    };
+    let options = RefreshOptions {
+        force: args.force,
+        save: args.date.is_none(),
+    };
+    let got = refresh(
+        &index,
+        &events,
+        args.state.as_deref(),
+        now,
+        offset,
+        &Params::default(),
+        options,
+    )?;
+    if let Some(warning) = &got.warning {
+        eprintln!("dacos-sync: {warning}");
+    }
+    let how = match (&args.state, got.loaded, options.save) {
+        (Some(path), true, _) => format!("loaded from {}", path.display()),
+        (Some(path), false, true) => format!("built now, saved to {}", path.display()),
+        _ => "built now, not saved".to_string(),
+    };
+    print!("{}", mixes::to_text(&index, &got.today, &how, now, offset));
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let mut raw = std::env::args().skip(1);
     let command = raw.next().unwrap_or_default();
@@ -431,6 +498,7 @@ fn main() -> ExitCode {
         "import" => run_import(&args),
         "replay" => run_replay(&args),
         "report" => run_report(&args),
+        "mixes" => run_mixes(&args),
         other => {
             eprintln!(
                 "dacos-sync: unknown command `{other}`\n\nRun `dacos-sync --help` for usage."

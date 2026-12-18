@@ -142,6 +142,8 @@ One multi-call binary whose applets share text pages (four separately linked Rus
 | `dacos rec` | Seconds, daily | Activation/valuation, clustering, mix building, weekly discover pick | `nice 19` | Yesterday's mixes stay; retried later |
 | `dacos init` | PID 1, from stage 5 | Mount, load vendor modules, start and supervise, ordered shutdown | Normal | — |
 
+**The daily job is already built** as a library (`dacos-daily`, tested on the Mac): library index, event log and the last saved result in; today's named mixes out, saved as `today.tsv` so they stay the same until 04:00 tomorrow. `dacos rec` will be a thin wrapper around it. See [recommendation-engine.md §4.4](recommendation-engine.md#44-refresh-and-feedback-during-the-day).
+
 **Why two long-lived processes.** Playback has to survive a UI crash, so audio cannot share a process with the UI. Going finer costs RAM for no benefit. The recommender is a child process so that its memory returns to the system when it exits.
 
 **Memory budget (planning figures, unmeasured)**
@@ -335,11 +337,25 @@ Apple's physical sizes do not fit: at about 200 ppi a true 44 pt target is 54 px
 
 ### 10.6 The simulator, and what the first cut does
 
-> **Implementation status (2026-12-18).** `dacos-ui-model`, `dacos-ui` and `dacos-sim` exist. The interface renders through Slint's software renderer into a 240×320 RGB565 buffer on the Mac and is covered by 14 golden images. Nothing has run on the device: build, speed and memory on MIPS are still spike S5.
+> **Implementation status (2026-12-18).** `dacos-ui-model`, `dacos-ui`, `dacos-daily` and `dacos-sim` exist. The interface renders through Slint's software renderer into a 240×320 RGB565 buffer on the Mac and is covered by 14 golden images. What it shows is the recommender's real output. Nothing has run on the device: build, speed and memory on MIPS are still spike S5.
 
 ```bash
+# An invented library and listener, run through the real daily job
 cargo run --release -p dacos-sim
+
+# Your own library index and event log (made by dacos-sync)
+cargo run --release -p dacos-sim -- --library data/library.tsv --events data/history.log
 ```
+
+| Option | Effect |
+|---|---|
+| `--library FILE` | A library index from `dacos-sync scan` or `library-from-history`. Without it, the invented library and listener are shown and nothing is saved. |
+| `--events FILE` | An event log from `dacos-sync import`. May be repeated. Without one you get Library Mixes. |
+| `--state FILE` | Where today's mixes are kept between runs. Default: `today.tsv` beside the library. |
+| `--date YYYY-MM-DD` | Show that day's mixes instead of today's. Nothing is saved. |
+| `--rebuild` | Build today's mixes again even though they are saved. |
+
+Today's mixes are reused until 04:00 tomorrow, or until the library or the event log changes, exactly as the player will keep them. On start the simulator prints where its data came from, whether the mixes were built or loaded, and each mix's name and length.
 
 | Key | Device button |
 |---|---|
@@ -353,10 +369,12 @@ cargo run --release -p dacos-sim
 `--scale 1|2|4` sets the window size; the frame is always the panel's exact pixels, enlarged without smoothing (checked by capturing the window). Enlarged, it looks blockier and softer than the real panel will: the panel shows the same pixels at about 200 per inch. `--scale true` shows one device pixel per screen pixel on a Retina display, which is the closest view of the real sharpness, at about 80% of life size.
 
 **How it is put together**
-- `dacos-ui-model` holds everything that is not drawing: the drill-down stack, the button mapping, press detection (short / long / repeat), an invented demo catalogue and a fake player that advances a clock.
-- `dacos-ui` owns the Slint screens and an off-screen Slint window. Time only moves when the host calls `advance(ms)`, so tests are exact. Pushes and pops go through the slide compositor; the status bar stays still while screens move.
+- `dacos-ui-model` holds everything that is not drawing: the drill-down stack, the button mapping, press detection (short / long / repeat), the catalogue type (with a small invented one for tests) and a fake player that advances a clock.
+- `dacos-daily` runs the daily job and builds the catalogue the screens list from a library index and the day's mixes, including the short reason shown for each pick. It also holds the invented library and listener.
+- `dacos-ui` owns the Slint screens and an off-screen Slint window. Time only moves when the host calls `advance(ms)`, so tests are exact. Pushes and pops go through the slide compositor; the status bar stays still while screens move. A list gives Slint only the 48 rows around the screen and moves that window as the list scrolls, so a list of 20,000 rows costs the same to draw as one of 20. Each level's scroll position is kept while you are deeper in the stack.
 - `dacos-sim` is the host: a window, keys and mouse. The device host (framebuffer + evdev, the planned `dacos-fb`) will replace only this part.
-- **Golden images:** `cargo test -p dacos-ui --test golden` renders a scripted session and compares each frame pixel for pixel with `crates/dacos-ui/tests/golden/*.png`. `DACOS_BLESS=1` accepts new images after an intended change.
+- **Golden images:** `cargo test -p dacos-ui --test golden` renders a scripted session and compares each frame pixel for pixel with `crates/dacos-ui/tests/golden/*.png`. `DACOS_BLESS=1` accepts new images after an intended change. They use the small fixed catalogue, so tuning the recommender never changes them.
+- **Real mixes on screen:** `cargo test -p dacos-sim --test real_mixes` drives the rendered interface over the invented listener's mixes and checks it through the view model (mix names on Home, picks in order, the reason on Now Playing, taps deep in a long list). It writes its frames to `target/tmp/real-mixes-*.png` for a person to look at.
 
 **Where the first cut differs from the plan above**
 
@@ -368,7 +386,8 @@ cargo run --release -p dacos-sim
 | Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
 | Swipe-back gesture | Not built | Back is the chevron, or a long press on Play. |
 | Blurred album-art background, real artwork | A darkened gradient of the album's placeholder colour | No image pipeline yet. |
-| Lists of any length | Every row is instantiated | Fine for the demo's ~350 tracks; a real library needs a windowed model. |
+| Lists of any length | Done in the renderer: 48 rows at a time (measured: 0.3 ms per focus step on a 20,000-row list on the Mac, against 38 ms with every row instantiated) | The view model still builds every row of a page when it opens. Fine on the Mac; on the player the rows must be paged from the database. |
+| "Why this track?" as its own sheet | The reason replaces the queue position in Now Playing's header for tracks started from a mix | One line, about 24 characters. Enough for v0's reasons. |
 | Mini-player rising into a sheet, collapsing large title | Not built | The mini-player opens Now Playing with the same horizontal slide. |
 
 ### 10.7 Legal line (a risk summary, not legal advice)
@@ -443,7 +462,7 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 |---|---|---|
 | `rootfs` (45 MiB) | squashfs, read-only (XZ + stripped; Sonix gets its image to about 20 MB) | Stages 3–4: the stock system + the microSD hook. Stage 5 onward: DACOS's own system |
 | `userdata` (45 MiB) | UBIFS | `/data/config/*.toml`, a periodic **backup of the event log**, Wi-Fi/BT credentials |
-| microSD | exFAT / FAT32 | Music; `/.dacos/` with the library database, art cache, recommender sidecars, discovery pool, the live event log and the DACOS binary itself (stages 3–4) |
+| microSD | exFAT / FAT32 | Music; `/.dacos/` with the library database, art cache, recommender sidecars, today's mixes (`today.tsv`), discovery pool, the live event log and the DACOS binary itself (stages 3–4) |
 
 - **Why the event log is backed up:** it is the one dataset that cannot be regenerated.
 - **Boot (stages 3–4):** U-Boot → stock kernel → BusyBox init → stock module scripts → hook → `dacos` from the card. Fallback to the stock player if DACOS exits within 15 s.
@@ -455,7 +474,7 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 
 ## 14. Workspace layout
 
-Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), `dacos-events`, `dacos-rec`, `dacos-ui-model`, `dacos-ui`, `dacos-sim`, `dacos-library` (the library index and the folder scanner so far) and `dacos-sync` (scan, history import, replay and report so far) exist; the other crates below are planned:
+Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), `dacos-events`, `dacos-rec`, `dacos-ui-model`, `dacos-ui`, `dacos-sim`, `dacos-library` (the library index and the folder scanner so far), `dacos-daily` (the daily job, the saved mixes and the catalogue the screens list) and `dacos-sync` (scan, history import, replay, report and mixes so far) exist; the other crates below are planned:
 
 ```
 DACOS/
@@ -467,13 +486,14 @@ DACOS/
 │   ├── dacos-events/         # the 16-byte event log format: write + scan (shared by player and Mac)
 │   ├── dacos-rec/            # recommender: pure Rust, no OS dependencies (runs on player and Mac)
 │   ├── dacos-library/        # library index with stable ids, folder scanner, tag reading (SQLite browsing and art cache planned)
+│   ├── dacos-daily/          # the daily job: index + event log → today's named mixes, saved between runs; catalogue for the UI
 │   ├── dacos-ui-model/       # renderer-agnostic view models
 │   ├── dacos-ui/             # Slint screens, off-screen renderer, slide compositor, golden-image tests
 │   ├── dacos-fb/             # device host: fbdev + evdev (planned)
 │   ├── dacos-sim/            # macOS simulator at 240×320
 │   ├── dacos-net/            # wpa_supplicant control, time sync, HTTP
 │   ├── dacos-bt/             # BlueZ / BlueALSA control over D-Bus
-│   └── dacos-sync/           # Mac companion CLI: scan | library-from-history | import | replay | report (analyze, discover planned)
+│   └── dacos-sync/           # Mac companion CLI: scan | library-from-history | import | replay | report | mixes (analyze, discover planned)
 ├── os/                       # microSD hook, rootfs build, .upt packer, partition-dump scripts
 ├── docs/
 ├── reports/ · research_notes/

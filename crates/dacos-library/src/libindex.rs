@@ -245,6 +245,21 @@ impl LibIndex {
         self.tracks.iter().find(|t| t.id == id)
     }
 
+    /// The genre tags as written in the files, indexed by the genre ids that
+    /// [`to_rec`](Self::to_rec) hands out. Entry 0 is empty ("no genre").
+    /// Where one genre is spelled several ways, the first spelling wins.
+    pub fn genre_names(&self) -> Vec<String> {
+        let mut names: BTreeMap<String, &str> = BTreeMap::new();
+        for t in &self.tracks {
+            for g in &t.genres {
+                names.entry(strict(g)).or_insert(g);
+            }
+        }
+        std::iter::once(String::new())
+            .chain(names.into_values().map(str::to_string))
+            .collect()
+    }
+
     /// The recommender's view of this library.
     ///
     /// Artists, albums and genres get dense numeric ids from their normalised
@@ -297,12 +312,25 @@ impl LibIndex {
 }
 
 fn album_key(t: &LibTrack) -> (String, String) {
-    let owner = if t.album_artist.is_empty() {
-        &t.artist
-    } else {
-        &t.album_artist
-    };
-    (strict(owner), strict(&t.album))
+    t.album_key()
+}
+
+impl LibTrack {
+    /// Who the album belongs to: the album artist, or the track artist when
+    /// the file names none.
+    pub fn album_owner(&self) -> &str {
+        if self.album_artist.is_empty() {
+            &self.artist
+        } else {
+            &self.album_artist
+        }
+    }
+
+    /// What identifies this track's album: its owner and title, normalised.
+    /// Two tracks are on the same album exactly when these are equal.
+    pub fn album_key(&self) -> (String, String) {
+        (strict(self.album_owner()), strict(&self.album))
+    }
 }
 
 #[cfg(test)]
@@ -427,5 +455,18 @@ mod tests {
         );
         assert!(!a.hidden);
         assert!(b.hidden, "its file is missing");
+    }
+
+    #[test]
+    fn genre_names_line_up_with_the_ids_the_recommender_gets() {
+        let index = sample();
+        let names = index.genre_names();
+        assert_eq!(names, ["", "Art Pop", "Electronic"]);
+        let lib = index.to_rec();
+        let joga = &lib.tracks()[lib.track_ix(7).unwrap()];
+        let tags: Vec<&str> = joga.genres().map(|g| names[g as usize].as_str()).collect();
+        assert_eq!(tags, ["Electronic", "Art Pop"]);
+        assert_eq!(index.tracks[0].album_key(), index.tracks[1].album_key());
+        assert_eq!(index.tracks[0].album_owner(), "Björk");
     }
 }

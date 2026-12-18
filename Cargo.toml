@@ -8,6 +8,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+dacos-daily = { path = "crates/dacos-daily" }
 dacos-events = { path = "crates/dacos-events" }
 dacos-library = { path = "crates/dacos-library" }
 dacos-rec = { path = "crates/dacos-rec" }

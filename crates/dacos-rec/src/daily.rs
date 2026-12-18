@@ -61,7 +61,11 @@ pub fn build_daily<S: Similarity>(
             }
         }
     }
-    let units = cluster::top_units(&mass, params.cluster.max_units);
+    let units = cluster::top_units(
+        &mass,
+        |album| lib.albums()[album].artist_ix,
+        params.cluster.max_units,
+    );
     let album_sim = |a: u32, b: u32| sim.album(a as usize, b as usize);
     let album_id = |ix: u32| lib.albums()[ix as usize].id;
 
