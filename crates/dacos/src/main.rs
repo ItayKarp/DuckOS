@@ -9,8 +9,12 @@
 //! interface on the real panel, driven by a script and timed.
 
 mod fbdemo;
+mod fonttest;
 mod keys;
+mod play;
+mod run;
 mod selftest;
+mod touch;
 
 use std::process::ExitCode;
 
@@ -89,6 +93,138 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("fonttest") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let raw = match args.as_slice() {
+                [] => None,
+                [flag, path] if flag == "--raw" => Some(std::path::PathBuf::from(path)),
+                _ => {
+                    eprintln!("usage: dacos fonttest [--raw <file>]");
+                    return ExitCode::from(64);
+                }
+            };
+            match fonttest::run(raw.as_deref()) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("dacos fonttest: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("run") => {
+            let usage = || {
+                eprintln!(
+                    "usage: dacos run --music <folder> [--library <index file>] [--seconds <n>] [--volume <0-40>] [--max-volume <0-40>]"
+                );
+                ExitCode::from(64)
+            };
+            let mut music = None;
+            let mut options = run::Options {
+                music: std::path::PathBuf::new(),
+                library: None,
+                volume: play::DEFAULT_VOLUME,
+                ceiling: play::DEFAULT_CEILING,
+                seconds: 300,
+                device: "/dev/fb0".into(),
+            };
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let mut rest = args.iter();
+            while let Some(flag) = rest.next() {
+                let Some(value) = rest.next() else {
+                    return usage();
+                };
+                match flag.as_str() {
+                    "--music" => music = Some(std::path::PathBuf::from(value)),
+                    "--library" => options.library = Some(value.into()),
+                    "--device" => options.device = value.into(),
+                    "--seconds" | "--volume" | "--max-volume" => {
+                        let Ok(n) = value.parse::<u32>() else {
+                            return usage();
+                        };
+                        match flag.as_str() {
+                            "--seconds" => options.seconds = n,
+                            "--volume" => options.volume = n.min(40) as u8,
+                            _ => options.ceiling = n.min(40) as u8,
+                        }
+                    }
+                    _ => return usage(),
+                }
+            }
+            let Some(music) = music else {
+                return usage();
+            };
+            options.music = music;
+            match run::run(&options) {
+                Ok(report) => {
+                    print!("{}", report.to_text());
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("dacos run: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("play") => {
+            let usage = || {
+                eprintln!(
+                    "usage: dacos play [--volume <0-40>] [--max-volume <0-40>] [--wav <out.wav> | --check] <file>..."
+                );
+                ExitCode::from(64)
+            };
+            let mut options = play::Options {
+                files: Vec::new(),
+                volume: play::DEFAULT_VOLUME,
+                ceiling: play::DEFAULT_CEILING,
+                wav: None,
+                check: false,
+            };
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let mut rest = args.iter();
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--volume" | "--max-volume" => {
+                        let Some(level) = rest.next().and_then(|v| v.parse::<u8>().ok()) else {
+                            return usage();
+                        };
+                        if arg == "--volume" {
+                            options.volume = level;
+                        } else {
+                            options.ceiling = level;
+                        }
+                    }
+                    "--wav" => match rest.next() {
+                        Some(path) => options.wav = Some(path.into()),
+                        None => return usage(),
+                    },
+                    "--check" => options.check = true,
+                    flag if flag.starts_with("--") => return usage(),
+                    file => options.files.push(file.into()),
+                }
+            }
+            match play::run(&options) {
+                Ok(reports) => {
+                    let failed = reports
+                        .iter()
+                        .any(|r| matches!(r.end, dacos_audio::End::Failed(_)));
+                    if failed {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(message) => {
+                    eprintln!("dacos play: {message}");
+                    if message == "no files to play" {
+                        return usage();
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(name) if APPLETS.iter().any(|(n, _)| *n == name) => {
             eprintln!("dacos {name}: not implemented yet");
             ExitCode::from(2)
@@ -110,6 +246,32 @@ fn main() -> ExitCode {
             eprintln!("            --seconds <n>  how long to run (default 12; 60 with --live)");
             eprintln!(
                 "            --live         the player's own buttons drive it; hold both volume keys to end"
+            );
+            eprintln!(
+                "  {:<10}play files through the DAC; volume keys, Play pauses, skip keys, Power ends",
+                "play"
+            );
+            eprintln!("            --volume <0-40>      level to start at (default 10, quiet)");
+            eprintln!("            --max-volume <0-40>  level the keys cannot pass (default 24)");
+            eprintln!(
+                "            --wav <out.wav>      decode one file to a WAV file instead of playing"
+            );
+            eprintln!(
+                "            --check              decode without playing; print speed and a checksum"
+            );
+            eprintln!(
+                "  {:<10}the interface and the audio together on a music folder: pick a song, it plays",
+                "run"
+            );
+            eprintln!(
+                "            --music <folder>     where the music is (the card's top folder)"
+            );
+            eprintln!(
+                "            --library <file>     keep the index here instead of scanning every time"
+            );
+            eprintln!(
+                "  {:<10}draw Hebrew, Latin and Cyrillic titles off-screen and print a checksum",
+                "fonttest"
             );
             ExitCode::from(64)
         }

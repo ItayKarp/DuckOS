@@ -4,9 +4,9 @@
 |---|---|
 | **What this is** | The living record of what is built, what is not, and what is planned. The [PRD](PRD.md) says what DACOS should be; this file says where it actually stands. |
 | **Last updated** | 2026-12-19 |
-| **Code state described** | commit `d6351b5` on `main`, plus the change this update is committed with: coherent mixes and genre families; the flash plan with the firmware and backup tools; `dacos fbdemo` (the interface on the player's panel, driven by its buttons); and the first round of drawing speed |
-| **Tests** | 246 passing, 2 ignored (timing runs), 0 failing |
-| **Runs on the player?** | **As tests from the RAM disk, yes (2026-12-18); nothing is installed.** `dacos selftest` gave the same three checksums as the Mac. `dacos fbdemo` ran the interface on the real panel, and with `--live` the owner drove it for 90 seconds with the player's own six buttons: every button was read, and the picture answers a press in about 35 ms. DACOS has not read a touch or made a sound, the library shown was the invented one, and the stock player was only paused beside it. The player runs stock firmware 1.1 with one start-up script renamed for ADB; all seven flash partitions are backed up. |
+| **Code state described** | commit `f2949c3` on `main`, plus the change this update is committed with (faster lists; the audio code; `dacos run`, which joins interface, sound, buttons and touch on the owner's library; DACOS's own Hebrew font) |
+| **Tests** | 267 passing, 2 ignored (timing runs), 0 failing |
+| **Runs on the player?** | **Yes, as one program, from the RAM disk (2026-12-19); nothing is installed.** `dacos run` scanned the owner's card on the player, built the mixes, showed them on the panel and played what the owner chose, by touch and by the buttons, for five minutes: 119 touches, 15 key presses, songs played through the DAC, a press answered on screen in 23 ms on average. It ran beside the stock player, which was paused. Not there yet: Hebrew text (a third of the library shows as blanks), album art, logging of plays, seeking, the backlight. The player runs stock firmware 1.1 with one start-up script renamed for ADB; all seven flash partitions are backed up. |
 
 ---
 
@@ -51,7 +51,8 @@ This file is only useful if it is true. The rules:
 | Audio analysis (embeddings, styles) | Not started | Needed for sound-based similarity and style names. |
 | Discovery | Not started | Only the event kinds are reserved in the log format. |
 | Build for the player's processor | Done; runs on the player | Every on-device crate compiles for MIPS, and `dacos` links as a 7.5 MB hard-float MIPS32r2 executable. **Run on the owner's player 2026-12-18** (`dacos selftest` from its RAM disk, stock system running beside it): the three checksums equal the Mac's, and the home frame it drew is the Mac's pixel for pixel. |
-| Anything on the device | Not started | No backup, no audio, no framebuffer host. `dacos selftest` is ready to be the first thing run there. |
+| On the device | Started (2026-12-18 and 19) | Root ADB and a full backup; the self-test with the Mac's checksums; the interface on the real panel under the real buttons; a FLAC played through the DAC by `dacos play`. Each as a test from the RAM disk beside the paused stock player. Nothing is installed, and the pieces have not run together. |
+| Audio playback | First cut | `dacos-audio` and `dacos play`: FLAC and MP3 from the card to the DAC at the file's own rate, DAC volume with a ceiling, the volume and transport keys. One thread, no gapless, nothing logged. |
 | Bluetooth, Wi-Fi, own system image | Not started | Late stages. |
 
 **Lines of Rust:** about 18,200 across nine crates, plus 737 lines of Slint.
@@ -182,18 +183,19 @@ This file is only useful if it is true. The rules:
 | | |
 |---|---|
 | **Status** | Partial |
-| **Tests** | 8 unit, 1 golden test with 14 images |
-| **Size** | 952 lines of Rust, 737 lines of Slint; Slint 1.19 under its GPLv3 option |
+| **Tests** | 8 unit, 1 golden test with 14 images, 1 Hebrew test with 1 image |
+| **Size** | 1,120 lines of Rust, 739 lines of Slint; Slint 1.19 under its GPLv3 option |
 
 **Built**
 - Slint screens on the design scale: status bar (clock, play mark, battery), large-title Home, navigation bar with back chevron, list rows (one or two lines, art thumbnail, chevron, focus bar, pressed state, playing mark), mini player, Now Playing (art, title, artist and album, scrubber, times, transport).
 - An off-screen Slint window rendering to a 240×320 RGB565 buffer, with a clock the host drives.
 - A slide compositor: push and pop with parallax, ease-out, 320 ms, status bar held still.
 - Focus-follow scrolling; the focus bar hides on touch and returns on the first key press.
-- **Lists of any length:** the renderer is only ever given the 48 rows around the screen, and that window follows the scroll position (by buttons or by finger). Measured on the Mac with a 20,000-row list: moving the focus one row took about 38 ms before and takes about 0.3 ms now.
+- **Lists of any length:** the renderer is only ever given the 16 rows around the screen (48 until 2026-12-19), and that window follows the scroll position (by buttons or by finger). Each row keeps its own slot in what the renderer is given and says which row of the list it is, so scrolling by a row rewrites one entry, not sixteen. Measured on the Mac with a 20,000-row list: moving the focus one row took about 38 ms before and takes about 0.3 ms now.
 - **Each level's scroll position is kept** while you are deeper in the stack, so going back shows the list exactly where it was.
 - Now Playing's header shows the reason for a track started from a mix, and the queue position ("3 of 11") otherwise.
 - Inter Variable embedded (SIL OFL 1.1), all weights from one file.
+- **Hebrew letters come from DACOS itself (2026-12-19).** Noto Sans Hebrew (SIL OFL 1.1, 184 KB, all weights) is carried inside the program. Slint takes extra fonts only from a folder named by the `SLINT_FONT_PATH` setting, so at start-up `install_fonts` writes the font to `dacos-fonts` in the temporary folder (the RAM disk on the player) and points Slint at it; a setting made from outside is left alone. A test draws a Songs list of Hebrew and mixed titles and compares it with a kept image. The same six titles drawn by `dacos fonttest` on the player, which has no system fonts, came out identical to the Mac's picture pixel for pixel; without the font the same command draws a different picture with fewer lit pixels.
 - Builds for the player: on Linux the system font library is looked for at start-up rather than linked, so the cross-build needs no copy of it and a player without it still shows the embedded font (the second half read from source, not yet seen running).
 
 **Not built or different from the plan** (also in [software-architecture.md §10.6](software-architecture.md#106-the-simulator-and-what-the-first-cut-does))
@@ -203,7 +205,7 @@ This file is only useful if it is true. The rules:
 - Album art is a coloured placeholder; Now Playing has a gradient, not blurred art.
 - Icons are six simple shapes drawn in the Slint file, not an icon set.
 - Glyphs are rasterised at run time, not pre-rendered. The pre-rendered fallback does not build as things stand: Slint in that mode has no vector paths, and the six icons are paths.
-- Non-Latin text is untested (Slint's software renderer documents western scripts only).
+- Hebrew is drawn right to left with DACOS's own font, but the row is not laid out for it: Hebrew rows are left-aligned, and a title too long for the row is cut at the wrong end when it mixes Hebrew and Latin. Arabic and CJK are untested and have no font (none is in the owner's library).
 - The device host (framebuffer and evdev) does not exist.
 
 ### 2.7 `dacos-sim`: desktop simulator
@@ -237,9 +239,9 @@ A window showing the panel's exact pixels (`--scale true|1|2|4`); keyboard as th
 
 | | |
 |---|---|
-| **Status** | The four applets are stubs; `selftest` and `fbdemo` are done and have run on the player |
-| **Tests** | 6 unit |
-| **Size** | 1,431 lines; `libc` on Linux for the framebuffer and input calls |
+| **Status** | The four applets are stubs; `selftest`, `fbdemo`, `play`, `run` and `fonttest` are done and have run on the player |
+| **Tests** | 15 unit |
+| **Size** | 2,833 lines; `libc` on Linux for the framebuffer and input calls |
 
 Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). None is implemented.
 
@@ -255,6 +257,16 @@ Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). No
 **`dacos fbdemo`** is the interface on the real panel. It opens `/dev/fb0`, checks that it is 240×320 in 16-bit 5-6-5, and runs a 12-second tour on the invented library at 30 ticks a second: down and up the home list, into a mix, down its list, play a track, skip twice, back out. Each changed frame is copied to the page that is not on show and flipped to; rendering, the copy and the flip are timed separately. It reads no input, and it puts back what the screen showed. The tour itself is tested off the panel (it reaches Now Playing and comes home).
 
 **On the owner's player (2026-12-18), stock player paused:** 61 frames in 12 s; render 6.5 ms on average (slowest 39.8, the first frame of a slide); copy 0.9 ms; **page flip 16.8 ms, every time**; a whole frame 24.2 ms on average, slowest 57.5; 10 of 61 frames (16%) took longer than 33 ms. A second run of 30 s, watched by the owner: 155 frames, 24.1 ms on average, 17 (11%) over 33 ms; **smooth, and it looked right.**
+
+**`dacos fonttest`** draws a Songs list of six Hebrew, mixed and Cyrillic titles off-screen and prints the count of lit pixels and a checksum of the frame (`--raw <file>` saves it). It needs no hardware. Equal checksums on the Mac and the player mean the player draws those letters from DACOS's own fonts exactly as the Mac does: `8bd7db050b563be5` on both (2026-12-19).
+
+**`dacos run`** is the interface and the audio together on a music folder (`run.rs`, `touch.rs`). It reads or scans the library index, builds today's mixes, starts the interface with a real player behind it (`RealPlayer`, which hands the chosen queue to the audio thread and reports what is really playing), and runs it on the panel under the buttons and the touch panel.
+- **Touch** (`touch.rs`): reads the panel's multi-touch records, follows the first finger, and gives the interface down, move and up in screen pixels. The range comes from the touch driver's own settings, because the input device states the wrong one (720×1280 for a 240×320 panel). The first touch after start-up uses the last position the kernel knew.
+- **On the owner's player (2026-12-19), driven by the owner for five minutes:** the card scanned on the player in 7.0 s (199 files, none unreadable), five mixes built in about 55 ms, the same five as on the Mac. 119 touches (57 taps, 62 drags) and 15 key presses; songs chosen on screen played through the DAC, 15 track starts in all. 1,627 frames at 20.7 ms on average, 2.6% over 33 ms; **a press or a touch answered on the panel in 23.4 ms on average** (111 measured, slowest 45). Memory: 8.6 MB for the whole program. The owner's verdict on touch: it felt right.
+- **Seen in that run and an earlier one:** the owner could not find how to go back from a song with the buttons (it is a long hold of Play), which touch's back arrow now covers; Hebrew titles had no glyphs on the player (fixed the same day, see §2.6); the Power key blacks the frame but not the backlight.
+- Not built: logging of plays, seeking, a saved index and saved mixes on the card (the test kept its index on the RAM disk and built the mixes afresh).
+
+**`dacos play`** plays files through the DAC with the volume keys, Play to pause, the skip keys to change file and Power to end; `--check` decodes without playing and prints the speed and a checksum, and `--wav` writes what was decoded to a file. The audio code itself is in `dacos-audio` (§2.10).
 
 **`dacos fbdemo --live`** hands the interface to the player's own buttons (`keys.rs`). It reads key edges from the two input devices that carry them (`md-gpio-keys`, `jz adc keyboard`), takes those devices for itself while it runs so nothing else acts on the same presses, and turns edges into short, long and repeated presses with the same detector the simulator uses. The keys are looked at every 5 ms. It times each press from the kernel's stamp on the key going down to the answering frame being on the panel. Holding both volume keys ends it. Tested off the player with scripted edges.
 
@@ -290,6 +302,39 @@ The part around the recommender that every host needs: the simulator and the com
 
 ---
 
+### 2.10 `dacos-audio`: decoding and output
+
+| | |
+|---|---|
+| **Status** | First cut done; has played a file on the player |
+| **Tests** | 3 unit, 8 end-to-end (the playback loop and the playback thread, on WAV files made in the tests) |
+| **Size** | 2,091 lines with tests; `symphonia` 0.5 (FLAC, MP3, WAV); `libc` on Linux |
+
+**Built**
+- **Decoding** (`decode.rs`): a file as blocks of integer samples through `symphonia`. 16-bit sources stay 16-bit; anything wider is handed on as 24 bits in 32-bit words; lossy formats come out as 16-bit. A damaged packet is skipped.
+- **The playback loop** (`engine.rs`): plays a list of files to an `Output`, asking for key presses between blocks: volume up and down, pause, next, previous, quit. The level is written before the card is started, every time. A file that cannot be played is reported and passed over. It reports, per track, how much was played, the time spent decoding and the card's dropouts.
+- **The volume scale** (`volume.rs`): 40 steps of 1.5 dB written to the DAC as attenuation, silence at step 0, and a ceiling the keys cannot pass. Only the top step can produce the value that means full volume.
+- **The player's sound card** (`alsa.rs`, Linux only): `libasound` loaded at run time, not linked. Opens the controls, sets `DOP_EN` off, port 2, mute and volume, then opens `hw:0,0` at the file's own rate and width with the library's resampling off. Refuses at once if another program has the device. On exit it leaves the card muted-then-unmuted, routed nowhere and turned down, never at full volume.
+- **The playback thread** (`service.rs`): the same loop on a thread of its own, steered by messages (play this queue from here, pause, next, previous, louder, quieter, quit) and read through a status (what is loaded, where it is, the volume, the last fault). The card is opened on that thread the first time something is played. Previous restarts a track that is more than three seconds in. Tracks that end are queued up for whoever wants to log them.
+- **Checking tools** (`wav.rs`): an output that writes a WAV file, and one that only keeps a checksum of every sample.
+
+**Evidence**
+- Tests: every sample of a 16-bit and a 24-bit file reaches the output unchanged and in order; the keys are obeyed and the ceiling holds; a bad file is passed over and the card is not started for it; a WAV written from a decode is the source file byte for byte.
+- A real FLAC from the owner's card decodes to exactly the samples Apple's decoder gives (compared on the Mac), and to the same checksum on the player.
+- **On the owner's player (2026-12-19):** `dacos play` played 13.5 s of a 44.1 kHz 16-bit FLAC from the card at 45 dB below full volume. The owner heard it and ended it with the Power key. No dropouts; decoding took 2.0% of the processor.
+- Decode speed on the player: CD-quality FLAC 46 times as fast as it plays; a 44.1 kHz MP3 14 times.
+
+**Not built, against the design in [software-architecture.md §8](software-architecture.md#8-audio-engine-dacos-audiod)**
+- It is one thread: decode a block, write it. No read-ahead of the file, no separate output thread, no real-time priority. A slow card read would be heard.
+- No gapless joins; the card is reopened when the format changes and prepared again when it does not.
+- No play is logged. Seeking, resume, shuffle and repeat do not exist.
+- The volume changes in one jump of 1.5 dB, not a ramp, and is not remembered.
+- MP3 output differs in its last bits between the Mac and the player (rounding in the decoder); FLAC does not.
+- Not heard or measured: left and right, clicks at start and stop, 24-bit and rates above 44.1 kHz, the 3.5 mm jack, and anything bit-perfect at the jack.
+- The stock player keeps the sound device for about 30 s after its own music is paused; until then `dacos play` reports that the device is in use.
+
+---
+
 ## 3. Requirements, one by one
 
 IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None of these has been verified on the device.**
@@ -308,11 +353,11 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
-| FR-PB-1 | Bit-perfect FLAC on wired outputs | P0 | Not started | No audio engine. |
-| FR-PB-2 | ALAC, WAV, AIFF, MP3, AAC, Vorbis | P1 | Not started | |
+| FR-PB-1 | Bit-perfect FLAC on wired outputs | P0 | Partial | `dacos play` plays FLAC from the card: decoding is bit-exact (compared with Apple's decoder and between the Mac and the player), the card is opened at the file's rate and width with no conversion, and volume is set in the DAC. Heard by the owner. That what leaves the jack is bit-perfect has not been measured, and only 44.1 kHz 16-bit has been played. |
+| FR-PB-2 | ALAC, WAV, AIFF, MP3, AAC, Vorbis | P1 | Partial | MP3 and WAV decode (MP3 checked on the player by decoding, not by ear). ALAC, AIFF, AAC and Vorbis are not enabled. |
 | FR-PB-3 | Gapless; click-free rate changes | P0 | Not started | |
 | FR-PB-4 | Queue, shuffle, repeat; resume after reboot | P0 | Model only | The fake player has a queue with next, previous, seek and stop-at-end. No shuffle, repeat or resume. |
-| FR-PB-5 | Hardware volume with a cap and per-output memory | P0 | Model only | The fake player has a 0–100 volume. Nothing touches a DAC. |
+| FR-PB-5 | Hardware volume with a cap and per-output memory | P0 | Partial | Real since 2026-12-19: `dacos play` sets the DAC's own volume in 1.5 dB steps under a ceiling, from the player's volume keys. No memory of the level, no ramp, one output. The interface's fake player still has its own 0–100 volume. |
 | FR-PB-6 | Output selection as a setting | P0 | Not started | "Output" is a dead row in Settings. |
 | FR-PB-7 | Playback survives a UI crash | P0 | Not started | The two-process split exists only in the design. |
 | FR-PB-8 | Every play logged from day one | P0 | Partial | The log format and writer are done and tested. Nothing plays music, so nothing logs. |
@@ -323,11 +368,11 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
-| FR-LIB-1 | Index the microSD; incremental rescans; stable ids | P0 | Partial | Scanner with stable ids and incremental rescans is done on the Mac and has read the owner's card over USB (199 files). Not run on the player. A song stored twice keeps both ids and is listed once. |
+| FR-LIB-1 | Index the microSD; incremental rescans; stable ids | P0 | Partial | Scanner with stable ids and incremental rescans is done on the Mac and has read the owner's card over USB (199 files). Not run on the player. A song stored twice keeps both ids and is listed once. **On the player 2026-12-19:** the card was scanned by `dacos run` on the player itself: 199 files in 7.0 s, none unreadable. The index was kept on the RAM disk for the test, not on the card. |
 | FR-LIB-2 | Browse by artist, album, genre, folder; diacritics-blind prefix search | P0 | Partial | The UI browses artists, albums and songs of a real library index (or the invented one), with a compilation listed under each guest artist too. No genre or folder browsing, no search. Diacritics folding exists in `normalize`. |
 | FR-LIB-3 | Tags incl. MusicBrainz ids; art, pre-scaled | P0 | Partial | Tags, ISRC and MusicBrainz recording id are read. No album art at all. |
 | FR-LIB-4 | Favourites; hide a track or artist | P0 | Partial | The recommender obeys like and hide records. No UI action creates them. |
-| FR-LIB-5 | Non-Latin tags displayed correctly | P1 | Not started | Nothing built for it. Seen 2026-12-18 on the owner's library (66 of 199 tracks have Hebrew tags, 2 Cyrillic): in the simulator Hebrew draws right to left, but only because macOS lends a font. The embedded font has no Hebrew letters, and the player has no system fonts. Titles that mix Hebrew and Latin are cut off in the wrong place, and Hebrew rows are left-aligned. |
+| FR-LIB-5 | Non-Latin tags displayed correctly | P1 | Partial | Seen 2026-12-18 on the owner's library: 66 of 199 tracks have Hebrew tags, 2 Cyrillic. **Hebrew letters now come from a font DACOS carries (2026-12-19)**, drawn right to left; on the player, which has no system fonts, the test picture is identical to the Mac's. Cyrillic is in the main font. Still wrong: Hebrew rows are left-aligned, and a long title that mixes Hebrew and Latin is cut at the wrong end. Not yet looked at by the owner on the panel. |
 | FR-LIB-6 | USB mass-storage transfer | P0 | Not started | Device work. |
 | FR-LIB-7 | Playlists (M3U8) | P2 | Not started | |
 
@@ -335,11 +380,11 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | ID | Requirement | Pri | Status | Detail |
 |---|---|---|---|---|
-| FR-UI-1 | Home, Library, Now Playing, Queue, Discover, Settings | P0 | Partial | Home, library lists and Now Playing work. Settings is five dead rows. Queue and Discover do not exist. |
+| FR-UI-1 | Home, Library, Now Playing, Queue, Discover, Settings | P0 | Partial | Home, library lists and Now Playing work. Settings is five dead rows. Queue and Discover do not exist. **On the player 2026-12-19:** Home, the library lists and Now Playing run on the real panel with real playback behind them. |
 | FR-UI-2 | Everything usable from six buttons with a focus bar | P0 | Done (simulator) | Navigation tests drive every screen with buttons only; golden images show the focus bar. **On the player 2026-12-18:** the owner moved through lists, into a mix and Now Playing and back with the real buttons. |
 | FR-UI-3 | Pressed feedback within one frame | P0 | Partial | Keys act at once. Touch inside lists shows the pressed state after about 100 ms. On the player, a key press is answered on the panel in 34.6 ms on average: one frame, just over the 33 ms budget. |
 | FR-UI-4 | Drill-down with remembered positions; Now Playing reachable from everywhere | P0 | Partial | Each level remembers its focused row and its scroll position (tested 300 rows down a 1,400-row list). By buttons, Now Playing is reachable from Home only; by touch, from the mini player on any list. |
-| FR-UI-5 | Finger-tracked scrolling with momentum and bounce | P1 | Partial | Lists scroll by touch through Slint's flickable. No bounce. |
+| FR-UI-5 | Finger-tracked scrolling with momentum and bounce | P1 | Partial | Lists scroll by touch through Slint's flickable. No bounce. **On the player 2026-12-19:** lists scroll under a finger (62 drags in the owner's run), and the owner said touch felt right: taps hit what was aimed at. |
 | FR-UI-6 | Push/pop with swipe-back; mini player as a sheet | P1 | Partial | Push and pop slides are done. No swipe-back, no sheet. |
 | FR-UI-7 | Now Playing: rounded art over blurred art | P1 | Partial | Layout done with placeholder art and a gradient. No real art, no blur. |
 | FR-UI-8 | Design scale; dark; one accent | P0 | Done (simulator) | Implemented in `app.slint`. Needs a finger test on the device. |
@@ -412,10 +457,10 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | Priority | Done | Partial or model only | Not started | Total |
 |---|---|---|---|---|
-| P0 | 14 | 14 | 9 | 37 |
-| P1 | 3 | 3 | 16 | 22 |
+| P0 | 14 | 15 | 8 | 37 |
+| P1 | 3 | 5 | 14 | 22 |
 | P2 | 0 | 0 | 7 | 7 |
-| **All** | **17** | **17** | **32** | **66** |
+| **All** | **17** | **20** | **29** | **66** |
 
 "Done" here includes FR-SAFE-4 (holds trivially) and rows done on synthetic data or in the simulator only. The three companion commands added outside the PRD list are not counted. Recount this table from the rows above whenever a status changes.
 
@@ -447,10 +492,10 @@ From [PRD §6](PRD.md#6-non-functional-requirements). **First measurements on th
 | RAM for all of DACOS, radios off | ≤ 30 MB | Not measured |
 | Root filesystem image | ≤ 45 MiB | No image exists |
 | Play → sound | ≤ 300 ms | No audio |
-| Key or touch → feedback | ≤ 33 ms | **Measured on the player 2026-12-18: 34.6 ms on average from key down to the answering frame on the panel** (61 presses, slowest 61.2), with keys polled every 5 ms. Just over. A list step takes about 15 ms to draw and the flip 16.8 ms. Touch not measured. **After the speed changes of 2026-12-19** a list step with redraw is 12.7 ms off-screen on the player (from 15.5); press to picture has not been measured again. |
-| Full-screen redraw | ≤ 25 ms | On the panel (2026-12-18, `dacos fbdemo`): 24.2 ms on average for a changed frame, of which the page flip is a fixed 16.8 ms and the copy 0.9 ms. The slowest, the first frame of a slide, 57.5 ms. |
-| Transitions | ≥ 30 fps | On the panel: most frames fit, 10 of 61 (16%) in the scripted tour took longer than 33 ms (17 of 155, 11%, in a second run), and the owner, watching, saw it smooth. The first frame of each slide draws both screens (about 40 ms) and misses; list steps sit on the limit. The 16.8 ms flip leaves about 15 ms to render in. |
-| UI process memory | ≤ 10 MB | On the player: 7.4 MB peak for the recommender and the interface together in one process (1,411 tracks). 8.5 MB with the build for speed (2026-12-19). |
+| Key or touch → feedback | ≤ 33 ms | **Met on the player (2026-12-19): 23.4 ms on average from a key or a finger going down to the answering frame on the panel** (111 presses and touches, slowest 45.4), with real playback running. It was 34.6 ms before the speed work. |
+| Full-screen redraw | ≤ 25 ms | On the panel, in the owner's five-minute run with touch and playback (2026-12-19): 20.7 ms on average for a changed frame over 1,627 frames, of which the page flip is a fixed 16.8 ms. The slowest, the first frame of a slide, 61 ms. |
+| Transitions | ≥ 30 fps | On the panel in the owner's run (2026-12-19): 42 of 1,627 frames (2.6%) took longer than 33 ms. Those are the first frame of a slide, which draws the new screen in full. |
+| UI process memory | ≤ 10 MB | On the player: 7.4 MB peak for the recommender and the interface together in one process (1,411 tracks). 8.5 MB with the build for speed (2026-12-19). **The whole of `dacos run` (interface, library, mixes and the audio thread) held 8.6 MB on the player.** |
 | Daily mix job, 50,000 tracks | ≤ 15 s, ≤ 3 MB | Not measured at that size on the player. Measured there: 348 ms for 1,411 tracks and 3,011 plays, against 13.7 ms on the Mac, so the player is about 25 times slower. The Mac takes about 0.29 s for 50,000 tracks, which puts the player near 7 s by that ratio: an estimate, not a measurement. Heap: not measured separately. **Since 2026-12-19 (built for speed): 258 ms** for the same library on the player, about 19 times the Mac. |
 | Underruns in a 24 h soak | 0 | No audio |
 | Cold boot | No worse than stock | Not measured |
@@ -535,9 +580,9 @@ From [PRD §8.1](PRD.md#81-first-spikes).
 |---|---|---|---|
 | S1 | Identity and backup | Not started | Waiting on the owner having the device, and on the backup kit. |
 | S2 | Toolchain: hard-float MIPS hello-world, then compile-check the crates | Done for what exists | With a pinned nightly and `-Zbuild-std`, all seven on-device crates compile, generate code and link. **Run on the owner's player 2026-12-18** (`dacos selftest` from its RAM disk, stock system running beside it): the three checksums equal the Mac's, and the home frame it drew is the Mac's pixel for pixel. So floats, atomics, the allocator, threads and the C library agree on this processor for everything the self-test touches. Still unchecked on this target: `symphonia`, bundled `rusqlite`, `alsa`, `rustls`. |
-| S3 | Hardware interfaces: framebuffer, input, ALSA without the stock player | Not started | |
-| S4 | Budgets: decode CPU, dot-product speed, card read speed, log scan time | Not started | |
-| S5 | UI stack on the device: redraw time, slide frame rate, tearing, scripts, memory | Not started | The Mac half is done: Slint's software renderer works at 240×320 with a custom platform, and it builds and links for MIPS. `dacos selftest` will give the first redraw, slide and memory figures on the unit. **On the player 2026-12-18, off-screen:** the renderer produces the same frames as the Mac; start-up plus first frame 52 to 74 ms, a slide frame 2.8 ms, a list step with redraw 15.5 ms, 7.4 MB peak. Not done: the panel itself (push time, tearing), touch and keys, and text in scripts the embedded font lacks. **On the panel 2026-12-18:** a still frame seen by the owner; then `dacos fbdemo`, 12 s of the scripted interface, 24.2 ms a frame on average with a fixed 16.8 ms flip, 16% of frames late. The flip is refused while the stock system has the screen asleep, and waking it from software works. A second run of 30 s was **watched by the owner: smooth, and it looked right** (155 frames, 24.1 ms on average, 11% over 33 ms, no tearing or stutter reported). Not done: touch and keys, scripts the embedded font lacks, memory with the real shell. Status: **Partial**. **Keys (2026-12-18):** the owner drove it with the six buttons for 90 s; press to picture 34.6 ms on average. Touch still not read. |
+| S3 | Hardware interfaces: framebuffer, input, ALSA without the stock player | Partial | **Done on the owner's unit with the stock player frozen beside it:** the framebuffer with page flips (`dacos fbdemo`), the six buttons (`--live`), and, on 2026-12-19, sound: a test tone played with the stock `aplay` through ALSA device 0 after setting the mixer by hand, heard by the owner through the 4.4 mm jack, louder at each lower volume setting. **Not done:** sound from DACOS's own code (nothing in the repository opens the sound device yet), touch, anything with the stock player gone altogether, and rates above 44.1 kHz. **2026-12-19, later the same day:** sound from DACOS's own code too (`dacos play`, a FLAC from the card, heard by the owner). **Touch too (2026-12-19):** the touch panel is read and drives the interface on the player. |
+| S4 | Budgets: decode CPU, dot-product speed, card read speed, log scan time | Partial | **Decode CPU measured on the player (2026-12-19):** CD-quality FLAC decodes 46 times as fast as it plays (2% of the processor), 44.1 kHz MP3 14 times (7%). The planning estimate was low single digits for CD FLAC. Not measured: 24-bit and high-rate FLAC, dot products, card read speed, log scan time. |
+| S5 | UI stack on the device: redraw time, slide frame rate, tearing, scripts, memory | Not started | The Mac half is done: Slint's software renderer works at 240×320 with a custom platform, and it builds and links for MIPS. `dacos selftest` will give the first redraw, slide and memory figures on the unit. **On the player 2026-12-18, off-screen:** the renderer produces the same frames as the Mac; start-up plus first frame 52 to 74 ms, a slide frame 2.8 ms, a list step with redraw 15.5 ms, 7.4 MB peak. Not done: the panel itself (push time, tearing), touch and keys, and text in scripts the embedded font lacks. **On the panel 2026-12-18:** a still frame seen by the owner; then `dacos fbdemo`, 12 s of the scripted interface, 24.2 ms a frame on average with a fixed 16.8 ms flip, 16% of frames late. The flip is refused while the stock system has the screen asleep, and waking it from software works. A second run of 30 s was **watched by the owner: smooth, and it looked right** (155 frames, 24.1 ms on average, 11% over 33 ms, no tearing or stutter reported). Not done: touch and keys, scripts the embedded font lacks, memory with the real shell. Status: **Partial**. **Keys (2026-12-18):** the owner drove it with the six buttons for 90 s; press to picture 34.6 ms on average. Touch still not read. **2026-12-19, after the speed work:** the tour on the panel averages 21.4 ms a frame with 7% late; a list step is 10.2 ms off-screen. **With touch and real playback, 2026-12-19:** five minutes driven by the owner, 20.7 ms a frame, 2.6% late, 23.4 ms from press to picture. |
 | S6 | Embeddings: Discogs-EffNet through `ort`, golden test, recall test | Not started | |
 | S7 | History: import the owner's exports, match rate, replay | Partial | The tooling is built and tested on synthetic exports. Waiting on real exports. |
 | S8 | Radios: BlueZ on the 4.4 kernel; an HTTPS call from the device | Not started | |
@@ -647,7 +692,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | "Why this track?" | Done | In Now Playing's header, for tracks started from a mix. |
 | Search | Not started | |
 | Real album art pipeline | Not started | |
-| Windowed lists for large libraries | Done | The renderer holds 48 rows. The view model still builds a whole page in memory. |
+| Windowed lists for large libraries | Done | The renderer holds 16 rows and is given one new row per scroll step. The view model still builds a whole page in memory. |
 | Scroll position remembered per level | Done | |
 | Non-Latin text | Not started | |
 | Button remapping | Not started | |
@@ -668,7 +713,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Replay and report | Synthetic data | Real history |
 | Daily job, mix names, saved mixes | An invented library and listener; ten days carried through the saved file; a changed library | Real listening; a real library; the player |
 | Co-play similarity | Invented listeners whose sittings keep to a taste, with and without tags; a before-and-after replay on the synthetic tagged library (unchanged) | Real listening, where sittings are messier; a library of real size |
-| UI frames | 14 golden images, pixel for pixel; real mixes checked through the rendered interface and looked at by eye; the owner's library, Hebrew titles included, looked at by eye on the Mac | The device's panel; non-Latin text without a borrowed system font |
+| UI frames | 15 golden images, pixel for pixel, one of them a list of Hebrew titles; real mixes checked through the rendered interface and looked at by eye; the owner's library, Hebrew titles included, looked at by eye on the Mac; a Hebrew list drawn on the player identical to the Mac's | Hebrew on the panel itself, seen by the owner; Arabic and CJK |
 | Simulator window | Opens and exits cleanly in every mode (invented data, own files, another date, no history); captured and measured for scaling (no smoothing; true-pixel mode is one to one) | Driven by hand |
 | Device facts in [hardware.md](hardware.md) | Read from other people's repositories | The owner's own unit |
 | Build for the player | Compiles, generates code and links on the Mac; the executable's header, libraries and glibc versions were read; **runs on the owner's unit: three checksums and one whole frame equal to the Mac's** | Anything that touches hardware |
@@ -696,7 +741,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 |---|---|---|
 | Q1 | Is the default button mapping comfortable? | Open; needs the device or at least the simulator tried by hand. |
 | Q2 | Will DACOS ever be published? | Open. Decides whether GPLv3 (Slint), CC BY-NC-SA (Essentia models) and vendor modules matter. |
-| Q3 | Which non-Latin scripts are in the library's tags? | Answered 2026-12-18 from the card: Hebrew (66 of 199 tracks) and a little Cyrillic (2); no CJK, no Arabic. Cyrillic is in the embedded font; Hebrew is not and needs a font shipped plus right-to-left layout that works without system fonts. |
+| Q3 | Which non-Latin scripts are in the library's tags? | Answered 2026-12-18 from the card: Hebrew (66 of 199 tracks) and a little Cyrillic (2); no CJK, no Arabic. Cyrillic is in the embedded font. Hebrew has its own embedded font since 2026-12-19 and draws right to left without system fonts; row alignment and the cut-off end of long mixed titles are still to do. |
 | Q4 | Which history exports exist? | Answered 2026-12-18: all four (Spotify, Last.fm, ListenBrainz, Music.app). Music files: 199 on the player's card as of 2026-12-18. The stock system also keeps play counts on the card (`.temp/most_played.db`: a count per song, no dates); no importer reads it. |
 | Q5 | ListenBrainz: token only, or submit listens? | Open. |
 | Q6 | Stay on the stock kernel? | Open; not urgent. |
@@ -714,10 +759,10 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | USB boot-ROM unbrick unverified; its tool has no macOS build | Open. |
 | Firmware 1.3's recovery refuses the published 1.2 file | Open until the rescue package is built. |
 | ADB on the V1 may need a firmware flash, and the backup needs ADB | **Closed 2026-12-18.** The flash was done as planned in [first-flash-plan.md](first-flash-plan.md): a rehearsal with the maker's own 1.1 through Power + Volume Up, then the patched 1.1. ADB works and the full backup exists. What it cost: one write without a backup, and a first update attempt that failed part-way before the updater's own retry went through (cause not known; a bad read from the card is the likely one). Still standing: the USB rescue is untried and needs a Windows or Ubuntu PC, and **the unit should not be updated by OTA** (1.3 is not published and a 1.3 unit refused the 1.2 file). |
-| Closed audio stack (codec set-up, 8 MiB contiguous buffer, no jack detect) | Open until spike S3. |
+| Closed audio stack (codec set-up, 8 MiB contiguous buffer, no jack detect) | Mostly answered 2026-12-19: the kernel drivers do the codec set-up, so plain ALSA with five mixer controls makes sound; the owner heard a test tone. The 8 MiB buffer is something the stock player itself opens (`/dev/sa_hgl_dma`); the test tone was played by a program that never touched it. Still true: no jack detection (the stock player always uses one port for both jacks), the volume controls cannot be read back, and nothing has been tried without the stock player in memory. |
 | Rust Tier 3 on an unmaintained LLVM backend | Answered for today's code: it compiles, links and **runs correctly on the player** (2026-12-18: recommender and renderer give bit-identical results to the Mac). Open for the crates not yet in the build (audio decoding, database, TLS) and for each move of the pinned nightly. |
 | 64 MB of RAM with radios on | Open. First data 2026-12-18: with the stock player running, about 19 MB is available; the DACOS self-test peaks at 7.4 MB (no audio, no database, small library). |
-| Slint unproven on MIPS; western-script text only | Mostly answered for building: it works on the Mac and compiles and links for MIPS (once the system font library is loaded at run time instead of linked). Open: running on the device and its speed there. Non-Latin text is now a known gap, not an unknown: a third of the owner's library is Hebrew, it draws on the Mac only through a macOS font, and the player will have none (see FR-LIB-5). The pre-rendered-glyph fallback would need the icons redone as images. **It runs on the player (2026-12-18):** frames identical to the Mac's, with no system font library present. |
+| Slint unproven on MIPS; western-script text only | Mostly answered for building: it works on the Mac and compiles and links for MIPS (once the system font library is loaded at run time instead of linked). Open: running on the device and its speed there. Non-Latin text is now a known gap, not an unknown: a third of the owner's library is Hebrew. Since 2026-12-19 DACOS carries a Hebrew font and Slint shapes and orders the text itself, the same on the player as on the Mac, so the `fontdue` route is not needed for Hebrew (see FR-LIB-5). The pre-rendered-glyph fallback would need the icons redone as images. **It runs on the player (2026-12-18):** frames identical to the Mac's, with no system font library present. |
 | Tearing-effect signal unknown | Mostly answered 2026-12-18: the owner watched 30 s of slides and scrolling drawn with page flips and saw it smooth, with no tearing. A flip blocks for 16.8 ms every time, one 60 Hz frame. Whether the driver waits for the panel or the transfer just takes that long is not known, and does not need to be for now. |
 | Bluetooth on a 4.4 kernel | Open until spike S8. |
 | Battery life and suspend | Open. |
@@ -751,6 +796,7 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | `lofty` 0.26 | `dacos-library` | MIT or Apache-2.0 | Tag reading. |
 | `serde`, `serde_json`, `plist` | `dacos-sync` | MIT or Apache-2.0 / MIT | |
 | Inter Variable font | `dacos-ui` | SIL OFL 1.1 | Licence file beside the font. |
+| Noto Sans Hebrew font (variable weight) | `dacos-ui` | SIL OFL 1.1 | Licence file beside the font. Taken from the `cosmic-text` crate already on the Mac; nothing downloaded. |
 
 `dacos-events`, `dacos-rec`, `dacos-ui-model` and `dacos-daily` have no outside dependencies of their own.
 
@@ -772,12 +818,17 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | 2026-12-18 | `d6351b5` | First build for the player's processor (spike S2, the Mac half). Pinned nightly and `-Zbuild-std`; `os/build-mips.sh`; `zig cc` as the linker. All seven on-device crates compile for MIPS and `dacos` links (7.5 MB, hard-float MIPS32r2, glibc ≤ 2.18). `dacos selftest` added as the first thing to run on the unit. Slint needed its system font library loaded at run time instead of linked. Found: the pre-rendered-glyph fallback does not build without redoing the icons. Nothing has been executed on MIPS. |
 | 2026-12-18 | `d6351b5` | No code changed. First scan of real music: the card in the owner's player, read over USB in storage mode (199 files, all read). Mixes built from it and looked at on screen. Found: songs stored twice are indexed and offered twice; reasons that name the song itself; incoherent Library Mixes on a small library; Hebrew in a third of the tags, drawn only through a macOS font. Q3 answered. |
 | 2026-12-18 | `d6351b5` | Two faults found on the owner's card, fixed. A song stored twice is recognised (`dacos-library`: `copies.rs`), given to the recommender once, counted once whichever file was played, and listed once; `scan` reports how many copies it saw. A reason no longer names the pick itself or an unplayed track: new reason "New to you" (`Reason::Unheard`, saved as `new` in `today.tsv`). `Kind::subject_is_track` in `dacos-events`. 8 new tests. The player build still compiles; the self-test checksums are unchanged. |
-| 2026-12-18 | (this change) | Mix coherence. Clustering no longer forces every album into a cluster: a minimum likeness of 0.12 for merging and joining, albums left out remembered between days (`left_out` in `today.tsv`), the heaviest six of more unrelated tastes, and a fallback to grouping everything when the rule would leave under half the mass clustered. Release years no longer stand in for genre between a tagged and an untagged album. Genre families in `dacos-library`. 7 new tests. Self-test checksums and the synthetic tagged replay are unchanged. |
-| 2026-12-18 | (this change) | Stage 0 planning, no code. `adb` installed on the Mac. The owner's unit is on firmware 1.1 and has no test-mode route to ADB. [first-flash-plan.md](first-flash-plan.md) written: what a patched flash would involve, its stop points and what remains unproven. Nothing downloaded or flashed. |
-| 2026-12-18 | (this change) | Stage 1 of the flash plan, on the Mac only. `os/upt/upt.py`: unpack, check, rebuild and pack `.upt` firmware. Stock 1.1 and 1.2 fetched from the maker and verified; patched 1.1 built and proven to differ by one file name. From the stock image: the binary format matches the DACOS build, glibc 2.22 and its loader are there, there is no fontconfig, and why the About taps gave no ADB. `squashfs` and `xorriso` installed. Nothing flashed. |
-| 2026-12-18 | (this change) | Stages 2 and 3 of the flash plan. The card's 259 files copied to the Mac. The owner reflashed the maker's unmodified 1.1 with Power + Volume Up: the updater ran and the player is back on 1.1. First write to the player, and the emergency entry is proven on this unit. |
-| 2026-12-18 | (this change) | Stages 4 and 5 of the flash plan. The owner flashed the patched 1.1; root ADB works. `os/backup/dump-partitions.sh` written and run: all seven partitions on the Mac with hashes, checked against the firmware files. FR-SAFE-1 and FR-SAFE-5 done; tally recounted (17 / 17 / 32). No DACOS code has run on the player yet. |
-| 2026-12-18 | (this change) | **First DACOS code on the player.** `dacos selftest` pushed to the RAM disk over ADB and run twice: exit 0, the three checksums equal the Mac's, the home frame identical pixel for pixel; daily job 348 ms, list step with redraw 15.5 ms, slide frame 2.8 ms, 7.4 MB peak. Spike S2 done for what exists; first numbers in the performance table. Nothing installed; the test files were removed. |
-| 2026-12-18 | (this change) | **First DACOS pixels on the panel.** A still frame written to `/dev/fb0` was seen by the owner. New applet `dacos fbdemo` (framebuffer, page flipping, a scripted tour, timings; 2 tests) ran on the player: 24.2 ms a frame on average, the flip a fixed 16.8 ms, 16% of frames over 33 ms. Found: the panel is exactly the format the interface renders; the flip is refused while the screen is asleep; waking it through `blank` works. |
-| 2026-12-18 | (this change) | **The player's buttons drive DACOS.** `keys.rs` reads the six buttons from the Linux input devices; `dacos fbdemo --live` runs the interface on the panel under them and times press to picture (2 new tests). The owner drove it for 90 s: all six read, directions right, 34.6 ms from press to picture on average, a third of frames over 33 ms. The skip keys' swapped kernel names are confirmed on this unit. |
-| 2026-12-19 | (this change) | **Drawing speed, first round.** The release build is now optimised for speed, not size (`opt-level = 3`): on the player the daily job went from 348 to 258 ms and the executable from 7.6 to 8.5 MB. The interface no longer copies its finished frame on every draw. Together, on the player: a list step with redraw 15.5 → 12.7 ms, the slowest slide frame 39 → 33 ms, same checksums. **Not finished:** a smaller row window measured 11.5 ms on average but 18 ms when the window moves; the fix (each row keeps its slot, so moving the window rewrites one row) is designed and not built. The panel timings in §5 are from before this change. |
+| 2026-12-18 | `f2949c3` | Mix coherence. Clustering no longer forces every album into a cluster: a minimum likeness of 0.12 for merging and joining, albums left out remembered between days (`left_out` in `today.tsv`), the heaviest six of more unrelated tastes, and a fallback to grouping everything when the rule would leave under half the mass clustered. Release years no longer stand in for genre between a tagged and an untagged album. Genre families in `dacos-library`. 7 new tests. Self-test checksums and the synthetic tagged replay are unchanged. |
+| 2026-12-18 | `f2949c3` | Stage 0 planning, no code. `adb` installed on the Mac. The owner's unit is on firmware 1.1 and has no test-mode route to ADB. [first-flash-plan.md](first-flash-plan.md) written: what a patched flash would involve, its stop points and what remains unproven. Nothing downloaded or flashed. |
+| 2026-12-18 | `f2949c3` | Stage 1 of the flash plan, on the Mac only. `os/upt/upt.py`: unpack, check, rebuild and pack `.upt` firmware. Stock 1.1 and 1.2 fetched from the maker and verified; patched 1.1 built and proven to differ by one file name. From the stock image: the binary format matches the DACOS build, glibc 2.22 and its loader are there, there is no fontconfig, and why the About taps gave no ADB. `squashfs` and `xorriso` installed. Nothing flashed. |
+| 2026-12-18 | `f2949c3` | Stages 2 and 3 of the flash plan. The card's 259 files copied to the Mac. The owner reflashed the maker's unmodified 1.1 with Power + Volume Up: the updater ran and the player is back on 1.1. First write to the player, and the emergency entry is proven on this unit. |
+| 2026-12-18 | `f2949c3` | Stages 4 and 5 of the flash plan. The owner flashed the patched 1.1; root ADB works. `os/backup/dump-partitions.sh` written and run: all seven partitions on the Mac with hashes, checked against the firmware files. FR-SAFE-1 and FR-SAFE-5 done; tally recounted (17 / 17 / 32). No DACOS code has run on the player yet. |
+| 2026-12-18 | `f2949c3` | **First DACOS code on the player.** `dacos selftest` pushed to the RAM disk over ADB and run twice: exit 0, the three checksums equal the Mac's, the home frame identical pixel for pixel; daily job 348 ms, list step with redraw 15.5 ms, slide frame 2.8 ms, 7.4 MB peak. Spike S2 done for what exists; first numbers in the performance table. Nothing installed; the test files were removed. |
+| 2026-12-18 | `f2949c3` | **First DACOS pixels on the panel.** A still frame written to `/dev/fb0` was seen by the owner. New applet `dacos fbdemo` (framebuffer, page flipping, a scripted tour, timings; 2 tests) ran on the player: 24.2 ms a frame on average, the flip a fixed 16.8 ms, 16% of frames over 33 ms. Found: the panel is exactly the format the interface renders; the flip is refused while the screen is asleep; waking it through `blank` works. |
+| 2026-12-18 | `f2949c3` | **The player's buttons drive DACOS.** `keys.rs` reads the six buttons from the Linux input devices; `dacos fbdemo --live` runs the interface on the panel under them and times press to picture (2 new tests). The owner drove it for 90 s: all six read, directions right, 34.6 ms from press to picture on average, a third of frames over 33 ms. The skip keys' swapped kernel names are confirmed on this unit. |
+| 2026-12-19 | `f2949c3` | **Drawing speed, first round.** The release build is now optimised for speed, not size (`opt-level = 3`): on the player the daily job went from 348 to 258 ms and the executable from 7.6 to 8.5 MB. The interface no longer copies its finished frame on every draw. Together, on the player: a list step with redraw 15.5 → 12.7 ms, the slowest slide frame 39 → 33 ms, same checksums. **Not finished:** a smaller row window measured 11.5 ms on average but 18 ms when the window moves; the fix (each row keeps its slot, so moving the window rewrites one row) is designed and not built. The panel timings in §5 are from before this change. |
+| 2026-12-19 | (this change) | **Drawing speed, second round.** The list gives the renderer 16 rows instead of 48, and each row keeps its slot and carries its own place in the list, so a scroll step rewrites one entry. On the player: a list step with redraw 12.7 → 10.2 ms, steady (slowest 11.1), the slowest slide frame 33 → 27 ms, checksums unchanged. On the panel the scripted tour averages 21.4 ms a frame (24.2 before the speed work) and 7% of frames are late (16% before); only the first frame of each slide still is. The deep-scroll test now checks one row per step and that scrolling down and back gives the same picture. |
+| 2026-12-19 | (this change) | **First sound made outside the stock player, no code.** With the stock player frozen, a tone played through ALSA device 0 by the stock `aplay` was heard by the owner through the 4.4 mm jack. Learned on the unit: the port numbers (2 is what the stock player uses), that lower volume numbers are louder, the formats the device offers (S16_LE, S24_LE), and that the audio path's FPGA loads without the stock player's help. The first attempts were silent because the plug was not fully in. |
+| 2026-12-19 | (this change) | **DACOS plays music.** New crate `dacos-audio` (decoding through `symphonia`, the playback loop, the volume scale with a ceiling, the sound card through `libasound` loaded at run time) and the applet `dacos play`. On the player it played a FLAC from the owner's card, heard by the owner, with no dropouts and 2% of the processor spent decoding. FLAC decoding is bit-exact against Apple's decoder and between the Mac and the player. 7 new tests. FR-PB-1, FR-PB-2 and FR-PB-5 are Partial; tally recounted (17 / 19 / 30). It is a first cut: one thread, no gapless, nothing logged. |
+| 2026-12-19 | (this change) | **The halves joined: `dacos run`.** A playback thread in `dacos-audio` (`service.rs`), a real player behind the interface, the touch panel (`touch.rs`), and one command that scans the card, builds the mixes, shows them and plays what is chosen. The owner drove it on the player for five minutes by touch and buttons: songs played, 23.4 ms from press to picture, 2.6% of frames late, 8.6 MB. The card was scanned on the player for the first time (199 files, 7 s). Found on the way: the input device states the wrong range for the touch panel; the player lists two batteries, one always empty; the stock player holds the sound device for 30 s after a pause. 12 new tests. |
+| 2026-12-19 | (this change) | **Hebrew letters on the player.** Slint accepts extra fonts only through the `SLINT_FONT_PATH` setting, so `dacos-ui` now carries Noto Sans Hebrew, writes it to the temporary folder at start-up and points Slint at it. New test and kept image for a list of Hebrew and mixed titles; new applet `dacos fonttest`, which draws six such titles off-screen and prints a checksum. On the player (no system fonts) the checksum and every pixel equal the Mac's (`8bd7db050b563be5`); with the font withheld the picture differs (20,372 lit pixels against 23,142). The executable grew from 10.1 to 10.3 MB. FR-LIB-5 moves to Partial: alignment and the cut-off end of mixed titles remain. 267 tests. |

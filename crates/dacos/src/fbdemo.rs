@@ -25,6 +25,7 @@ use dacos_ui::Ui;
 use dacos_ui_model::{App, Button, FakePlayer, Press, PressDetector};
 
 use crate::keys::{KeySource, button_for};
+use crate::touch::TouchSource;
 
 /// The same instant as the self-test, so the same mixes are on screen.
 const NOW: u32 = 20_805 * DAY + 12 * 3600;
@@ -269,6 +270,7 @@ pub fn live(
     ui: &mut Ui,
     screen: &mut dyn Screen,
     keys: &mut dyn KeySource,
+    touches: &mut dyn TouchSource,
     seconds: u32,
     mut now_ms: impl FnMut() -> f64,
     mut wall_ms: impl FnMut() -> f64,
@@ -321,6 +323,19 @@ pub fn live(
         if volume_up && volume_down {
             log("both volume keys held: ending");
             break;
+        }
+        for contact in touches.contacts() {
+            if contact.kind != dacos_ui::Touch::Move {
+                log(&format!(
+                    "touch {:?} at {:.0},{:.0}",
+                    contact.kind, contact.x, contact.y
+                ));
+            }
+            if contact.kind == dacos_ui::Touch::Down {
+                presses += 1;
+                answering.get_or_insert(contact.at_ms);
+            }
+            ui.touch(contact.kind, contact.x, contact.y);
         }
         for (button, press) in detector.poll(tick_start as u64) {
             ui.button(button, press);
@@ -639,17 +654,39 @@ pub fn run(device: &std::path::Path, seconds: u32) -> Result<Report, String> {
 /// own buttons, for up to `seconds`.
 #[cfg(target_os = "linux")]
 pub fn run_live(device: &std::path::Path, seconds: u32) -> Result<Report, String> {
+    let mut ui = interface()?;
+    run_live_with(&mut ui, device, seconds)
+}
+
+/// The same for an interface built elsewhere (`dacos run`).
+#[cfg(target_os = "linux")]
+pub fn run_live_with(
+    ui: &mut Ui,
+    device: &std::path::Path,
+    seconds: u32,
+) -> Result<Report, String> {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    let mut ui = interface()?;
     let mut screen = panel::Panel::open(device)?;
     let mut keys = crate::keys::Keys::open()?;
     println!("buttons: {}", keys.describe());
+    // Without the touch panel it still runs, on the buttons alone.
+    let mut touches: Box<dyn TouchSource> = match crate::touch::Panel::open() {
+        Ok(panel) => {
+            println!("touch: {}", panel.describe());
+            Box::new(panel)
+        }
+        Err(why) => {
+            println!("no touch ({why})");
+            Box::new(crate::touch::NoTouch)
+        }
+    };
     let clock = Instant::now();
     live(
-        &mut ui,
+        ui,
         &mut screen,
         &mut keys,
+        touches.as_mut(),
         seconds,
         || clock.elapsed().as_secs_f64() * 1000.0,
         || {
@@ -779,6 +816,7 @@ mod tests {
             &mut ui,
             &mut screen,
             &mut keys,
+            &mut crate::touch::NoTouch,
             60,
             || steady.get(),
             || wall.get(),
@@ -810,6 +848,97 @@ mod tests {
         assert_eq!(report.press_samples, 3, "{report:?}");
         assert!(report.press_to_shown.slowest < 40.0, "{report:?}");
         assert!(report.to_text().contains("press to picture"));
+    }
+
+    struct Taps(Vec<crate::touch::Contact>, std::rc::Rc<Cell<f64>>);
+
+    impl TouchSource for Taps {
+        fn contacts(&mut self) -> Vec<crate::touch::Contact> {
+            let now = self.1.get();
+            let due: Vec<_> = self.0.iter().filter(|c| c.at_ms <= now).copied().collect();
+            self.0.retain(|c| c.at_ms > now);
+            due
+        }
+    }
+
+    #[test]
+    fn touches_drive_the_interface_too() {
+        use crate::touch::Contact;
+        use dacos_ui::Touch;
+
+        let mut ui = interface().unwrap();
+        let mut screen = Counting {
+            frames: 0,
+            last: Vec::new(),
+        };
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let tap = |at_ms: f64, x: f32, y: f32| {
+            [
+                Contact {
+                    kind: Touch::Down,
+                    x,
+                    y,
+                    at_ms,
+                },
+                Contact {
+                    kind: Touch::Up,
+                    x,
+                    y,
+                    at_ms: at_ms + 60.0,
+                },
+            ]
+        };
+        // Tap the second mix on the home list, then the back arrow at the
+        // top left of the mix; then end it with the volume keys.
+        let mut touches = Taps(
+            [tap(200.0, 120.0, 135.0), tap(1_500.0, 16.0, 36.0)].concat(),
+            clock.clone(),
+        );
+        let mut keys = Script(
+            vec![
+                (3_000.0, crate::keys::KEY_VOLUMEUP, true),
+                (3_050.0, crate::keys::KEY_VOLUMEDOWN, true),
+            ],
+            clock.clone(),
+        );
+        let mut lines = Vec::new();
+        let mut depths = Vec::new();
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        let report = live(
+            &mut ui,
+            &mut screen,
+            &mut keys,
+            &mut touches,
+            60,
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |line| lines.push(line.to_string()),
+            "test",
+        )
+        .unwrap();
+        depths.push(ui.app().depth());
+
+        assert!(
+            lines.iter().any(|l| l == "touch Down at 120,135"),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l == "touch Up at 16,36"), "{lines:?}");
+        assert!(
+            report.frames > 15,
+            "two slides were drawn: {}",
+            report.frames
+        );
+        // In and back out: the home list again.
+        assert_eq!(depths, [1]);
+        match ui.app().page() {
+            Page::List(list) => assert_eq!(list.title, "Today"),
+            Page::NowPlaying => panic!("on Now Playing"),
+        }
+        assert!(
+            report.press_samples >= 2,
+            "both taps were answered by a frame"
+        );
     }
 
     #[test]

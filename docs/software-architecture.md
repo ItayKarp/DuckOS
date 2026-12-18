@@ -81,10 +81,11 @@ For a long time the only flash write the project needs is installing the run-fro
 | Does it run? | **Yes, on the owner's player (2026-12-18).** `dacos selftest`, pushed to the RAM disk over ADB with the stock system running: exit 0, and the mixes, the home frame and the mix frame have the same checksums as on the Mac. The home frame was also pulled back and is identical pixel for pixel. So the recommender's arithmetic and the renderer behave the same on the MIPS processor with glibc 2.22 as on the Mac. |
 | How fast, how big? | Daily job on the invented library (1,411 tracks, 3,011 plays): 348 ms, against 13.7 ms on the Mac, about 25 times slower. Start-up plus first frame: 52 to 74 ms. A slide frame: 2.8 ms on average (the first, which draws both screens, 40 ms). A list step with its redraw: 15.5 ms. Peak memory for recommender and interface in one process: 7.4 MB. All off-screen: pushing frames to the panel is not in these numbers. |
 | Does it draw on the panel? | **Yes (2026-12-18).** The framebuffer is 240×320 in 16-bit 5-6-5 with two pages, exactly what the interface renders, so a frame is copied as it is and shown with a page flip. `dacos fbdemo` ran the scripted interface on it: 6.5 ms to render a changed frame on average, 0.9 ms to copy it, and **16.8 ms for the flip, every time**, so 24.2 ms a frame; 16% of frames went over 33 ms (the first frame of a slide, which draws both screens, and list steps). The flip leaves about 15 ms to render in, which is the number to design the renderer's work around. |
+| What made it faster? | (2026-12-19) Building for speed instead of size; not copying the finished frame on each draw; and holding 16 list rows instead of 48 with one row rewritten per scroll step. On the player a list step with redraw went 15.5 → 10.2 ms and the daily job 348 → 258 ms; on the panel the tour went from 24.2 to 21.4 ms a frame and from 16% to 7% of frames late. A profile on the Mac put a list step at roughly 37% text (mostly blending glyphs), 19% finding what changed, 13% rounded and shaded rectangles. What is still late is the first frame of a slide: 27 ms to draw a whole new screen. |
 
 Three things had to be worked out:
 
-- **Slint wants fontconfig on Linux.** Its run-time text rendering looks up system fonts through that C library, and the cross-build has no copy of it for MIPS. `dacos-ui` now turns on the font crate's `fontconfig-dlopen` feature for Linux targets, so the library is looked for when the program starts. Read from the source, not yet seen running: if it is absent, the system font list is empty and the embedded Inter is the only font, which is all DACOS uses.
+- **Slint wants fontconfig on Linux.** Its run-time text rendering looks up system fonts through that C library, and the cross-build has no copy of it for MIPS. `dacos-ui` now turns on the font crate's `fontconfig-dlopen` feature for Linux targets, so the library is looked for when the program starts. Seen on the player (2026-12-19): the library is absent, the system font list is empty, and the only fonts are the ones DACOS carries, Inter and Noto Sans Hebrew.
 - **The fallback of pre-rendered glyphs does not build as the interface stands.** Slint without its `std` feature (bitmap glyphs made at build time, no system fonts at all) has no vector `Path` element, and the six icons are drawn as paths. Taking that route would mean shipping the icons as images.
 - **rustc asks the linker for `libgcc_s`,** which zig does not have. The wrapper redirects that to zig's `libunwind`.
 
@@ -96,7 +97,8 @@ Three things had to be worked out:
 - **LLVM's MIPS backend had no maintainer** as of a 2024 review. Pin the toolchain and keep an on-device test suite; a miscompilation can arrive in any nightly.
 - **No SIMD.** All DSP and dot products are scalar.
 - **Run on the player:** Slint 1.19 with its software renderer (off-screen). **Compiles and links, not yet exercised there:** `lofty` (the self-test reads no files).
-- **Unconfirmed on this target:** `symphonia`, bundled `rusqlite`, `alsa`, `rustls`. `ring` 0.17.7 is reported to compile for `mipsel`. Each is compile-checked with `os/build-mips.sh check` when it is first added.
+- **Runs on the player (2026-12-19):** `symphonia` 0.5, decoding FLAC bit-exactly at 46 times playing speed and MP3 at 14 times. The system's `libasound` is used by loading it at run time (`dlopen`), so nothing has to be linked against it and no `alsa` crate is needed.
+- **Unconfirmed on this target:** bundled `rusqlite`, `rustls`. `ring` 0.17.7 is reported to compile for `mipsel`. Each is compile-checked with `os/build-mips.sh check` when it is first added.
 
 ---
 
@@ -243,12 +245,22 @@ flowchart LR
 
 **Starting configuration:** output thread at `SCHED_FIFO` priority 80 with 300 ms of pre-roll, which is what Sonix uses on this device.
 
-**What is not known yet (spike 3)**
-- Which rates and formats `hw_params` accepts.
-- What codec set-up and port switching the stock `hiby_player` was doing, and whether audio works with it stopped. A native C player already plays gapless FLAC through ALSA on the V1, which is reassuring.
+**What exists (2026-12-19): the first cut.** `dacos-audio` and `dacos play` do the middle of the diagram above in one thread: decode a block with `symphonia`, write it to `hw:0,0`, look at the keys. Samples stay integers, the card runs at the file's rate and width, and volume is the DAC's own. There is no compressed ring, no PCM ring, no output thread, no gapless and no logging yet. It has played a FLAC from the card on the owner's player without a dropout.
+
+**And joined to the interface the same day.** `dacos run` puts the playback on a thread of its own (`service.rs`), steered by messages and read through a status, with the interface's `Player` in front of it. That is `audiod` and `shell` in one process: the split into two, the socket between them and the real-time priority are still to come. On the owner's player it ran for five minutes under touch and buttons with the interface at 20.7 ms a frame.
+
+**What spike 3 answered on the owner's unit**
+- The device offers S16_LE and S24_LE at 8 kHz to 768 kHz; 44.1 kHz 16-bit is what has been played.
+- The kernel drivers do the codec set-up. The stock player only sets five mixer controls and uses the same device, so audio works with it frozen.
+- Volume is attenuation in the DAC (0 is full volume) and cannot be read back; port 2 feeds the jacks.
+- The stock player holds the device for about 30 s after its music is paused.
+
+**What is still not known**
+- Which of the higher rates really work, and whether the format can change without closing the device.
+- Whether audio works with the stock player gone altogether, not just frozen.
 - Clock selection: whatever the vendor driver does. DACOS has no control over it.
 
-**Decoding capacity.** No MIPS benchmark exists for `symphonia`. Planning estimate: 10–25% of the core for 24/192 FLAC, low single digits for CD FLAC. The decoder sits behind a trait so libFLAC or a fixed-point MP3 decoder can be swapped in through FFI if spike 4 disappoints.
+**Decoding capacity.** Measured on the player 2026-12-19: CD-quality FLAC takes 2% of the core and 44.1 kHz MP3 7%. Still an estimate: 10–25% of the core for 24/192 FLAC. The decoder sits behind a trait so libFLAC or a fixed-point MP3 decoder can be swapped in through FFI if spike 4 disappoints.
 
 **Transport and volume keys** are read by `audiod` directly from evdev, so a busy or crashed shell never blocks them.
 
@@ -297,14 +309,14 @@ GPUI needs a Vulkan-capable GPU and has no CPU renderer. v0.1 already named **Sl
 | Platform glue | A custom `slint::platform::Platform` in `dacos-ui`: one off-screen window and a clock the host drives | Skips Slint's stock Linux backend, which pulls in libinput, udev, xkbcommon and fontconfig. The device host (`dacos-fb`, planned) adds `mmap` of `/dev/fb0` and raw evdev for touch and keys. |
 | Compositor (in `dacos-ui`) | RGB565 frame blitter that DACOS owns | Snapshot push/pop slides with parallax today. Planned: one-multiply 565 alpha, dimming, sheets. This is what makes the iOS-style motion cheap. |
 | Images | Decode and scale art on a worker thread; cache 240 px and 36–44 px variants as RGB565; one pre-blurred, darkened, dithered 240×320 background per track | Handed to Slint as pixel buffers |
-| Text | **Inter** (Regular / Semibold / Bold), pre-rendered for Latin, Cyrillic and Greek; `fontdue` + an LRU glyph cache for scripts Slint cannot draw | See risk below |
+| Text | **Inter** (Regular / Semibold / Bold) for Latin, Cyrillic and Greek; **Noto Sans Hebrew** for Hebrew, handed to Slint as a fallback font; `fontdue` + an LRU glyph cache kept in reserve for scripts Slint cannot draw | See risk below |
 | Icons | Lucide or Phosphor, pre-rasterised to alpha masks at 20 / 24 / 28 px | ISC / MIT |
 | View models | `dacos-ui-model`: plain Rust, no toolkit types | Keeps the LVGL fallback cheap |
 | Simulator | `dacos-sim`: the same UI on macOS at exactly 240×320, nearest-neighbour scaled, keyboard keys as the six buttons, a scripted fake player | Most UI work happens on the Mac in RustRover |
 
 **Risks specific to Slint**
 - Nobody has published a Slint result on any MIPS target. Build, speed and memory are unproven (spike 5).
-- Its software renderer has **no rotation or scaling** (work around with pre-rendered sizes) and its text is **"currently limited to western scripts"**. Music tags routinely contain Hebrew, Arabic, Cyrillic or CJK. The contingency is to rasterise text rows with `fontdue` and hand them to Slint as images; right-to-left and shaped scripts need a real shaping stack at higher cost.
+- Its software renderer has **no rotation or scaling** (work around with pre-rendered sizes) and its text is **"currently limited to western scripts"**. Music tags routinely contain Hebrew, Arabic, Cyrillic or CJK. The contingency is to rasterise text rows with `fontdue` and hand them to Slint as images; right-to-left and shaped scripts need a real shaping stack at higher cost. **Found while building (2026-12-19): Slint 1.19 does shape and order Hebrew correctly in the software renderer, given a font that has the letters.** It takes extra fonts only from a folder named by the `SLINT_FONT_PATH` setting, read once when its font list is first made, so `dacos-ui` writes its embedded Hebrew font to the temporary folder and sets that before the first window exists. The picture on the player equals the Mac's pixel for pixel. The `fontdue` route is therefore not needed for Hebrew; it stays the plan for a script Slint gets wrong.
 
 **Fallback: LVGL 9 through raw FFI** with a thin safe wrapper of our own. It is the lower-risk engine (C builds anywhere, official fbdev driver, Sonix already runs LVGL 9.6 on this exact panel), at the price of a C core and a default look that must be fully restyled. **Switch if** Slint will not build on `mipsel`, a full redraw exceeds about 30 ms, or non-Latin text cannot be made acceptable.
 
@@ -408,7 +420,7 @@ Today's mixes are reused until 04:00 tomorrow, or until the library or the event
 | Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
 | Swipe-back gesture | Not built | Back is the chevron, or a long press on Play. |
 | Blurred album-art background, real artwork | A darkened gradient of the album's placeholder colour | No image pipeline yet. |
-| Lists of any length | Done in the renderer: 48 rows at a time (measured: 0.3 ms per focus step on a 20,000-row list on the Mac, against 38 ms with every row instantiated) | The view model still builds every row of a page when it opens. Fine on the Mac; on the player the rows must be paged from the database. |
+| Lists of any length | Done in the renderer: 16 rows at a time (48 until 2026-12-19; every row held costs time on every frame, so fewer is faster), each keeping its own slot so that scrolling by a row rewrites one entry (measured: 0.3 ms per focus step on a 20,000-row list on the Mac, against 38 ms with every row instantiated) | The view model still builds every row of a page when it opens. Fine on the Mac; on the player the rows must be paged from the database. |
 | "Why this track?" as its own sheet | The reason replaces the queue position in Now Playing's header for tracks started from a mix | One line, about 24 characters. Enough for v0's reasons. |
 | Mini-player rising into a sheet, collapsing large title | Not built | The mini-player opens Now Playing with the same horizontal slide. |
 
@@ -502,9 +514,9 @@ Stage 1 turned the repository into a Cargo workspace. `dacos` (an applet stub), 
 DACOS/
 ├── Cargo.toml                # [workspace]
 ├── crates/
-│   ├── dacos/                # the multi-call binary: audiod | shell | rec | init (planned), selftest and fbdemo (exist)
+│   ├── dacos/                # the multi-call binary: audiod | shell | rec | init (planned); selftest, fbdemo, play and run (exist)
 │   ├── dacos-ipc/            # message schema + socket transport + Action enum
-│   ├── dacos-audio/          # reader / decoder / output threads, ALSA, gapless, volume
+│   ├── dacos-audio/          # exists as a first cut: decoding, a one-thread playback loop, DAC volume, ALSA output (planned: reader / decoder / output threads, gapless)
 │   ├── dacos-events/         # the 16-byte event log format: write + scan (shared by player and Mac)
 │   ├── dacos-rec/            # recommender: pure Rust, no OS dependencies (runs on player and Mac)
 │   ├── dacos-library/        # library index with stable ids, folder scanner, tag reading, copies of a song recognised (SQLite browsing and art cache planned)

@@ -40,9 +40,13 @@ const ROW_HEIGHT_TWO_LINE: f32 = 54.0;
 
 /// How many rows of a list the renderer holds at a time. A list of any
 /// length costs the same to draw; the window follows the scroll position.
-const WINDOW_ROWS: usize = 48;
-/// The window is moved when the screen comes within this many rows of its edge.
-const WINDOW_MARGIN: usize = 8;
+///
+/// Every row held costs time on every frame, on screen or not: the renderer
+/// walks them all to find what changed. On the player 48 rows made a list
+/// step 12.7 ms; 16 is what the screen shows (at most 9) plus a margin.
+const WINDOW_ROWS: usize = 16;
+/// Rows kept ready above the first one on screen.
+const WINDOW_MARGIN: usize = 3;
 
 /// A touch on the panel, in panel pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,8 +121,10 @@ pub struct Ui {
     clock_ms: Rc<Cell<u64>>,
     requests: Rc<RefCell<Vec<Request>>>,
     rows: Rc<VecModel<RowData>>,
-    /// Which row of the page `rows[0]` is.
+    /// The first row of the list that the renderer has been given.
     window_first: usize,
+    /// How many row entries have been written to the renderer so far.
+    window_writes: u64,
     /// Where each list below the top of the stack was scrolled to when it was
     /// left, so going back shows it as it was.
     scroll_stack: Vec<f32>,
@@ -143,9 +149,53 @@ struct Metrics {
     margin: f32,
 }
 
+/// Hebrew letters, which the interface's own font (Inter) does not have.
+/// Noto Sans Hebrew, under the SIL Open Font License; see `ui/fonts`.
+static NOTO_SANS_HEBREW: &[u8] = include_bytes!("../ui/fonts/NotoSansHebrew.ttf");
+
+/// Gives the toolkit the fonts DACOS carries for scripts its main font lacks.
+///
+/// On a computer a missing letter is found in some system font. The player
+/// has no system fonts, so a third of the owner's library (Hebrew titles)
+/// came out blank there. The toolkit takes extra fonts from files named in
+/// the `SLINT_FONT_PATH` environment variable, read when the first window
+/// is made, and tries them when the main font has no glyph. So the font is
+/// written to a file in the temporary folder and the variable is pointed at
+/// it. A value already set by the user is left alone.
+///
+/// [`Ui::new`] calls this. A program that starts threads before it makes
+/// the interface should call it first itself, while it is still the only
+/// thread: it changes the environment.
+pub fn install_fonts() -> Result<(), String> {
+    static DONE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    DONE.get_or_init(|| {
+        if std::env::var_os("SLINT_FONT_PATH").is_some() {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join("dacos-fonts");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let file = dir.join("NotoSansHebrew.ttf");
+        let there =
+            std::fs::metadata(&file).is_ok_and(|m| m.len() == NOTO_SANS_HEBREW.len() as u64);
+        if !there {
+            std::fs::write(&file, NOTO_SANS_HEBREW)
+                .map_err(|e| format!("{}: {e}", file.display()))?;
+        }
+        // SAFETY: changing the environment is only unsound if another thread
+        // reads or writes it at the same moment. This runs once, at start-up,
+        // and callers that have other threads are told to call it before
+        // starting them.
+        unsafe { std::env::set_var("SLINT_FONT_PATH", &dir) };
+        Ok(())
+    })
+    .clone()
+}
+
 impl Ui {
     /// Creates the interface. Fails if one already exists in this process.
     pub fn new(app: App) -> Result<Ui, Error> {
+        // Without them the interface still works; only some scripts are blank.
+        let _ = install_fonts();
         let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
         window.set_size(PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
         let clock_ms = Rc::new(Cell::new(0u64));
@@ -197,6 +247,7 @@ impl Ui {
             requests,
             rows,
             window_first: 0,
+            window_writes: 0,
             scroll_stack: Vec::new(),
             scene: vec![Rgb565Pixel(0); WIDTH * HEIGHT],
             out: vec![0; WIDTH * HEIGHT],
@@ -213,6 +264,12 @@ impl Ui {
     /// The view model, for hosts that want to inspect it.
     pub fn app(&self) -> &App {
         &self.app
+    }
+
+    /// How many list rows have been handed to the renderer since the start.
+    /// Scrolling a long list by one row should add one. For tests and tuning.
+    pub fn window_writes(&self) -> u64 {
+        self.window_writes
     }
 
     /// The current frame: `WIDTH × HEIGHT` RGB565 pixels, row by row.
@@ -392,60 +449,65 @@ impl Ui {
         }
     }
 
-    /// Gives the renderer the rows around what is on screen. Does nothing if
-    /// the rows it already has still cover the screen, unless `refresh` asks
-    /// for their contents to be written again (a new page, or a change in
-    /// which track is playing).
+    /// Gives the renderer the rows around what is on screen.
+    ///
+    /// The window is `WINDOW_ROWS` consecutive rows of the list, starting a
+    /// few above the first one on screen. Row `r` of the list always sits in
+    /// entry `r % WINDOW_ROWS` of the model, and tells the renderer where it
+    /// goes by its `index`. So when the list scrolls by a row, exactly one
+    /// entry is rewritten (the row that came into the window takes the place
+    /// of the one that left) and every row on screen is left alone: no text
+    /// is laid out again, and nothing is redrawn that did not move.
+    /// Rewriting them all, as the first version did, cost a frame of 18 ms
+    /// on the player each time the window moved.
+    ///
+    /// `refresh` is for when the contents may have changed under the same
+    /// window (a new page, or a different track playing).
     fn sync_window(&mut self, refresh: bool) {
         let Page::List(list) = self.app.page() else {
             return;
         };
         let total = list.rows.len();
         let len = total.min(WINDOW_ROWS);
-        let max_first = total - len;
         let row_height = self.view.get_list_row_height().max(1.0);
         let scroll = (-self.view.get_list_viewport_y()).max(0.0);
         let first_visible = ((scroll / row_height) as usize).min(total.saturating_sub(1));
-        let on_screen = (HEIGHT as f32 / row_height).ceil() as usize + 1;
-
-        let first = self.window_first.min(max_first);
-        let room_above = if first == 0 { 0 } else { WINDOW_MARGIN };
-        let room_below = if first == max_first { 0 } else { WINDOW_MARGIN };
-        let covered = first_visible >= first + room_above
-            && first_visible + on_screen + room_below <= first + len;
-        let first = if covered {
-            first
-        } else {
-            first_visible
-                .saturating_sub(len.saturating_sub(on_screen) / 2)
-                .min(max_first)
-        };
+        let first = first_visible.saturating_sub(WINDOW_MARGIN).min(total - len);
         if !refresh && first == self.window_first && self.rows.row_count() == len {
             return;
         }
 
         let playing = self.app.player_state().track;
-        let data = list.rows[first..first + len].iter().map(|r| RowData {
-            title: r.title.as_str().into(),
-            subtitle: r.subtitle.as_str().into(),
-            chevron: r.chevron,
-            has_art: r.tint.is_some(),
-            art: color(r.tint.unwrap_or([0, 0, 0])),
-            playing: r.track.is_some() && r.track == playing,
-        });
+        let entry = |r: usize| {
+            let row = &list.rows[r];
+            RowData {
+                index: r as i32,
+                title: row.title.as_str().into(),
+                subtitle: row.subtitle.as_str().into(),
+                chevron: row.chevron,
+                has_art: row.tint.is_some(),
+                art: color(row.tint.unwrap_or([0, 0, 0])),
+                playing: row.track.is_some() && row.track == playing,
+            }
+        };
         if self.rows.row_count() == len {
-            // Same number of rows: rewrite them in place, so the row items
-            // stay alive under a finger that is scrolling.
-            for (i, row) in data.enumerate() {
-                if self.rows.row_data(i).as_ref() != Some(&row) {
-                    self.rows.set_row_data(i, row);
+            // Entries that still hold the right row compare equal and are
+            // not touched, so their items stay alive under a scrolling finger.
+            for r in first..first + len {
+                let (slot, row) = (r % len, entry(r));
+                if self.rows.row_data(slot).as_ref() != Some(&row) {
+                    self.rows.set_row_data(slot, row);
+                    self.window_writes += 1;
                 }
             }
         } else {
-            self.rows.set_vec(data.collect::<Vec<_>>());
+            let mut entries: Vec<RowData> = (first..first + len).map(entry).collect();
+            // Put each row in its own slot.
+            entries.sort_by_key(|row| row.index as usize % len.max(1));
+            self.window_writes += entries.len() as u64;
+            self.rows.set_vec(entries);
         }
         self.window_first = first;
-        self.view.set_list_first_row(first as i32);
     }
 
     /// Pushes the current page into the Slint properties.

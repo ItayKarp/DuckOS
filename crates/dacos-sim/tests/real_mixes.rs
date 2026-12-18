@@ -197,10 +197,32 @@ fn long_lists_scroll_tap_and_remember_their_place(ui: &mut Ui) {
 
     // Walk the focus 300 rows down; the list follows it.
     const DEEP: usize = 300;
+    let top = ui.frame().to_vec();
+    for _ in 0..20 {
+        press(ui, Button::Next);
+    }
+    // Once the list is scrolling, a step brings one new row near the screen
+    // and the renderer is given that one row, not the whole window again.
+    let before = ui.window_writes();
+    for _ in 20..DEEP {
+        press(ui, Button::Next);
+    }
+    let written = ui.window_writes() - before;
+    assert_eq!(written, (DEEP - 20) as u64, "one row for each step");
+    save(ui, "9-songs-deep");
+
+    // All the way back up, the screen is exactly what it was.
+    for _ in 0..DEEP {
+        press(ui, Button::Previous);
+    }
+    settle(ui);
+    assert!(
+        ui.frame() == top.as_slice(),
+        "the top of the list came back different"
+    );
     for _ in 0..DEEP {
         press(ui, Button::Next);
     }
-    save(ui, "9-songs-deep");
 
     // Tap the first row that is fully on screen. With the focus on the bottom
     // row, that is a few rows above it.

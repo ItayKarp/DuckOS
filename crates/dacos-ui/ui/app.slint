@@ -10,6 +10,8 @@
 import "fonts/InterVariable.ttf";
 
 export struct RowData {
+    // Which row of the whole list this is.
+    index: int,
     title: string,
     subtitle: string,
     chevron: bool,
@@ -311,10 +313,12 @@ component ListScreen inherits Rectangle {
     in property <string> title;
     in property <bool> large-title;
     in property <bool> can-go-back;
-    // Only the rows near the screen are given: `rows[0]` is row `first-row`
-    // of a list of `row-count`. The host moves this window as the list scrolls.
+    // Only the rows near the screen are given, out of a list of `row-count`.
+    // Each says which row of the list it is (`index`) and is placed by that,
+    // so the order of `rows` means nothing: a row keeps its place in the
+    // model for as long as it is near the screen, and scrolling replaces one
+    // entry rather than shifting them all.
     in property <[RowData]> rows;
-    in property <int> first-row;
     in property <int> row-count;
     in property <int> focus-index: -1;
     in property <length> row-height: 44px;
@@ -387,15 +391,15 @@ component ListScreen inherits Rectangle {
         content-width: self.width;
         content-height: max(self.height, root.row-count * root.row-height);
 
-        for row[i] in root.rows: ListRow {
+        for row in root.rows: ListRow {
             x: 0px;
-            y: (root.first-row + i) * root.row-height;
+            y: row.index * root.row-height;
             width: flick.width;
             height: root.row-height;
             data: row;
-            focused: root.first-row + i == root.focus-index;
+            focused: row.index == root.focus-index;
             tapped => {
-                root.row-tapped(root.first-row + i);
+                root.row-tapped(row.index);
             }
         }
     }
@@ -627,7 +631,6 @@ export component AppWindow inherits Window {
     in property <bool> list-large-title;
     in property <bool> list-can-go-back;
     in property <[RowData]> list-rows;
-    in property <int> list-first-row;
     in property <int> list-row-count;
     in property <int> list-focus: -1;
     in property <length> list-row-height: 44px;
@@ -661,7 +664,6 @@ export component AppWindow inherits Window {
         large-title: root.list-large-title;
         can-go-back: root.list-can-go-back;
         rows: root.list-rows;
-        first-row: root.list-first-row;
         row-count: root.list-row-count;
         focus-index: root.list-focus;
         row-height: root.list-row-height;

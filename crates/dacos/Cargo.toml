@@ -6,7 +6,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+dacos-audio.workspace = true
 dacos-daily.workspace = true
+dacos-library.workspace = true
 dacos-ui.workspace = true
 dacos-ui-model.workspace = true
 
