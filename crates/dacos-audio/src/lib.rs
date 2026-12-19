@@ -21,6 +21,7 @@ pub mod alsa;
 pub mod convert;
 pub mod decode;
 pub mod engine;
+pub mod file;
 pub mod route;
 pub mod service;
 pub mod volume;

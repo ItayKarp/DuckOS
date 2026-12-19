@@ -186,6 +186,8 @@ Reference points from other people's measurements: about 27 MB free on the V1 wi
 
 The stock kernel has no swap or zram; do not assume either.
 
+**Music is read with `O_DIRECT`** (2026-12-19). DACOS runs from the card, so its code can be dropped from memory whenever the system wants room for its cache, and is then read again in the middle of a frame. Songs read the usual way caused exactly that. Anything else that reads much from the card while the interface runs should go past the cache too. Locking the program in memory (`mlockall`) also works, but costs about 8 MB.
+
 ---
 
 ## 7. IPC
@@ -490,6 +492,7 @@ The look is iOS's: surfaces that seem to be glass, over something soft. The play
 - **Cards** (the tile and the device list) are painted into the same picture, with round corners, light from above and a bright rim. Drawn by the toolkit instead, a see-through gradient is rounded twice in 16 bits and shows as green and grey bands.
 - **The glow** behind Now Playing is made the same way from the album's colour, one colour sinking to near black, with the art's shadow in it. The glass of the two skip blocks and of the play mode's block is laid on it last (`glass::lay`), whatever the picture was made from. An album with a cover has its own blurred picture there instead (`art.rs`).
 - **Slint gets each picture as an image** and draws text and icons on it, so only what changes is redrawn. They exist only while they are needed: about 0.6 MB while the panel is down, 0.3 MB for each song Now Playing is ready for (the one that plays, and with the screen open the next and the previous).
+- **Screens that are left stay laid out,** hidden: two lists (a page and the one under it), the mini player and Now Playing. Laying out text is most of the work of drawing a new screen, and Slint forgets it when a screen is taken down. A hidden screen is skipped in one step when a frame is drawn.
 - **A frame has 16.8 ms,** what the panel takes for a picture, and it is drawn while the one before it is being sent. One that takes longer leaves a gap in the motion. So nothing is made in the middle of a motion. What a motion needs is made before it, in steps; if it is not ready the motion waits, for 120 ms at the most, and then begins at its beginning.
 - **Everything else** (focus bar, pressed rows, mini player, covers) is drawn by Slint: an opaque or nearly opaque gradient from light to dark and a one-pixel rim.
 - **Rules:** lists stay on plain black, where glass would have nothing behind it. White text must stay readable on the glass over a fully white screen (a test holds its brightness down). Whole-number arithmetic only, so the player and the Mac draw the same pixels.

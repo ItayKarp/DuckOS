@@ -1341,17 +1341,38 @@ export component AppWindow inherits Window {
     // For the status bar: 0 off, 1 on, 2 connected.
     in property <int> bt-status;
 
-    // The page's rows: of a list screen, or of the panel
-    in property <int> list-pinned;
-    in property <string> list-title;
-    in property <bool> list-title-rtl;
-    in property <bool> list-large-title;
-    in property <bool> list-can-go-back;
-    in property <[RowData]> list-rows;
-    in property <int> list-row-count;
-    in property <int> list-focus: -1;
-    in property <length> list-row-height: 44px;
-    in-out property <length> list-viewport-y;
+    // Two list screens, of which one is shown while the other keeps the page
+    // it last had. Laying out a page's text is most of the work of drawing it
+    // (the toolkit does it again for every screen made anew), so going back
+    // to the page before costs little. Rust says which one a page is put on.
+    in property <bool> second-list;
+    in property <string> list-a-title;
+    in property <bool> list-a-title-rtl;
+    in property <bool> list-a-large-title;
+    in property <bool> list-a-can-go-back;
+    in property <[RowData]> list-a-rows;
+    in property <int> list-a-row-count;
+    in property <int> list-a-focus: -1;
+    in property <length> list-a-row-height: 44px;
+    in-out property <length> list-a-viewport-y;
+
+    in property <string> list-b-title;
+    in property <bool> list-b-title-rtl;
+    in property <bool> list-b-large-title;
+    in property <bool> list-b-can-go-back;
+    in property <[RowData]> list-b-rows;
+    in property <int> list-b-row-count;
+    in property <int> list-b-focus: -1;
+    in property <length> list-b-row-height: 44px;
+    in-out property <length> list-b-viewport-y;
+
+    // The panel's rows
+    in property <int> panel-pinned;
+    in property <[RowData]> panel-rows;
+    in property <int> panel-row-count;
+    in property <int> panel-focus: -1;
+    in property <length> panel-row-height: 44px;
+    in-out property <length> panel-viewport-y;
 
     // Player
     in property <bool> has-track;
@@ -1413,20 +1434,21 @@ export component AppWindow inherits Window {
     callback previous();
     callback next-mode();
 
-    if root.screen == 0: list := ListScreen {
+    ListScreen {
         x: 0px;
         y: Theme.status-h;
         width: parent.width;
         height: parent.height - Theme.status-h;
-        title: root.list-title;
-        title-rtl: root.list-title-rtl;
-        large-title: root.list-large-title;
-        can-go-back: root.list-can-go-back;
-        rows: root.list-rows;
-        row-count: root.list-row-count;
-        focus-index: root.list-focus;
-        row-height: root.list-row-height;
-        viewport-y <=> root.list-viewport-y;
+        visible: root.screen == 0 && !root.second-list;
+        title: root.list-a-title;
+        title-rtl: root.list-a-title-rtl;
+        large-title: root.list-a-large-title;
+        can-go-back: root.list-a-can-go-back;
+        rows: root.list-a-rows;
+        row-count: root.list-a-row-count;
+        focus-index: root.list-a-focus;
+        row-height: root.list-a-row-height;
+        viewport-y <=> root.list-a-viewport-y;
         bottom-inset: root.has-track ? Theme.mini-h : 0px;
         row-tapped(i) => {
             root.row-tapped(i);
@@ -1436,7 +1458,32 @@ export component AppWindow inherits Window {
         }
     }
 
-    if root.screen == 0 && root.has-track: MiniPlayer {
+    ListScreen {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        visible: root.screen == 0 && root.second-list;
+        title: root.list-b-title;
+        title-rtl: root.list-b-title-rtl;
+        large-title: root.list-b-large-title;
+        can-go-back: root.list-b-can-go-back;
+        rows: root.list-b-rows;
+        row-count: root.list-b-row-count;
+        focus-index: root.list-b-focus;
+        row-height: root.list-b-row-height;
+        viewport-y <=> root.list-b-viewport-y;
+        bottom-inset: root.has-track ? Theme.mini-h : 0px;
+        row-tapped(i) => {
+            root.row-tapped(i);
+        }
+        back => {
+            root.back();
+        }
+    }
+
+    if root.has-track: MiniPlayer {
+        visible: root.screen == 0;
         x: 0px;
         y: parent.height - self.height;
         width: parent.width;
@@ -1450,7 +1497,7 @@ export component AppWindow inherits Window {
         playing: root.playing;
         mode: root.play-mode;
         title-run: root.track-title-run;
-        title-shift: root.title-shift;
+        title-shift: root.screen == 0 ? root.title-shift : 0px;
         next-mode => {
             root.next-mode();
         }
@@ -1462,7 +1509,9 @@ export component AppWindow inherits Window {
         }
     }
 
-    if root.screen == 1: NowPlayingScreen {
+    // Kept once it has been made, for the same reason as the lists.
+    if root.has-track || root.screen == 1: NowPlayingScreen {
+        visible: root.screen == 1;
         x: 0px;
         y: Theme.status-h;
         width: parent.width;
@@ -1482,7 +1531,7 @@ export component AppWindow inherits Window {
         queue-text: root.queue-text;
         mode: root.play-mode;
         title-run: root.now-title-run;
-        title-shift: root.title-shift;
+        title-shift: root.screen == 1 ? root.title-shift : 0px;
         next-mode => {
             root.next-mode();
         }
@@ -1510,12 +1559,12 @@ export component AppWindow inherits Window {
         subtitle-rtl: root.bt-subtitle-rtl;
         hint: root.bt-hint;
         glass: root.panel-glass;
-        rows: root.list-rows;
-        row-count: root.list-row-count;
-        pinned: root.list-pinned;
-        focus-index: root.list-focus;
-        row-height: root.list-row-height;
-        viewport-y <=> root.list-viewport-y;
+        rows: root.panel-rows;
+        row-count: root.panel-row-count;
+        pinned: root.panel-pinned;
+        focus-index: root.panel-focus;
+        row-height: root.panel-row-height;
+        viewport-y <=> root.panel-viewport-y;
         row-tapped(i) => {
             root.row-tapped(i);
         }

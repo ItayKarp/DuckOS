@@ -405,5 +405,15 @@ fn drive(mut ui: Ui, paced: bool, screen: Option<Box<dyn Screen>>) -> Result<Vec
         }
         drive.settle();
     }
+
+    // Screens that have been open before, and pages that have not: the first
+    // frame is the slowest one of each.
+    for row in [154.0, 200.0, 110.0] {
+        drive.frame("back to Home", |ui| ui.command(Command::Back));
+        drive.rest("back to Home");
+        drive.settle();
+        drive.tap("open another mix", 110.0, row);
+        drive.settle();
+    }
     Ok(drive.kinds)
 }

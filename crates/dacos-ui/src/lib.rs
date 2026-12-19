@@ -73,6 +73,109 @@ const WINDOW_ROWS: usize = 16;
 /// Rows kept ready above the first one on screen.
 const WINDOW_MARGIN: usize = 3;
 
+/// The places a page made of rows can be shown: one of two list screens, or
+/// the panel. Each keeps what it was last given, laid out, while another is
+/// shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    First,
+    Second,
+    Panel,
+}
+
+/// Calls one of three properties' getters or setters, by place.
+macro_rules! at {
+    ($self:ident, $first:ident, $second:ident, $panel:ident $(, $value:expr)?) => {
+        match $self.place {
+            Place::First => $self.view.$first($($value)?),
+            Place::Second => $self.view.$second($($value)?),
+            Place::Panel => $self.view.$panel($($value)?),
+        }
+    };
+}
+
+/// The rows' side of the view at one place.
+struct RowsView<'a> {
+    view: &'a AppWindow,
+    place: Place,
+}
+
+impl RowsView<'_> {
+    fn viewport_y(&self) -> f32 {
+        at!(
+            self,
+            get_list_a_viewport_y,
+            get_list_b_viewport_y,
+            get_panel_viewport_y
+        )
+    }
+    fn set_viewport_y(&self, y: f32) {
+        at!(
+            self,
+            set_list_a_viewport_y,
+            set_list_b_viewport_y,
+            set_panel_viewport_y,
+            y
+        )
+    }
+    fn row_height(&self) -> f32 {
+        at!(
+            self,
+            get_list_a_row_height,
+            get_list_b_row_height,
+            get_panel_row_height
+        )
+    }
+    fn set_row_height(&self, height: f32) {
+        at!(
+            self,
+            set_list_a_row_height,
+            set_list_b_row_height,
+            set_panel_row_height,
+            height
+        )
+    }
+    fn set_row_count(&self, count: i32) {
+        at!(
+            self,
+            set_list_a_row_count,
+            set_list_b_row_count,
+            set_panel_row_count,
+            count
+        )
+    }
+    fn set_focus(&self, row: i32) {
+        at!(
+            self,
+            set_list_a_focus,
+            set_list_b_focus,
+            set_panel_focus,
+            row
+        )
+    }
+    fn set_rows(&self, rows: ModelRc<RowData>) {
+        at!(self, set_list_a_rows, set_list_b_rows, set_panel_rows, rows)
+    }
+    /// A list screen's header; the panel has none.
+    fn set_header(&self, title: slint::SharedString, rtl: bool, large: bool, back: bool) {
+        match self.place {
+            Place::First => {
+                self.view.set_list_a_title(title);
+                self.view.set_list_a_title_rtl(rtl);
+                self.view.set_list_a_large_title(large);
+                self.view.set_list_a_can_go_back(back);
+            }
+            Place::Second => {
+                self.view.set_list_b_title(title);
+                self.view.set_list_b_title_rtl(rtl);
+                self.view.set_list_b_large_title(large);
+                self.view.set_list_b_can_go_back(back);
+            }
+            Place::Panel => {}
+        }
+    }
+}
+
 /// A touch on the panel, in panel pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Touch {
@@ -212,14 +315,15 @@ pub struct Ui {
     window: Rc<MinimalSoftwareWindow>,
     clock_ms: Rc<Cell<u64>>,
     requests: Rc<RefCell<Vec<Request>>>,
-    rows: Rc<VecModel<RowData>>,
-    /// The first row of the list that the renderer has been given.
-    window_first: usize,
+    /// Where the page on screen is shown, or the last one made of rows.
+    place: Place,
+    /// The rows given to the renderer at each place, and the first of them.
+    windows: [RowWindow; 3],
     /// How many row entries have been written to the renderer so far.
     window_writes: u64,
     /// Where each list below the top of the stack was scrolled to when it was
     /// left, so going back shows it as it was.
-    scroll_stack: Vec<f32>,
+    scroll_stack: Vec<(f32, Place)>,
     /// What Slint drew last: the current screen, at rest.
     scene: Vec<Rgb565Pixel>,
     /// A transition frame, while one is running. At rest the panel shows the
@@ -280,6 +384,12 @@ pub struct Ui {
     /// The touch in progress became a swipe that DACOS acted on, so the rest
     /// of it is kept from the toolkit.
     swallow_touch: bool,
+}
+
+#[derive(Default)]
+struct RowWindow {
+    rows: Rc<VecModel<RowData>>,
+    first: usize,
 }
 
 struct Metrics {
@@ -422,8 +532,11 @@ impl Ui {
             });
         }
 
-        let rows = Rc::new(VecModel::<RowData>::default());
-        view.set_list_rows(ModelRc::from(rows.clone()));
+        let windows: [RowWindow; 3] = Default::default();
+        for place in [Place::First, Place::Second, Place::Panel] {
+            let rows = ModelRc::from(windows[place as usize].rows.clone());
+            RowsView { view: &view, place }.set_rows(rows);
+        }
 
         let theme = view.global::<Theme>();
         let metrics = Metrics {
@@ -457,8 +570,8 @@ impl Ui {
             window,
             clock_ms,
             requests,
-            rows,
-            window_first: 0,
+            place: Place::First,
+            windows,
             window_writes: 0,
             scroll_stack: Vec::new(),
             scene: vec![Rgb565Pixel(0); WIDTH * HEIGHT],
@@ -498,6 +611,14 @@ impl Ui {
     /// The view model, for hosts that want to inspect it.
     pub fn app(&self) -> &App {
         &self.app
+    }
+
+    /// The rows' side of the view, where the page on screen is.
+    fn rows_view(&self) -> RowsView<'_> {
+        RowsView {
+            view: &self.view,
+            place: self.place,
+        }
     }
 
     /// How many list rows have been handed to the renderer since the start.
@@ -684,7 +805,7 @@ impl Ui {
                 self.frost_wanted = y < PULL_BAND && still && !self.app.controls_open();
                 if self.show_focus {
                     self.show_focus = false;
-                    self.view.set_list_focus(-1);
+                    self.rows_view().set_focus(-1);
                 }
                 self.view
                     .window()
@@ -713,11 +834,7 @@ impl Ui {
                     .and_then(|swipe| self.swipe_request(swipe, began));
                 match claimed {
                     Some(request) => {
-                        self.swallow_touch = true;
-                        self.view
-                            .window()
-                            .dispatch_event(WindowEvent::PointerExited);
-                        self.requests.borrow_mut().clear();
+                        self.take_touch();
                         self.requests.borrow_mut().extend(request);
                     }
                     None => self
@@ -774,6 +891,24 @@ impl Ui {
         }
     }
 
+    /// Keeps the rest of the touch in progress from the toolkit, and calls
+    /// off what it had begun there.
+    ///
+    /// The toolkit is told that the finger left, and that it was lifted far
+    /// from everything: the screen it was on may stay, hidden, and what had
+    /// hold of the finger there would otherwise swallow the next touch.
+    fn take_touch(&mut self) {
+        self.swallow_touch = true;
+        let window = self.view.window();
+        window.dispatch_event(WindowEvent::PointerExited);
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(-10_000.0, -10_000.0),
+            button: PointerEventButton::Left,
+        });
+        window.dispatch_event(WindowEvent::PointerExited);
+        self.requests.borrow_mut().clear();
+    }
+
     /// Takes hold of the panel if that is what the finger, now at `(x, y)`,
     /// is doing: going down from the top edge of a screen, or up on the
     /// panel. Returns true if it has.
@@ -802,11 +937,7 @@ impl Ui {
         } else if dy < 0.0 || y0 >= PULL_BAND || self.app.controls_open() {
             return false;
         }
-        self.swallow_touch = true;
-        self.view
-            .window()
-            .dispatch_event(WindowEvent::PointerExited);
-        self.requests.borrow_mut().clear();
+        self.take_touch();
         self.skip_slide = None;
         if !closing {
             let effect = self.app.open_controls();
@@ -1034,6 +1165,7 @@ impl Ui {
     /// Paints the panel's glass with a card under the tile and one under its
     /// list, as tall as its rows need, unless they are there already.
     fn lay_cards(&mut self) {
+        let row_height = self.rows_view().row_height();
         let (Some(backdrop), Some(list)) = (&mut self.backdrop, self.app.page().list()) else {
             return;
         };
@@ -1046,7 +1178,7 @@ impl Ui {
             radius: m.card_radius as usize,
         };
         let mut cards = vec![card(m.tile_y, m.tile_h)];
-        let rows = (list.rows.len() - list.pinned) as f32 * self.view.get_list_row_height();
+        let rows = (list.rows.len() - list.pinned) as f32 * row_height;
         if rows > 0.0 {
             let room = HEIGHT as f32 - m.status_h - m.panel_list_y - m.grab_h;
             cards.push(card(m.panel_list_y, rows.min(room)));
@@ -1086,7 +1218,7 @@ impl Ui {
             }
             Effect::Pushed | Effect::Popped => {
                 let from = self.frame().to_vec();
-                let left_at = -self.view.get_list_viewport_y();
+                let left_at = -self.rows_view().viewport_y();
                 // Now Playing is a sheet: it comes up over the list and goes
                 // back down, however it was opened or closed. Every other
                 // screen moves sideways.
@@ -1116,26 +1248,35 @@ impl Ui {
                 } else {
                     Motion::Pop
                 };
+                let came_from = self.place;
+                if pushed {
+                    // It is left where it is, also if it was still coasting.
+                    self.rows_view().set_viewport_y(-left_at);
+                    self.scroll_stack.push((left_at, came_from));
+                }
+                // Usually one page back; more when the panel leads back to a
+                // page further down.
+                let mut back_to = None;
+                while !pushed && self.scroll_stack.len() >= self.app.depth() {
+                    back_to = self.scroll_stack.pop();
+                }
+                self.place = match (self.app.page(), back_to) {
+                    (Page::Controls(_), _) => Place::Panel,
+                    (_, Some((_, place))) => place,
+                    // The other list screen than the last one, so that the
+                    // page now left stays as it is.
+                    (Page::List(_), None) => self.other_list(),
+                    (Page::NowPlaying, None) => came_from,
+                };
                 self.sync_page(true);
                 self.sync_player();
                 self.sync_bluetooth();
                 // A new screen starts at the top; going back returns to where
                 // the list was, not merely to its focused row.
-                let scroll = if effect == Effect::Pushed {
-                    self.scroll_stack.push(left_at);
-                    0.0
-                } else {
-                    // Usually one page back; more when the panel leads back
-                    // to a page further down.
-                    let mut scroll = 0.0;
-                    while self.scroll_stack.len() >= self.app.depth() {
-                        scroll = self.scroll_stack.pop().unwrap_or(0.0);
-                    }
-                    scroll
-                };
+                let scroll = back_to.map_or(0.0, |(scroll, _)| scroll);
                 if let Some((_, max_scroll)) = self.list_extent() {
-                    self.view
-                        .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
+                    self.rows_view()
+                        .set_viewport_y(-scroll.clamp(0.0, max_scroll));
                 }
                 self.keep_focus_visible();
                 self.sync_window(true);
@@ -1150,6 +1291,16 @@ impl Ui {
                     start_ms: self.clock_ms.get(),
                 });
             }
+        }
+    }
+
+    /// The list screen for a page opened now: not the one that shows the
+    /// nearest list below it, which is the one to come back to.
+    fn other_list(&self) -> Place {
+        let below = self.scroll_stack.iter().rev().map(|(_, place)| *place);
+        match below.into_iter().find(|place| *place != Place::Panel) {
+            Some(Place::First) => Place::Second,
+            _ => Place::First,
         }
     }
 
@@ -1174,11 +1325,12 @@ impl Ui {
         // Rows here are counted from the first one that scrolls.
         let total = list.rows.len() - list.pinned;
         let len = total.min(WINDOW_ROWS);
-        let row_height = self.view.get_list_row_height().max(1.0);
-        let scroll = (-self.view.get_list_viewport_y()).max(0.0);
+        let row_height = self.rows_view().row_height().max(1.0);
+        let scroll = (-self.rows_view().viewport_y()).max(0.0);
         let first_visible = ((scroll / row_height) as usize).min(total.saturating_sub(1));
         let first = first_visible.saturating_sub(WINDOW_MARGIN).min(total - len);
-        if !refresh && first == self.window_first && self.rows.row_count() == len {
+        let window = &self.windows[self.place as usize];
+        if !refresh && first == window.first && window.rows.row_count() == len {
             return;
         }
 
@@ -1250,24 +1402,28 @@ impl Ui {
                 trail,
             }
         };
-        if self.rows.row_count() == len {
-            // Entries that still hold the right row compare equal and are
-            // not touched, so their items stay alive under a scrolling finger.
-            for r in first..first + len {
-                let (slot, row) = (r % len, entry(r));
-                if self.rows.row_data(slot).as_ref() != Some(&row) {
-                    self.rows.set_row_data(slot, row);
-                    self.window_writes += 1;
-                }
-            }
-        } else {
-            let mut entries: Vec<RowData> = (first..first + len).map(entry).collect();
-            // Put each row in its own slot.
-            entries.sort_by_key(|row| (row.index as usize - list.pinned) % len.max(1));
-            self.window_writes += entries.len() as u64;
-            self.rows.set_vec(entries);
+        // Rows that are there are given new contents rather than thrown away
+        // and made again, which costs the toolkit far more. Entries that
+        // still hold the right row compare equal and are not touched at all,
+        // so their items stay alive under a scrolling finger.
+        while window.rows.row_count() > len {
+            window.rows.remove(window.rows.row_count() - 1);
         }
-        self.window_first = first;
+        let there = window.rows.row_count();
+        let mut new: Vec<RowData> = Vec::new();
+        for slot in 0..len {
+            // The one row of the window that belongs in this slot.
+            let row = entry(first + (slot + len - first % len) % len);
+            if slot >= there {
+                new.push(row);
+            } else if window.rows.row_data(slot).as_ref() != Some(&row) {
+                window.rows.set_row_data(slot, row);
+                self.window_writes += 1;
+            }
+        }
+        self.window_writes += new.len() as u64;
+        window.rows.extend(new);
+        self.windows[self.place as usize].first = first;
     }
 
     /// Pushes the current page into the Slint properties.
@@ -1295,36 +1451,38 @@ impl Ui {
             }
             Page::List(list) => {
                 self.view.set_screen(0);
+                self.view.set_second_list(self.place == Place::Second);
                 let (style, width) = if list.large_title {
                     (LARGE_TITLE, self.metrics.page_text_w)
                 } else {
                     (NAV_TITLE, self.metrics.nav_text_w)
                 };
-                self.view
-                    .set_list_title(self.fit(&list.title, style, width));
-                self.view.set_list_title_rtl(fit::reads_rtl(&list.title));
-                self.view.set_list_large_title(list.large_title);
-                self.view.set_list_can_go_back(self.app.depth() > 1);
+                self.rows_view().set_header(
+                    self.fit(&list.title, style, width),
+                    fit::reads_rtl(&list.title),
+                    list.large_title,
+                    self.app.depth() > 1,
+                );
             }
         }
         // The rows, which a list screen and the panel have alike.
         if let Some(list) = self.app.page().list() {
             let two_line = list.rows.iter().any(|r| !r.subtitle.is_empty());
-            self.view.set_list_row_height(if two_line {
+            self.rows_view().set_row_height(if two_line {
                 ROW_HEIGHT_TWO_LINE
             } else {
                 ROW_HEIGHT
             });
-            self.view.set_list_row_count(list.rows.len() as i32);
-            self.view.set_list_pinned(list.pinned as i32);
+            self.rows_view().set_row_count(list.rows.len() as i32);
             let on_card = matches!(self.app.page(), Page::Controls(_));
             let focus = if self.show_focus {
                 list.focus as i32
             } else {
                 -1
             };
-            self.view.set_list_focus(focus);
+            self.rows_view().set_focus(focus);
             if on_card {
+                self.view.set_panel_pinned(list.pinned as i32);
                 self.lay_cards();
             }
             if rebuild_rows {
@@ -1610,9 +1768,9 @@ impl Ui {
         if self.app.page().list().is_some_and(|list| list.is_live()) {
             self.sync_page(true);
             if let Some((_, max_scroll)) = self.list_extent() {
-                let scroll = -self.view.get_list_viewport_y();
-                self.view
-                    .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
+                let scroll = -self.rows_view().viewport_y();
+                self.rows_view()
+                    .set_viewport_y(-scroll.clamp(0.0, max_scroll));
             }
             self.keep_focus_visible();
             self.sync_window(true);
@@ -1667,7 +1825,7 @@ impl Ui {
             (header, if mini { m.mini_h } else { 0.0 })
         };
         let visible = HEIGHT as f32 - m.status_h - above - below;
-        let content = (list.rows.len() - list.pinned) as f32 * self.view.get_list_row_height();
+        let content = (list.rows.len() - list.pinned) as f32 * self.rows_view().row_height();
         Some((visible, (content - visible).max(0.0)))
     }
 
@@ -1682,18 +1840,18 @@ impl Ui {
         let Some((visible, max_scroll)) = self.list_extent() else {
             return;
         };
-        let row_height = self.view.get_list_row_height();
+        let row_height = self.rows_view().row_height();
         // A pinned row is always on screen; with it goes the list's top.
         let top = list.focus.saturating_sub(list.pinned) as f32 * row_height;
         let bottom = top + row_height;
-        let mut scroll = -self.view.get_list_viewport_y();
+        let mut scroll = -self.rows_view().viewport_y();
         if top < scroll {
             scroll = top;
         } else if bottom > scroll + visible {
             scroll = bottom - visible;
         }
-        self.view
-            .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
+        self.rows_view()
+            .set_viewport_y(-scroll.clamp(0.0, max_scroll));
     }
 }
 

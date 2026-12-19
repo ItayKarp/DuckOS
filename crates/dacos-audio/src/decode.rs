@@ -1,6 +1,5 @@
 //! A file as a stream of integer samples.
 
-use std::fs::File;
 use std::path::Path;
 
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
@@ -12,6 +11,7 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use crate::engine::Samples;
+use crate::file::MusicFile;
 
 /// What a file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn open(path: &Path) -> Result<Decoder, String> {
-        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = MusicFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let stream = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
