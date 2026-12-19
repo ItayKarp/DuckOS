@@ -142,7 +142,8 @@ fn screens_match_their_golden_images() {
     check(&ui, "10_now_playing_paused", &mut failures);
     press(&mut ui, Button::Play);
 
-    // Long-press Play goes back: the pop, midway and at rest with the mini player.
+    // Long-press Play goes back: Now Playing drops away, midway, and the
+    // album at rest with the mini player.
     ui.button(Button::Play, Press::Long);
     ui.advance(100);
     check(&ui, "11_pop_midway", &mut failures);
@@ -157,12 +158,25 @@ fn screens_match_their_golden_images() {
     ui.advance(16);
     check(&ui, "13_row_pressed", &mut failures);
     ui.touch(Touch::Up, 120.0, 20.0 + 36.0 + 44.0 * 3.0 + 22.0);
+    // Now Playing is a sheet: it comes up from the bottom over the album,
+    // and the status bar fades to its colour on the way.
+    ui.advance(100);
+    assert!(ui.is_animating());
+    check(&ui, "15_now_playing_rising", &mut failures);
     settle(&mut ui);
     assert_eq!(
         *ui.app().page(),
         Page::NowPlaying,
         "tapping a track plays it"
     );
+
+    // A volume key: the volume bar takes the status bar's place.
+    press(&mut ui, Button::VolumeUp);
+    ui.advance(200);
+    ui.advance(16);
+    check(&ui, "16_volume_bar_now_playing", &mut failures);
+    ui.advance(dacos_ui::VOLUME_BAR_MS as u32 + 200);
+    ui.advance(16);
 
     // Back to Home by touch (the back chevron), where a Now Playing row has appeared.
     for _ in 0..4 {
@@ -172,6 +186,10 @@ fn screens_match_their_golden_images() {
     }
     assert_eq!(ui.app().depth(), 1);
     check(&ui, "14_home_while_playing", &mut failures);
+    press(&mut ui, Button::VolumeDown);
+    ui.advance(200);
+    ui.advance(16);
+    check(&ui, "17_volume_bar_home", &mut failures);
 
     // Screen off: black, and navigation is ignored.
     ui.command(Command::ToggleScreen);

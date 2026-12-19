@@ -229,6 +229,17 @@ impl App {
                 let Some(wanted) = list.rows[row].track else {
                     return Effect::None;
                 };
+                // The song that is already loaded is not started again: it is
+                // shown, where it has got to, in the queue it is playing from.
+                // If it was paused it carries on, since choosing a song is
+                // asking to hear it.
+                let state = self.player.state();
+                if state.track == Some(wanted) {
+                    if !state.playing {
+                        self.player.toggle();
+                    }
+                    return self.open_now_playing();
+                }
                 let start = tracks.iter().position(|&t| t == wanted).unwrap_or(0);
                 let queue = self.catalog.queue_of(&tracks);
                 self.queue_mix = list.mix;
@@ -561,6 +572,66 @@ mod tests {
         focus_on(&mut app, "Now Playing");
         assert_eq!(app.handle(Command::Select), Effect::Pushed);
         assert_eq!(*app.page(), Page::NowPlaying);
+    }
+
+    #[test]
+    fn choosing_the_song_that_is_playing_shows_it_without_starting_it_again() {
+        let mut app = app();
+        app.handle(Command::Select); // the first mix
+        app.handle(Command::Down);
+        app.handle(Command::Down);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed); // its third song
+        let playing = app.player_state();
+        assert_eq!(playing.queue_index, 2);
+        app.tick(42_000);
+        app.handle(Command::Back);
+
+        // The same row again: Now Playing opens, 42 seconds in, same queue.
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(*app.page(), Page::NowPlaying);
+        let now = app.player_state();
+        assert_eq!(now.track, playing.track);
+        assert_eq!(now.position_ms, 42_000, "not started again");
+        assert_eq!(now.queue_index, 2);
+        assert_eq!(now.queue_len, playing.queue_len);
+        assert!(now.playing);
+
+        // Paused, and chosen again: it carries on from where it was.
+        app.handle(Command::PlayPause);
+        app.handle(Command::Back);
+        assert!(!app.player_state().playing);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        let now = app.player_state();
+        assert!(now.playing, "choosing a song is asking to hear it");
+        assert_eq!(now.position_ms, 42_000);
+
+        // Found in another list, it is still the song that is playing: the
+        // queue stays the mix it was started from.
+        while app.depth() > 1 {
+            app.handle(Command::Back);
+        }
+        focus_on(&mut app, "Songs");
+        app.handle(Command::Select);
+        let row = list(&app)
+            .rows
+            .iter()
+            .position(|r| r.track == playing.track)
+            .unwrap();
+        assert_eq!(app.activate(row), Effect::Pushed);
+        let now = app.player_state();
+        assert_eq!(now.position_ms, 42_000);
+        assert_eq!(now.queue_len, playing.queue_len);
+
+        // Any other song starts from its beginning, as before.
+        app.handle(Command::Back);
+        let other = (0..list(&app).rows.len())
+            .find(|&r| list(&app).rows[r].track != playing.track)
+            .unwrap();
+        assert_eq!(app.activate(other), Effect::Pushed);
+        let now = app.player_state();
+        assert_ne!(now.track, playing.track);
+        assert_eq!(now.position_ms, 0);
+        assert!(now.playing);
     }
 
     #[test]

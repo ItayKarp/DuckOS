@@ -55,6 +55,76 @@ pub fn slide(
     }
 }
 
+/// Writes one frame of a sheet rising over a screen, or falling away from it.
+///
+/// * `rising`: `to` comes up from the bottom edge over `from`, which stays
+///   where it is.
+/// * otherwise: `from` drops away to the bottom, uncovering `to`, which is
+///   already in place.
+/// * `progress` runs from 0.0 (all `from`) to 1.0 (all `to`).
+/// * The top `fixed_rows` rows (the status bar) do not travel with the
+///   sheet: they fade from one screen's to the other's as it moves, so the
+///   clock stays put and the bar's colour does not jump.
+///
+/// All three buffers are `width` pixels wide and the same length.
+pub fn sheet(
+    out: &mut [u16],
+    from: &[u16],
+    to: &[u16],
+    width: usize,
+    rising: bool,
+    progress: f32,
+    fixed_rows: usize,
+) {
+    debug_assert!(out.len() == from.len() && out.len() == to.len());
+    let progress = progress.clamp(0.0, 1.0);
+    let height = out.len() / width;
+    let fixed_rows = fixed_rows.min(height);
+    let travel = height - fixed_rows;
+    let shift = (((progress * travel as f32) + 0.5) as usize).min(travel);
+    // The row of the screen the sheet's top edge is at, and which of the
+    // two screens is the sheet.
+    let (top, sheet, under) = if rising {
+        (height - shift, to, from)
+    } else {
+        (fixed_rows + shift, from, to)
+    };
+
+    let weight = ((progress * 32.0) + 0.5) as u32;
+    let fixed = fixed_rows * width;
+    for ((out, &from), &to) in out[..fixed]
+        .iter_mut()
+        .zip(&from[..fixed])
+        .zip(&to[..fixed])
+    {
+        *out = mix(from, to, weight);
+    }
+    for (y, out) in out.chunks_exact_mut(width).enumerate().skip(fixed_rows) {
+        let source = if y < top {
+            &under[y * width..(y + 1) * width]
+        } else {
+            let row = fixed_rows + (y - top);
+            &sheet[row * width..(row + 1) * width]
+        };
+        out.copy_from_slice(source);
+    }
+}
+
+/// `a` and `b` mixed, `weight` parts of `b` in 32. Both are RGB565.
+///
+/// The three colours are spread into one 32-bit word with room between them,
+/// so that one multiplication does all three.
+fn mix(a: u16, b: u16, weight: u32) -> u16 {
+    const SPREAD: u32 = 0x07E0_F81F;
+    if a == b {
+        return a;
+    }
+    let a = (u32::from(a) | u32::from(a) << 16) & SPREAD;
+    let b = (u32::from(b) | u32::from(b) << 16) & SPREAD;
+    let mixed = (a + (b.wrapping_sub(a).wrapping_mul(weight.min(32)) >> 5)) & SPREAD;
+    (mixed | mixed >> 16) as u16
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +184,72 @@ mod tests {
         slide(&mut out, &from, &to, W, true, 0.25, 1);
         assert_eq!(out[..W], to[..W]);
         assert_ne!(out[W..2 * W], to[W..2 * W]);
+    }
+
+    #[test]
+    fn a_sheet_starts_on_the_old_screen_and_ends_on_the_new_one() {
+        let (from, to) = buffers();
+        for rising in [true, false] {
+            for fixed in [0, 1] {
+                let mut out = vec![0u16; W * H];
+                sheet(&mut out, &from, &to, W, rising, 0.0, fixed);
+                assert_eq!(out, from, "rising={rising} fixed={fixed}");
+                sheet(&mut out, &from, &to, W, rising, 1.0, fixed);
+                assert_eq!(out, to, "rising={rising} fixed={fixed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rising_sheet_covers_the_bottom_and_leaves_the_rest_still() {
+        let (from, to) = buffers();
+        let mut out = vec![0u16; W * H];
+        sheet(&mut out, &from, &to, W, true, 0.5, 0);
+        // Half way: the top two rows are the old screen, unmoved; the bottom
+        // two are the top two rows of the sheet.
+        assert_eq!(out[..2 * W], from[..2 * W]);
+        assert_eq!(out[2 * W..], to[..2 * W]);
+    }
+
+    #[test]
+    fn a_falling_sheet_uncovers_the_screen_underneath_from_the_top() {
+        let (from, to) = buffers();
+        let mut out = vec![0u16; W * H];
+        sheet(&mut out, &from, &to, W, false, 0.5, 0);
+        assert_eq!(out[..2 * W], to[..2 * W], "underneath, already in place");
+        assert_eq!(out[2 * W..], from[..2 * W], "the sheet's top, moved down");
+    }
+
+    #[test]
+    fn the_status_bar_fades_while_a_sheet_moves() {
+        // One row of status bar, black on the old screen and white on the new.
+        let from = vec![0x0000u16; W * H];
+        let to = vec![0xFFFFu16; W * H];
+        let mut out = vec![0u16; W * H];
+        sheet(&mut out, &from, &to, W, true, 0.5, 1);
+        // Half way between, rounded down: mid grey (15, 31, 15), the same
+        // across the row.
+        assert_eq!(out[0], 0x7BEF);
+        assert!(out[..W].iter().all(|&p| p == out[0]));
+        // Below it the sheet has come half way up the three rows left:
+        // rounded, two of them.
+        assert_eq!(out[W..2 * W], from[W..2 * W]);
+        assert_eq!(out[2 * W..], to[2 * W..]);
+    }
+
+    #[test]
+    fn mixing_ends_exactly_on_each_colour() {
+        for (a, b) in [
+            (0x0000, 0xFFFF),
+            (0xFFFF, 0x0000),
+            (0x1234, 0xFEDC),
+            (0xF800, 0x001F),
+        ] {
+            assert_eq!(mix(a, b, 0), a);
+            assert_eq!(mix(a, b, 32), b);
+        }
+        // A quarter of the way from black to pure red (31): 7.
+        assert_eq!(mix(0x0000, 0xF800, 8), 7 << 11);
     }
 
     #[test]

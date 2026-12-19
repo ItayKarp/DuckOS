@@ -8,22 +8,39 @@
 //! so the level has to be remembered here, and anything that sets them must
 //! never fall back to 0 by accident.
 
-/// The loudest step of the user's scale.
-pub const MAX_STEP: u8 = 40;
-/// Units of attenuation between neighbouring steps: 1.5 dB at half a decibel a unit.
-const UNITS_PER_STEP: u16 = 3;
+/// The loudest step of the user's scale: volume runs from 0 to 100, as on
+/// the stock player and most others.
+pub const MAX_STEP: u8 = 100;
 /// The control value that means silence.
 pub const SILENT: u8 = 255;
 
+/// Below this step, each step is a whole decibel, not half of one.
+const FINE_FROM: u8 = 40;
+/// Below this step, each step is two decibels.
+const MIDDLE_FROM: u8 = 10;
+
 /// The attenuation to write to the volume controls for a step of the scale.
 ///
-/// Step 0 is silence. Step 1 is the quietest sound (58.5 dB down) and each
-/// step up is 1.5 dB louder, until `MAX_STEP` is full volume.
+/// Step 0 is silence and step 100 is full volume. In between the steps are
+/// finest where people listen and coarser where it is too quiet to tell
+/// small steps apart, so that 100 steps reach from 78 dB down to full:
+///
+/// | steps     | each step | from       | to         |
+/// |-----------|-----------|------------|------------|
+/// | 1 to 10   | 2 dB      | 78 dB down | 60 dB down |
+/// | 10 to 40  | 1 dB      | 60 dB down | 30 dB down |
+/// | 40 to 100 | 0.5 dB    | 30 dB down | full       |
 pub fn attenuation(step: u8) -> u8 {
-    match step.min(MAX_STEP) {
-        0 => SILENT,
-        step => (u16::from(MAX_STEP - step) * UNITS_PER_STEP) as u8,
-    }
+    let step = step.min(MAX_STEP);
+    let fine = u16::from(MAX_STEP - FINE_FROM);
+    let middle = fine + 2 * u16::from(FINE_FROM - MIDDLE_FROM);
+    let units = match step {
+        0 => return SILENT,
+        s if s >= FINE_FROM => u16::from(MAX_STEP - s),
+        s if s >= MIDDLE_FROM => fine + 2 * u16::from(FINE_FROM - s),
+        s => middle + 4 * u16::from(MIDDLE_FROM - s),
+    };
+    units as u8
 }
 
 /// How far below full volume a step is, in decibels, for showing to a person.
@@ -84,17 +101,31 @@ mod tests {
 
     #[test]
     fn the_scale_runs_from_silence_to_full_volume() {
+        assert_eq!(MAX_STEP, 100, "volume is 0 to 100");
         assert_eq!(attenuation(0), 255, "silence");
-        assert_eq!(attenuation(1), 117, "58.5 dB down");
+        assert_eq!(attenuation(1), 156, "78 dB down");
+        assert_eq!(attenuation(10), 120, "60 dB down");
+        assert_eq!(attenuation(40), 60, "30 dB down");
         assert_eq!(attenuation(MAX_STEP), 0, "full volume");
         assert_eq!(attenuation(200), 0, "past the end is the end");
-        // Louder steps never attenuate more.
+        // Every step up is louder: by 2 dB at the bottom, 1 dB in the
+        // middle and half a decibel from 40 up.
         for step in 1..MAX_STEP {
-            assert_eq!(attenuation(step) - attenuation(step + 1), 3);
+            let wanted = match step {
+                1..=9 => 4,
+                10..=39 => 2,
+                _ => 1,
+            };
+            assert_eq!(
+                attenuation(step) - attenuation(step + 1),
+                wanted,
+                "step {step}"
+            );
         }
         assert_eq!(decibels(0), None);
         assert_eq!(decibels(MAX_STEP), Some(0.0));
-        assert_eq!(decibels(20), Some(-30.0));
+        assert_eq!(decibels(70), Some(-15.0));
+        assert_eq!(decibels(25), Some(-45.0));
     }
 
     #[test]
@@ -114,13 +145,13 @@ mod tests {
         assert!(v.down());
         assert_eq!(v.step(), 19);
         assert!(v.up());
-        assert_eq!(v.attenuation(), 60);
+        assert_eq!(v.attenuation(), 100);
 
         let mut quiet = Volume::new(1, 40);
         assert!(quiet.down());
         assert_eq!(quiet.attenuation(), 255);
         assert!(!quiet.down(), "nothing below silence");
 
-        assert_eq!(Volume::new(10, 99).ceiling(), MAX_STEP);
+        assert_eq!(Volume::new(10, 200).ceiling(), MAX_STEP);
     }
 }

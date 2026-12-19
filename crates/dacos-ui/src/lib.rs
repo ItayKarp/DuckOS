@@ -14,6 +14,7 @@
 mod compositor;
 
 mod fit;
+mod gesture;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -25,7 +26,7 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
 
-pub use compositor::{ease_out_cubic, slide};
+pub use compositor::{ease_out_cubic, sheet, slide};
 
 slint::include_modules!();
 
@@ -36,6 +37,9 @@ pub const HEIGHT: usize = 320;
 
 /// Length of a push or pop transition.
 pub const TRANSITION_MS: u64 = 320;
+
+/// How long the volume bar stays after the last press of a volume key.
+pub const VOLUME_BAR_MS: u64 = 1500;
 
 const ROW_HEIGHT: f32 = 44.0;
 const ROW_HEIGHT_TWO_LINE: f32 = 54.0;
@@ -109,8 +113,21 @@ enum Request {
     Previous,
 }
 
+/// How one screen gives way to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Motion {
+    /// The new screen slides in from the right.
+    Push,
+    /// The old screen slides out to the right.
+    Pop,
+    /// Now Playing comes up from the bottom, over the list.
+    Rise,
+    /// Now Playing drops away to the bottom, uncovering the list.
+    Fall,
+}
+
 struct Transition {
-    push: bool,
+    motion: Motion,
     /// The frame that was on screen when the transition began.
     from: Vec<u16>,
     start_ms: u64,
@@ -145,6 +162,16 @@ pub struct Ui {
     fitter: fit::Fitter,
     /// The track whose texts the player's two screens were last given.
     shown_track: Option<[String; 4]>,
+    /// When the volume bar goes away again, on the interface's clock, while
+    /// it is showing.
+    volume_until: Option<u64>,
+    /// The volume the bar was last given, 0 to 100.
+    shown_volume: Option<u8>,
+    /// Watches the finger for swipes.
+    gesture: gesture::Recognizer,
+    /// The touch in progress became a swipe that DACOS acted on, so the rest
+    /// of it is kept from the toolkit.
+    swallow_touch: bool,
 }
 
 struct Metrics {
@@ -299,6 +326,10 @@ impl Ui {
             metrics,
             fitter: fit::Fitter::default(),
             shown_track: None,
+            volume_until: None,
+            shown_volume: None,
+            gesture: gesture::Recognizer::default(),
+            swallow_touch: false,
         };
         ui.sync_page(true);
         ui.sync_player();
@@ -362,29 +393,88 @@ impl Ui {
             }
         }
         let effect = self.app.handle(command);
+        if matches!(command, Command::VolumeUp | Command::VolumeDown) && self.app.screen_on() {
+            // Also when the volume did not move, so that a press at either
+            // end shows that it is at the end.
+            self.show_volume();
+        }
         self.apply(effect);
     }
 
+    /// Shows the volume bar, or keeps it showing, for [`VOLUME_BAR_MS`].
+    fn show_volume(&mut self) {
+        self.volume_until = Some(self.clock_ms.get() + VOLUME_BAR_MS);
+        self.view.set_volume_visible(true);
+    }
+
+    /// True while the volume bar is on screen.
+    pub fn volume_bar_showing(&self) -> bool {
+        self.volume_until.is_some()
+    }
+
     /// A touch at panel coordinates `(x, y)`.
+    ///
+    /// Taps and scrolling are the toolkit's business and every touch is
+    /// passed on to it. Swipes are DACOS's own:
+    ///
+    /// - **right**, anywhere: back one level, as the back arrow does;
+    /// - **down** on Now Playing: back to the list it was opened from;
+    /// - **up** from the mini player: opens Now Playing.
+    ///
+    /// A swipe is acted on while the finger is still down, as soon as it has
+    /// gone far enough. From then on the touch is kept from the toolkit, and
+    /// what it had begun (a row shown as pressed) is called off, so a swipe
+    /// never also counts as a tap on what was under it.
     pub fn touch(&mut self, kind: Touch, x: f32, y: f32) {
         if !self.app.screen_on() {
             return;
         }
         let position = LogicalPosition::new(x, y);
-        let window = self.view.window();
         match kind {
             Touch::Down => {
+                self.gesture.down(x, y);
+                self.swallow_touch = false;
                 if self.show_focus {
                     self.show_focus = false;
                     self.view.set_list_focus(-1);
                 }
-                window.dispatch_event(WindowEvent::PointerPressed {
-                    position,
-                    button: PointerEventButton::Left,
-                });
+                self.view
+                    .window()
+                    .dispatch_event(WindowEvent::PointerPressed {
+                        position,
+                        button: PointerEventButton::Left,
+                    });
             }
-            Touch::Move => window.dispatch_event(WindowEvent::PointerMoved { position }),
+            Touch::Move => {
+                if self.swallow_touch {
+                    return;
+                }
+                let began = self.gesture.start();
+                let claimed = self
+                    .gesture
+                    .moved(x, y)
+                    .and_then(|swipe| self.swipe_request(swipe, began));
+                match claimed {
+                    Some(request) => {
+                        self.swallow_touch = true;
+                        self.view
+                            .window()
+                            .dispatch_event(WindowEvent::PointerExited);
+                        self.requests.borrow_mut().clear();
+                        self.requests.borrow_mut().extend(request);
+                    }
+                    None => self
+                        .view
+                        .window()
+                        .dispatch_event(WindowEvent::PointerMoved { position }),
+                }
+            }
             Touch::Up => {
+                self.gesture.up();
+                if std::mem::take(&mut self.swallow_touch) {
+                    return;
+                }
+                let window = self.view.window();
                 window.dispatch_event(WindowEvent::PointerReleased {
                     position,
                     button: PointerEventButton::Left,
@@ -406,6 +496,34 @@ impl Ui {
         }
     }
 
+    /// What a swipe asks for where it happened, or `None` if this swipe is
+    /// not DACOS's to act on and the touch stays with the toolkit (a finger
+    /// going up or down a list is scrolling it).
+    ///
+    /// `Some(None)` is a swipe that is claimed and does nothing: sideways
+    /// where there is nothing to go back to, or to the left. It is still not
+    /// a tap.
+    fn swipe_request(
+        &self,
+        swipe: gesture::Swipe,
+        began: Option<(f32, f32)>,
+    ) -> Option<Option<Request>> {
+        use gesture::Swipe;
+        let on_now_playing = matches!(self.app.page(), Page::NowPlaying);
+        match swipe {
+            Swipe::Right => Some(Some(Request::Back)),
+            Swipe::Left => Some(None),
+            Swipe::Down if on_now_playing => Some(Some(Request::Back)),
+            Swipe::Up if !on_now_playing => {
+                let mini_top = HEIGHT as f32 - self.metrics.mini_h;
+                let from_mini = self.app.player_state().track.is_some()
+                    && began.is_some_and(|(_, y)| y >= mini_top);
+                from_mini.then_some(Some(Request::OpenNowPlaying))
+            }
+            Swipe::Up | Swipe::Down => None,
+        }
+    }
+
     /// Lets `elapsed_ms` pass: playback moves on, animations step, and the
     /// frame is redrawn if anything changed. Returns true if
     /// [`frame`](Self::frame) is different from before.
@@ -416,6 +534,7 @@ impl Ui {
             self.mark_playing_rows();
         }
         self.sync_player();
+        self.sync_volume();
 
         slint::platform::update_timers_and_animations();
         // A flick may have scrolled the list since the last frame.
@@ -431,15 +550,27 @@ impl Ui {
                 let progress = ease_out_cubic((now - t.start_ms) as f32 / TRANSITION_MS as f32);
                 let to: &[u16] = bytemuck::cast_slice(&self.scene);
                 let fixed_rows = self.metrics.status_h as usize;
-                slide(
-                    &mut self.out,
-                    &t.from,
-                    to,
-                    WIDTH,
-                    t.push,
-                    progress,
-                    fixed_rows,
-                );
+                let out = &mut self.out;
+                match t.motion {
+                    Motion::Push | Motion::Pop => slide(
+                        out,
+                        &t.from,
+                        to,
+                        WIDTH,
+                        t.motion == Motion::Push,
+                        progress,
+                        fixed_rows,
+                    ),
+                    Motion::Rise | Motion::Fall => sheet(
+                        out,
+                        &t.from,
+                        to,
+                        WIDTH,
+                        t.motion == Motion::Rise,
+                        progress,
+                        fixed_rows,
+                    ),
+                }
                 true
             }
             Some(_) => {
@@ -467,6 +598,18 @@ impl Ui {
             Effect::Pushed | Effect::Popped => {
                 let from = self.frame().to_vec();
                 let left_at = -self.view.get_list_viewport_y();
+                // Now Playing is a sheet: it comes up over the list and goes
+                // back down, however it was opened or closed. Every other
+                // screen moves sideways.
+                let motion = if *self.app.page() == Page::NowPlaying {
+                    Motion::Rise
+                } else if self.view.get_screen() == 1 {
+                    Motion::Fall
+                } else if effect == Effect::Pushed {
+                    Motion::Push
+                } else {
+                    Motion::Pop
+                };
                 self.sync_page(true);
                 self.sync_player();
                 // A new screen starts at the top; going back returns to where
@@ -485,7 +628,7 @@ impl Ui {
                 self.sync_window(true);
                 if self.app.screen_on() {
                     self.transition = Some(Transition {
-                        push: effect == Effect::Pushed,
+                        motion,
                         from,
                         start_ms: self.clock_ms.get(),
                     });
@@ -672,6 +815,32 @@ impl Ui {
         let left = state.duration_ms.saturating_sub(state.position_ms);
         self.view
             .set_remaining(format!("-{}", clock_text(left)).into());
+    }
+
+    /// Keeps the volume bar's level right, and takes the bar away when its
+    /// time is up.
+    ///
+    /// The level is read from the player every frame, not set when the key
+    /// is pressed: the real player turns the volume on its own thread, a
+    /// moment after it is asked. If the volume changes while the bar is not
+    /// showing (nothing does that today), the bar comes up for it.
+    fn sync_volume(&mut self) {
+        let volume = self.app.player_state().volume.min(100);
+        if self.shown_volume != Some(volume) {
+            let changed = self.shown_volume.is_some();
+            self.shown_volume = Some(volume);
+            self.view.set_volume(i32::from(volume));
+            if changed && self.app.screen_on() {
+                self.show_volume();
+            }
+        }
+        if self
+            .volume_until
+            .is_some_and(|until| self.clock_ms.get() >= until)
+        {
+            self.volume_until = None;
+            self.view.set_volume_visible(false);
+        }
     }
 
     /// `text` as it should be given to the toolkit for a box `width` wide:

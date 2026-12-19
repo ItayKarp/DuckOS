@@ -843,9 +843,10 @@ mod tests {
             Page::NowPlaying => panic!("on Now Playing"),
         }
         assert_ne!(ui.frame(), home.as_slice(), "the focus bar has moved");
-        // The two steps and the short Play; the long press comes from the
-        // clock, not from an edge, so it is not timed.
-        assert_eq!(report.press_samples, 3, "{report:?}");
+        // The two steps, the short Play, and the first volume key, which
+        // brings up the volume bar; the long press comes from the clock, not
+        // from an edge, so it is not timed.
+        assert_eq!(report.press_samples, 4, "{report:?}");
         assert!(report.press_to_shown.slowest < 40.0, "{report:?}");
         assert!(report.to_text().contains("press to picture"));
     }

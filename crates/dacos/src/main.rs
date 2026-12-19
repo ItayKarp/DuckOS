@@ -117,7 +117,7 @@ fn main() -> ExitCode {
         Some("run") => {
             let usage = || {
                 eprintln!(
-                    "usage: dacos run --music <folder> [--library <index file>] [--seconds <n>] [--volume <0-40>] [--max-volume <0-40>]"
+                    "usage: dacos run --music <folder> [--library <index file>] [--seconds <n>] [--volume <0-100>] [--max-volume <0-100>]"
                 );
                 ExitCode::from(64)
             };
@@ -126,7 +126,8 @@ fn main() -> ExitCode {
                 music: std::path::PathBuf::new(),
                 library: None,
                 volume: play::DEFAULT_VOLUME,
-                ceiling: play::DEFAULT_CEILING,
+                // The whole scale, unless a limit is asked for.
+                ceiling: dacos_audio::volume::MAX_STEP,
                 seconds: 300,
                 device: "/dev/fb0".into(),
             };
@@ -146,8 +147,8 @@ fn main() -> ExitCode {
                         };
                         match flag.as_str() {
                             "--seconds" => options.seconds = n,
-                            "--volume" => options.volume = n.min(40) as u8,
-                            _ => options.ceiling = n.min(40) as u8,
+                            "--volume" => options.volume = n.min(100) as u8,
+                            _ => options.ceiling = n.min(100) as u8,
                         }
                     }
                     _ => return usage(),
@@ -171,7 +172,7 @@ fn main() -> ExitCode {
         Some("play") => {
             let usage = || {
                 eprintln!(
-                    "usage: dacos play [--volume <0-40>] [--max-volume <0-40>] [--wav <out.wav> | --check] <file>..."
+                    "usage: dacos play [--volume <0-100>] [--max-volume <0-100>] [--wav <out.wav> | --check] <file>..."
                 );
                 ExitCode::from(64)
             };
@@ -251,8 +252,8 @@ fn main() -> ExitCode {
                 "  {:<10}play files through the DAC; volume keys, Play pauses, skip keys, Power ends",
                 "play"
             );
-            eprintln!("            --volume <0-40>      level to start at (default 10, quiet)");
-            eprintln!("            --max-volume <0-40>  level the keys cannot pass (default 24)");
+            eprintln!("            --volume <0-100>     level to start at (default 25, quiet)");
+            eprintln!("            --max-volume <0-100> level the keys cannot pass (default 52)");
             eprintln!(
                 "            --wav <out.wav>      decode one file to a WAV file instead of playing"
             );

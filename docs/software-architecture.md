@@ -307,7 +307,7 @@ GPUI needs a Vulkan-capable GPU and has no CPU renderer. v0.1 already named **Sl
 |---|---|---|
 | Toolkit | **Slint 1.x, software renderer**, default features off, GPLv3 licence option | Native RGB565 pixel type, partial and line-by-line rendering; ran on a 264 KB microcontroller at 320×240. The royalty-free licence excludes embedded devices; GPLv3 is free and only binds if DACOS is distributed. |
 | Platform glue | A custom `slint::platform::Platform` in `dacos-ui`: one off-screen window and a clock the host drives | Skips Slint's stock Linux backend, which pulls in libinput, udev, xkbcommon and fontconfig. The device host (`dacos-fb`, planned) adds `mmap` of `/dev/fb0` and raw evdev for touch and keys. |
-| Compositor (in `dacos-ui`) | RGB565 frame blitter that DACOS owns | Snapshot push/pop slides with parallax today. Planned: one-multiply 565 alpha, dimming, sheets. This is what makes the iOS-style motion cheap. |
+| Compositor (in `dacos-ui`) | RGB565 frame blitter that DACOS owns | Snapshot push/pop slides with parallax, and a sheet that rises from the bottom over a still screen (Now Playing), with the status bar's rows faded by a one-multiply 565 mix. Planned: dimming behind the sheet, rounded sheet corners. This is what makes the iOS-style motion cheap. |
 | Images | Decode and scale art on a worker thread; cache 240 px and 36–44 px variants as RGB565; one pre-blurred, darkened, dithered 240×320 background per track | Handed to Slint as pixel buffers |
 | Text | **Inter** (Regular / Semibold / Bold) for Latin, Cyrillic and Greek; **Noto Sans Hebrew** for Hebrew, handed to Slint as a fallback font; `fontdue` + an LRU glyph cache kept in reserve for scripts Slint cannot draw | See risk below |
 | Icons | Lucide or Phosphor, pre-rasterised to alpha masks at 20 / 24 / 28 px | ISC / MIT |
@@ -418,11 +418,13 @@ Today's mixes are reused until 04:00 tomorrow, or until the library or the event
 | Lucide or Phosphor icons | Six icons drawn as simple vector paths in `app.slint` | No icon set was downloaded. They are original shapes; swap in an open set later if wanted. |
 | Momentum scrolling with rubber-band overscroll | Slint's built-in flickable list | It scrolls by touch and follows the button focus, but has no iOS-style bounce. Moving the list into the compositor is the planned fix. |
 | Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
-| Swipe-back gesture | Not built | Back is the chevron, or a long press on Play. |
+| Swipe-back gesture | A swipe right goes back (also: down leaves Now Playing, up from the mini player opens it). Recognised in `dacos-ui` (`gesture.rs`) while the finger is down; the slide then plays by itself | Binding the slide to the finger, with release completing or cancelling by velocity, is still to do. It needs the screen underneath drawn before the swipe is committed. |
 | Blurred album-art background, real artwork | A darkened gradient of the album's placeholder colour | No image pipeline yet. |
 | Lists of any length | Done in the renderer: 16 rows at a time (48 until 2026-12-19; every row held costs time on every frame, so fewer is faster), each keeping its own slot so that scrolling by a row rewrites one entry (measured: 0.3 ms per focus step on a 20,000-row list on the Mac, against 38 ms with every row instantiated) | The view model still builds every row of a page when it opens. Fine on the Mac; on the player the rows must be paged from the database. |
 | "Why this track?" as its own sheet | The reason replaces the queue position in Now Playing's header for tracks started from a mix | One line, about 24 characters. Enough for v0's reasons. |
-| Mini-player rising into a sheet, collapsing large title | Not built | The mini-player opens Now Playing with the same horizontal slide. |
+| Mini-player rising into a sheet | Now Playing rises from the bottom edge as a whole screen and falls away again, however it is opened or closed | The mini player does not grow into it; square corners; nothing dims behind; it does not follow the finger. |
+| Collapsing large title | Not built | |
+| Volume display | A bar in the status bar's place for 1.5 s after a volume key: a track and the number, 0 to 100. A held key speeds up (180 ms a step, down to 35 ms after 5 s) | Display only; cannot be dragged. No volume limit setting yet. |
 
 ### 10.7 Legal line (a risk summary, not legal advice)
 

@@ -62,7 +62,7 @@ impl FakePlayer {
 
 /// Pressing "previous" this far into a track restarts it instead of going back.
 const RESTART_AFTER_MS: u32 = 3_000;
-const VOLUME_STEP: i16 = 2;
+const VOLUME_STEP: i16 = 1;
 
 impl Player for FakePlayer {
     fn state(&self) -> PlayerState {

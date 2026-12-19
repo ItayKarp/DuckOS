@@ -148,7 +148,7 @@ fn a_queue_plays_through_and_stops_at_its_end() {
     );
     assert_eq!(
         seen.levels,
-        [90, 90, 90],
+        [120, 120, 120],
         "the level is set before every start"
     );
 }
@@ -202,11 +202,11 @@ fn pause_next_previous_and_volume() {
     drop(service);
     let seen = seen.lock().unwrap();
     assert!(
-        seen.levels.iter().all(|&l| l >= 60),
+        seen.levels.iter().all(|&l| l >= 100),
         "never past the ceiling: {:?}",
         seen.levels
     );
-    assert!(seen.levels.contains(&60) && seen.levels.contains(&72));
+    assert!(seen.levels.contains(&100) && seen.levels.contains(&108));
     assert_eq!(seen.finishes, 0);
 }
 

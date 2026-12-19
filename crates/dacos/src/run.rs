@@ -59,7 +59,7 @@ impl RealPlayer {
             queue: Vec::new(),
             sent: Vec::new(),
             state: PlayerState {
-                volume: percent(status.volume_step),
+                volume: status.volume_step,
                 ..PlayerState::default()
             },
             awaiting: None,
@@ -69,7 +69,7 @@ impl RealPlayer {
 
     fn refresh(&mut self) {
         let status = self.service.status();
-        self.state.volume = percent(status.volume_step);
+        self.state.volume = status.volume_step;
         if let Some(wanted) = self.awaiting {
             if status.plays < wanted {
                 // Still describes what was playing before. Keep the guess.
@@ -104,11 +104,6 @@ impl RealPlayer {
             0
         };
     }
-}
-
-/// The audio's volume step as the interface's 0 to 100.
-fn percent(step: u8) -> u8 {
-    (u16::from(step) * 100 / u16::from(dacos_audio::volume::MAX_STEP)) as u8
 }
 
 impl Player for RealPlayer {
@@ -374,7 +369,7 @@ mod tests {
         );
         let mut player = RealPlayer::new(service, paths);
         assert_eq!(player.state().track, None);
-        assert_eq!(player.state().volume, 50);
+        assert_eq!(player.state().volume, 20);
 
         // Asked to start at the one without a file: the next that has one plays.
         player.play_queue(vec![(10, 20_000), (20, 5_000), (30, 20_000)], 1);
@@ -401,7 +396,7 @@ mod tests {
         let paused = until(&mut player, "the pause", |s| !s.playing);
         assert_eq!(paused.track, Some(10));
         player.volume_by(2);
-        until(&mut player, "the volume", |s| s.volume == 55);
+        until(&mut player, "the volume", |s| s.volume == 22);
         player.toggle();
         player.next();
         until(&mut player, "the last track", |s| {

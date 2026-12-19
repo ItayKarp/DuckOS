@@ -82,6 +82,18 @@ component BackChevron inherits Path {
     stroke-width: 2px;
 }
 
+// On Now Playing, which goes away downwards.
+component DownChevron inherits Path {
+    in property <color> ink: Theme.label;
+    width: 16px;
+    height: 9px;
+    viewbox-width: 16;
+    viewbox-height: 9;
+    commands: "M 1 1 L 8 8 L 15 1";
+    stroke: ink;
+    stroke-width: 2px;
+}
+
 component PlayIcon inherits Path {
     in property <color> ink: Theme.label;
     viewbox-width: 24;
@@ -112,6 +124,60 @@ component PreviousIcon inherits Path {
     viewbox-height: 24;
     commands: "M 21 5 L 11 12 L 21 19 Z M 11 5 L 3 12 L 11 19 Z";
     fill: ink;
+}
+
+component SpeakerIcon inherits Path {
+    in property <color> ink: Theme.label;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 12;
+    viewbox-height: 12;
+    // The body and cone of a loudspeaker, and one wave.
+    commands: "M 1 4.5 L 3.5 4.5 L 7 1.5 L 7 10.5 L 3.5 7.5 L 1 7.5 Z M 9 3.5 Q 11 6 9 8.5";
+    fill: ink;
+    stroke: ink;
+    stroke-width: 1px;
+}
+
+// Shown in place of the status bar for a moment when the volume changes:
+// a loudspeaker, a track filled in proportion, and the number, 0 to 100.
+component VolumeBar inherits Rectangle {
+    in property <int> volume;
+    height: Theme.status-h;
+
+    SpeakerIcon {
+        x: Theme.margin;
+        y: (parent.height - self.height) / 2;
+    }
+
+    Rectangle {
+        x: Theme.margin + 20px;
+        y: (parent.height - self.height) / 2;
+        // Room on the right for three figures.
+        width: parent.width - self.x - Theme.margin - 28px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.label-3;
+        Rectangle {
+            x: 0px;
+            width: parent.width * clamp(root.volume, 0, 100) / 100;
+            height: parent.height;
+            border-radius: 2px;
+            background: Theme.label;
+        }
+    }
+
+    Text {
+        x: parent.width - Theme.margin - self.width;
+        width: 24px;
+        height: parent.height;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: root.volume;
+        font-size: 12px;
+        font-weight: 600;
+        color: Theme.label;
+    }
 }
 
 component StatusBar inherits Rectangle {
@@ -462,16 +528,9 @@ component NowPlayingScreen inherits Rectangle {
             x: 0px;
             width: 44px;
             background: back-area.pressed ? #ffffff22 : transparent;
-            BackChevron {
+            DownChevron {
                 x: Theme.margin;
                 y: (parent.height - self.height) / 2;
-                ink: Theme.label;
-            }
-
-            back-area := TouchArea {
-                clicked => {
-                    root.back();
-                }
             }
         }
 
@@ -570,6 +629,20 @@ component NowPlayingScreen inherits Rectangle {
         font-size: 12px;
         font-weight: 500;
         color: Theme.label-2;
+    }
+
+    // The way out, for a thumb. Far larger than the mark it belongs to, which
+    // alone shows the press: the left half of the screen's top, from the very
+    // edge (over the status bar, which is above this screen) down past the
+    // header onto the corner of the art. 120 by 70 pixels is 15 by 9 mm.
+    back-area := TouchArea {
+        x: 0px;
+        y: -Theme.status-h;
+        width: 120px;
+        height: Theme.status-h + 50px;
+        clicked => {
+            root.back();
+        }
     }
 
     // Transport: 56 px hit areas, play/pause largest.
@@ -704,6 +777,10 @@ export component AppWindow inherits Window {
         letter-spacing: root.measure-spacing;
     }
 
+    // The volume bar: shown for a moment after the volume keys are used.
+    in property <bool> volume-visible;
+    in property <int> volume;
+
     callback row-tapped(int);
     callback back();
     callback open-now-playing();
@@ -789,6 +866,17 @@ export component AppWindow inherits Window {
         battery: root.battery;
         playing: root.playing;
         background: root.screen == 1 ? transparent : Theme.bg;
+        opacity: root.volume-visible ? 0 : 1;
+        animate opacity { duration: 150ms; }
+    }
+
+    VolumeBar {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        volume: root.volume;
+        opacity: root.volume-visible ? 1 : 0;
+        animate opacity { duration: 150ms; }
     }
 
     // Screen off: black, and touch is swallowed. Buttons stay live in Rust.

@@ -129,7 +129,7 @@ fn files_are_decoded_exactly_and_played_in_order() {
     }
     assert_eq!(out.finishes, 2);
     // The level is set before each start, and it is the quiet one asked for.
-    assert_eq!(out.log, ["level 90", "start", "level 90", "start"]);
+    assert_eq!(out.log, ["level 120", "start", "level 120", "start"]);
     assert!(lines[0].starts_with("playing "), "{lines:?}");
 }
 
@@ -192,11 +192,11 @@ fn the_keys_are_obeyed_and_the_ceiling_holds() {
     );
     assert_eq!(
         out.levels[..2],
-        [63, 60],
+        [102, 100],
         "the start level, then one step up and no more"
     );
     assert!(
-        out.levels.iter().all(|&l| l >= 60),
+        out.levels.iter().all(|&l| l >= 100),
         "never past the ceiling: {:?}",
         out.levels
     );

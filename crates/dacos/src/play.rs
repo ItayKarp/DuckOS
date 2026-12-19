@@ -28,8 +28,8 @@ pub struct Options {
 
 /// Quiet on purpose: about 45 dB below full volume to start, and the keys
 /// stop about 24 dB below it unless told otherwise.
-pub const DEFAULT_VOLUME: u8 = 10;
-pub const DEFAULT_CEILING: u8 = 24;
+pub const DEFAULT_VOLUME: u8 = 25;
+pub const DEFAULT_CEILING: u8 = 52;
 
 pub fn run(options: &Options) -> Result<Vec<TrackReport>, String> {
     if options.files.is_empty() {
