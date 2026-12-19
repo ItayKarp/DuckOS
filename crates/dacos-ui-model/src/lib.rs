@@ -12,12 +12,14 @@
 //! * [`order`]: shuffle and loop: what comes after a track.
 //! * [`bluetooth`]: the radio and its devices, and a
 //!   [`bluetooth::FakeBluetooth`] that finds invented ones.
+//! * [`clock`]: the time, the time zones, and a [`clock::FakeClock`].
 //! * [`covers`]: album covers, asked for and collected when ready.
 //! * [`nav`]: the drill-down stack. [`nav::App`] takes commands and says which
 //!   transition the renderer should run.
 
 pub mod bluetooth;
 pub mod catalog;
+pub mod clock;
 pub mod covers;
 pub mod input;
 pub mod nav;
@@ -26,6 +28,7 @@ pub mod player;
 
 pub use bluetooth::{Bluetooth, FakeBluetooth, NoBluetooth};
 pub use catalog::Catalog;
+pub use clock::{Clock, FakeClock};
 pub use covers::{Cover, Covers};
 pub use input::{Button, Command, Context, Press, PressDetector};
 pub use nav::{App, Effect, ListPage, Page, Row, Switch, Tone};

@@ -13,11 +13,9 @@ use dacos_audio::{End, Played};
 use dacos_events::{Context, Daypart, Event, EventLog, Kind, Reader, Route};
 use dacos_ui_model::PlayedFrom;
 
-/// The clock is not believed when it reads earlier than this: 2026-12-01,
-/// before DACOS had played anything. A player whose clock was never set
-/// starts in some year long gone; its plays are logged all the same, marked,
-/// and the recommender does not date them.
-pub const CLOCK_FLOOR: u32 = 1_796_083_200;
+/// Plays from before this, on a clock that was never set, are logged all the
+/// same, marked, and the recommender does not date them.
+pub const CLOCK_FLOOR: u32 = dacos_ui_model::clock::FLOOR;
 
 const DAY: i64 = 86_400;
 

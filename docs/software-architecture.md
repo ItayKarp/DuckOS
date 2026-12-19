@@ -304,6 +304,7 @@ Both radios are **off by default** and their daemons run only while the radio is
 - The stock closed `cywdhd` driver with the stock `wpa_supplicant`.
 - Uses, in order of payoff: (1) network time for the recommender's decay clock, (2) discovery pool refresh on the device, (3) optional ListenBrainz listen submission. See [Recommendations §5](recommendation-engine.md#5-discovery).
 - Only while charging and on a known network, unless the user starts it.
+- First-time setup asks for a network for one thing, the clock, and can be gone through without one (the owner's wish, 2026-12-19); the time is then set by hand. Setup downloads nothing. The owner asked for only the chosen language and zone to be kept, unless the rest has no impact. For the zones it has next to none: the rules of all 418 are 12 KB in a program of 12 MB, read only when a zone is looked up. The texts of a language should be of that order too (an estimate: there is only English so far). What is large is fonts (1.1 MB now), and the Hebrew one is needed for song titles whatever the language is.
 - HTTP: `ureq` + `rustls` on a worker thread, if `rustls` builds for this target (spike 8).
 
 ---

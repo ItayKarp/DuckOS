@@ -410,7 +410,7 @@ pub struct Ui {
     /// The volume the bar was last given, 0 to 100.
     shown_volume: Option<u8>,
     /// Which change of the Bluetooth state the status bar and the page on
-    /// screen were last made from ([`App::bluetooth_version`]).
+    /// screen were last made from ([`App::live_version`]).
     shown_bluetooth: Option<u32>,
     /// Watches the finger for swipes.
     gesture: gesture::Recognizer,
@@ -763,9 +763,15 @@ impl Ui {
     }
 
     /// Sets the status bar's clock text and battery percentage.
+    ///
+    /// An app that has a clock of its own ([`App::with_clock`]) shows that.
     pub fn set_status(&mut self, clock: &str, battery_percent: u8) {
         self.view.set_clock(clock.into());
-        self.view.set_battery(i32::from(battery_percent));
+        self.set_battery(battery_percent);
+    }
+
+    pub fn set_battery(&mut self, percent: u8) {
+        self.view.set_battery(i32::from(percent));
     }
 
     /// A physical key press.
@@ -1136,7 +1142,7 @@ impl Ui {
         self.sync_player();
         self.sync_scroll();
         self.sync_volume();
-        self.sync_bluetooth();
+        self.sync_live();
         if self.hold.is_some() {
             self.began = false;
             self.shelf.get_mut().step();
@@ -1343,7 +1349,7 @@ impl Ui {
             Effect::Changed => {
                 self.sync_page(false);
                 self.sync_player();
-                self.sync_bluetooth();
+                self.sync_live();
                 self.keep_focus_visible();
                 self.sync_window(false);
             }
@@ -1401,11 +1407,19 @@ impl Ui {
                 };
                 self.sync_page(true);
                 self.sync_player();
-                self.sync_bluetooth();
+                self.sync_live();
                 // A new screen starts at the top; going back returns to where
                 // the list was, not merely to its focused row.
-                let scroll = back_to.map_or(0.0, |(scroll, _)| scroll);
-                if let Some((_, max_scroll)) = self.list_extent() {
+                // A list of choices starts with the one that is taken in its
+                // middle.
+                let taken = self.app.page().list().map_or(0, |list| list.focus);
+                let row_height = self.rows_view().row_height();
+                if let Some((visible, max_scroll)) = self.list_extent() {
+                    let scroll = match back_to {
+                        Some((scroll, _)) => scroll,
+                        None if taken == 0 => 0.0,
+                        None => (taken as f32 + 0.5) * row_height - visible / 2.0,
+                    };
                     self.rows_view()
                         .set_viewport_y(-scroll.clamp(0.0, max_scroll));
                 }
@@ -1882,15 +1896,19 @@ impl Ui {
         }
     }
 
-    /// Gives the status bar, and the page on screen if it shows the radio,
-    /// the Bluetooth state when it has changed. It changes on its own (the
-    /// radio comes on, a device is found), so this is looked at every frame.
-    fn sync_bluetooth(&mut self) {
-        let version = Some(self.app.bluetooth_version());
+    /// Gives the status bar, and the page on screen if it shows them, the
+    /// Bluetooth state and the time when they have changed. They change on
+    /// their own (the radio comes on, a minute goes by), so this is looked at
+    /// every frame.
+    fn sync_live(&mut self) {
+        let version = Some(self.app.live_version());
         if self.shown_bluetooth == version {
             return;
         }
         self.shown_bluetooth = version;
+        if let Some(clock) = self.app.clock() {
+            self.view.set_clock(clock.text().unwrap_or_default().into());
+        }
         let state = self.app.bluetooth();
         self.view
             .set_bt_status(match (state.power, state.connected()) {

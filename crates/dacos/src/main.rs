@@ -9,6 +9,7 @@
 //! interface on the real panel, driven by a script and timed.
 
 mod bt;
+mod clock;
 mod cost;
 mod covers;
 mod fbdemo;

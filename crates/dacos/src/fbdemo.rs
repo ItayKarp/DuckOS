@@ -516,7 +516,11 @@ pub fn live(
             let (copied, flipped) = screen.present(ui.frame())?;
             let took = rendered - tick_start + (copied + flipped).as_secs_f64() * 1000.0;
             if let Some(pressed_at) = answering.take() {
-                latency.push(wall_ms() - pressed_at + screen.sending().as_secs_f64() * 1000.0);
+                let waited = wall_ms() - pressed_at;
+                // Not of a press that set the clock: that was years ago.
+                if (0.0..60_000.0).contains(&waited) {
+                    latency.push(waited + screen.sending().as_secs_f64() * 1000.0);
+                }
             }
             render.push(rendered - tick_start);
             copy.push(copied.as_secs_f64() * 1000.0);

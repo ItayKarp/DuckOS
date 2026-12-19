@@ -6,6 +6,7 @@
 
 use crate::bluetooth::{self, Bluetooth, Link, NoBluetooth, Power};
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
+use crate::clock::{self, Clock};
 use crate::input::{Command, Context};
 use crate::order::PlayMode;
 use crate::player::{PlayedFrom, Player, PlayerState};
@@ -82,6 +83,19 @@ enum Action {
     /// Opens a page that shows the radio as it is.
     OpenLive(Live),
     Radio(Radio),
+    /// Sets one part of the clock to what the row says.
+    SetClock(Part, i32),
+    SetZone(&'static str),
+}
+
+/// A part of the date or the time, which is chosen from a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
 }
 
 /// Something asked of the Bluetooth radio from a row.
@@ -95,8 +109,8 @@ enum Radio {
     Forget(String),
 }
 
-/// A page whose rows are made from the radio's state, and made again
-/// whenever that changes.
+/// A page whose rows are made from the radio's state or the clock, and made
+/// again whenever one of them changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Live {
     Settings,
@@ -109,6 +123,13 @@ enum Live {
     Known,
     /// One device, as it was last known.
     Device(bluetooth::Device),
+    /// Date & Time.
+    Clock,
+    /// What a part of the date or the time can be set to.
+    Choose(Part),
+    /// The parts of the world, and the places in one of them.
+    Regions,
+    Places(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +162,7 @@ pub struct ListPage {
 }
 
 impl ListPage {
-    /// The rows show the radio and can change by themselves.
+    /// The rows show the radio or the clock and can change by themselves.
     pub fn is_live(&self) -> bool {
         self.live.is_some()
     }
@@ -208,6 +229,8 @@ pub struct App {
     catalog: Catalog,
     player: Box<dyn Player>,
     bluetooth: Box<dyn Bluetooth>,
+    /// The time, if there is a clock to ask.
+    clock: Option<Box<dyn Clock>>,
     stack: Vec<Page>,
     screen_on: bool,
     /// How bright the screen is, 0..=100. 0 is the dimmest it can still be
@@ -217,8 +240,10 @@ pub struct App {
     queue_mix: Option<u8>,
     /// The radio's state that the live pages were last made from.
     radio_seen: bluetooth::State,
-    /// Counts the changes of that state.
-    radio_version: u32,
+    /// And the clock's.
+    clock_seen: Option<clock::State>,
+    /// Counts the changes of either.
+    live_version: u32,
 }
 
 impl App {
@@ -227,12 +252,14 @@ impl App {
             catalog,
             player,
             bluetooth: Box::new(NoBluetooth::default()),
+            clock: None,
             stack: Vec::new(),
             screen_on: true,
             brightness: 75,
             queue_mix: None,
             radio_seen: bluetooth::State::default(),
-            radio_version: 0,
+            clock_seen: None,
+            live_version: 0,
         };
         let home = app.home();
         app.stack.push(Page::List(home));
@@ -243,8 +270,21 @@ impl App {
     /// Bluetooth as unavailable.
     pub fn with_bluetooth(mut self, bluetooth: Box<dyn Bluetooth>) -> App {
         self.bluetooth = bluetooth;
-        self.follow_radio();
+        self.follow();
         self
+    }
+
+    /// Gives the app a clock. Without one no time is shown, and Settings has
+    /// no Date & Time.
+    pub fn with_clock(mut self, clock: Box<dyn Clock>) -> App {
+        self.clock = Some(clock);
+        self.follow();
+        self
+    }
+
+    /// How the clock stands, if there is one.
+    pub fn clock(&self) -> Option<&clock::State> {
+        self.clock_seen.as_ref()
     }
 
     /// Tells the app how bright the screen already is.
@@ -278,10 +318,11 @@ impl App {
         self.bluetooth.state()
     }
 
-    /// Goes up whenever [`bluetooth`](Self::bluetooth) changes, so that a
-    /// renderer can tell without keeping a copy of it.
-    pub fn bluetooth_version(&self) -> u32 {
-        self.radio_version
+    /// Goes up whenever [`bluetooth`](Self::bluetooth) or
+    /// [`clock`](Self::clock) changes, so that a renderer can tell without
+    /// keeping a copy of them.
+    pub fn live_version(&self) -> u32 {
+        self.live_version
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -343,7 +384,10 @@ impl App {
         let before = self.player.state().track;
         self.player.tick(elapsed_ms);
         self.bluetooth.tick(elapsed_ms);
-        self.follow_radio();
+        if let Some(clock) = &mut self.clock {
+            clock.tick(elapsed_ms);
+        }
+        self.follow();
         self.player.state().track != before
     }
 
@@ -419,7 +463,7 @@ impl App {
                 // The device's page has nothing left to show: back to the
                 // list it was opened from, which no longer has it.
                 self.bluetooth.forget(&id);
-                self.follow_radio();
+                self.follow();
                 self.back()
             }
             Action::Radio(asked) => {
@@ -429,8 +473,20 @@ impl App {
                     Radio::Search => self.bluetooth.search(),
                     Radio::Forget(_) => {}
                 }
-                self.follow_radio();
+                self.follow();
                 Effect::Changed
+            }
+            Action::SetClock(part, to) => {
+                self.set_clock(part, to);
+                self.follow();
+                self.back_to_the_clock()
+            }
+            Action::SetZone(zone) => {
+                if let Some(clock) = &mut self.clock {
+                    clock.set_zone(zone);
+                }
+                self.follow();
+                self.back_to_the_clock()
             }
             Action::PlayHere => {
                 let tracks: Vec<TrackId> = list.rows.iter().filter_map(|r| r.track).collect();
@@ -540,14 +596,39 @@ impl App {
         }
     }
 
-    /// Makes the live pages again if the radio's state has changed since
-    /// they were made: all of them, so that going back shows what is true.
-    fn follow_radio(&mut self) {
-        if *self.bluetooth.state() == self.radio_seen {
+    fn set_clock(&mut self, part: Part, to: i32) {
+        let Some(clock) = &mut self.clock else {
+            return;
+        };
+        let mut local = clock.state().local();
+        // The state knows the minute and not the second, so that setting
+        // anything starts the minute again.
+        match part {
+            Part::Year => local.year = to,
+            Part::Month => local.month = to as u32,
+            Part::Day => local.day = to as u32,
+            Part::Hour => local.hour = to as u32,
+            Part::Minute => local.minute = to as u32,
+        }
+        clock.set(local);
+    }
+
+    /// From a list something was chosen in, to the page that shows it.
+    fn back_to_the_clock(&mut self) -> Effect {
+        self.open_live(Live::Clock)
+    }
+
+    /// Makes the live pages again if the radio's state or the clock's has
+    /// changed since they were made: all of them, so that going back shows
+    /// what is true.
+    fn follow(&mut self) {
+        let clock = self.clock.as_ref().map(|clock| clock.state());
+        if *self.bluetooth.state() == self.radio_seen && clock == self.clock_seen {
             return;
         }
         self.radio_seen = self.bluetooth.state().clone();
-        self.radio_version = self.radio_version.wrapping_add(1);
+        self.clock_seen = clock;
+        self.live_version = self.live_version.wrapping_add(1);
         for i in 0..self.stack.len() {
             let Some(list) = self.stack[i].list() else {
                 continue;
@@ -574,10 +655,13 @@ impl App {
     /// are made in one place each, below.
     fn live_page(&self, live: Live) -> ListPage {
         let state = self.bluetooth.state();
+        let clock = self.clock_seen.as_ref();
         let mut pinned = 0;
+        let mut focus = 0;
         let (live, title, rows) = match live {
             Live::Settings => {
                 let mut rows = vec![bluetooth_row(state)];
+                rows.extend(clock.map(clock_row));
                 rows.extend(
                     ["Output", "Adventurousness", "Buttons", "Display", "About"]
                         .map(|title| plain(title, Action::None)),
@@ -675,13 +759,56 @@ impl App {
                 let title = device.name.clone();
                 (Live::Device(device), title, rows)
             }
+            Live::Clock => {
+                let rows = clock.map(clock_rows).unwrap_or_default();
+                (Live::Clock, "Date & Time".to_string(), rows)
+            }
+            Live::Choose(part) => {
+                let (title, rows, now) = choices(part, clock.map(clock::State::local));
+                focus = now;
+                (Live::Choose(part), title.to_string(), rows)
+            }
+            Live::Regions => {
+                let zone = clock.and_then(|c| c.zone.as_deref()).unwrap_or_default();
+                let mut rows = Vec::new();
+                for (at, (region, name)) in clock::REGIONS.into_iter().enumerate() {
+                    let mut r = plain(name, Action::OpenLive(Live::Places(region)));
+                    r.chevron = true;
+                    if zone.split('/').next() == Some(region) {
+                        r.tone = Tone::Action;
+                        focus = at;
+                    }
+                    rows.push(r);
+                }
+                (Live::Regions, "Time Zone".to_string(), rows)
+            }
+            Live::Places(region) => {
+                let zone = clock.and_then(|c| c.zone.as_deref()).unwrap_or_default();
+                let mut places: Vec<_> = clock::zones()
+                    .filter(|z| z.split('/').next() == Some(region))
+                    .map(|z| (clock::place(z), z))
+                    .collect();
+                places.sort();
+                let mut rows = Vec::new();
+                for (at, (place, name)) in places.into_iter().enumerate() {
+                    let mut r = plain(&place, Action::SetZone(name));
+                    if name == zone {
+                        r.tone = Tone::Action;
+                        focus = at;
+                    }
+                    rows.push(r);
+                }
+                let title = clock::REGIONS.iter().find(|(r, _)| *r == region);
+                let title = title.map_or(region, |(_, name)| name).to_string();
+                (Live::Places(region), title, rows)
+            }
         };
         ListPage {
             title,
             large_title: false,
             rows,
             pinned,
-            focus: 0,
+            focus,
             mix: None,
             from: PlayedFrom::Library,
             live: Some(live),
@@ -942,6 +1069,98 @@ fn bluetooth_row(state: &bluetooth::State) -> Row {
     }
     .to_string();
     r
+}
+
+/// The way into Date & Time, with the time.
+fn clock_row(clock: &clock::State) -> Row {
+    let mut r = plain("Date & Time", Action::OpenLive(Live::Clock));
+    r.chevron = true;
+    r.value = clock.text().unwrap_or_else(|| "Not set".to_string());
+    r
+}
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// The zone, and each part of the date and the time with what it is now.
+fn clock_rows(clock: &clock::State) -> Vec<Row> {
+    let now = clock.local();
+    let zone = clock.zone.as_deref();
+    [
+        (
+            "Time Zone",
+            zone.map_or("Not chosen".to_string(), clock::place),
+            Live::Regions,
+        ),
+        ("Year", now.year.to_string(), Live::Choose(Part::Year)),
+        (
+            "Month",
+            MONTHS[now.month as usize - 1].to_string(),
+            Live::Choose(Part::Month),
+        ),
+        ("Day", now.day.to_string(), Live::Choose(Part::Day)),
+        ("Hour", now.hour.to_string(), Live::Choose(Part::Hour)),
+        (
+            "Minute",
+            format!("{:02}", now.minute),
+            Live::Choose(Part::Minute),
+        ),
+    ]
+    .map(|(title, value, live)| {
+        let mut r = plain(title, Action::OpenLive(live));
+        r.chevron = true;
+        r.value = value;
+        r
+    })
+    .to_vec()
+}
+
+/// Everything a part of the date or the time can be, with the one it is now
+/// in colour, and that one's place in the list.
+fn choices(part: Part, now: Option<clock::Local>) -> (&'static str, Vec<Row>, usize) {
+    let days = now.map_or(31, |now| clock::month_length(now.year, now.month));
+    let (title, range) = match part {
+        Part::Year => ("Year", clock::YEARS),
+        Part::Month => ("Month", 1..=12),
+        Part::Day => ("Day", 1..=days as i32),
+        Part::Hour => ("Hour", 0..=23),
+        Part::Minute => ("Minute", 0..=59),
+    };
+    let now = now.map(|now| match part {
+        Part::Year => now.year,
+        Part::Month => now.month as i32,
+        Part::Day => now.day as i32,
+        Part::Hour => now.hour as i32,
+        Part::Minute => now.minute as i32,
+    });
+    let mut focus = 0;
+    let rows = range.enumerate().map(|(at, value)| {
+        let text = match part {
+            Part::Month => MONTHS[value as usize - 1].to_string(),
+            Part::Minute => format!("{value:02}"),
+            _ => value.to_string(),
+        };
+        let mut r = plain(&text, Action::SetClock(part, value));
+        if now == Some(value) {
+            r.tone = Tone::Action;
+            focus = at;
+        }
+        r
+    });
+    let rows = rows.collect();
+    (title, rows, focus)
 }
 
 /// How a device stands, as it is said under its name.
@@ -1718,6 +1937,70 @@ mod tests {
         assert_eq!(list(&app).title, "Settings");
         assert_eq!(app.back(), Effect::Popped);
         assert!(matches!(app.page(), Page::Controls(_)));
+    }
+
+    #[test]
+    fn the_clock_is_set_part_by_part_and_the_zone_from_two_lists() {
+        // What the player's clock read before it was ever set.
+        let clock = crate::FakeClock::new(1_583_178_083, 2 * 3600);
+        let mut app = app().with_clock(Box::new(clock));
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Date & Time");
+        assert_eq!(list(&app).rows[1].value, "Not set");
+        app.handle(Command::Select);
+        let choose = |app: &mut App, row: &str, value: &str| {
+            let depth = app.depth();
+            focus_on(app, row);
+            assert_eq!(app.handle(Command::Select), Effect::Pushed);
+            focus_on(app, value);
+            assert_eq!(app.handle(Command::Select), Effect::Popped);
+            assert_eq!(app.depth(), depth, "back where it is shown");
+        };
+        choose(&mut app, "Year", "2026");
+        // Still earlier than DACOS itself, so not believed.
+        assert_eq!(app.clock().unwrap().text(), None);
+        choose(&mut app, "Month", "December");
+        choose(&mut app, "Day", "19");
+        choose(&mut app, "Hour", "20");
+        choose(&mut app, "Minute", "15");
+        assert_eq!(app.clock().unwrap().text().as_deref(), Some("20:15"));
+
+        // A list opens on what is taken now.
+        focus_on(&mut app, "Minute");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).focus, 15);
+        assert_eq!(list(&app).rows[15].tone, Tone::Action);
+        app.back();
+
+        // The zone: a part of the world, then the place. The moment stays
+        // what it is, and is read off another wall.
+        focus_on(&mut app, "Time Zone");
+        app.handle(Command::Select);
+        focus_on(&mut app, "America");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).title, "America");
+        focus_on(&mut app, "New York");
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!(list(&app).title, "Date & Time");
+        assert_eq!(
+            rows(&app)[0],
+            ("Time Zone".to_string(), "New York".to_string())
+        );
+        assert_eq!(list(&app).rows[4].value, "13");
+
+        // A minute later every page says so, also the ones underneath.
+        app.tick(60_000);
+        assert_eq!(list(&app).rows[5].value, "16");
+        app.back();
+        assert_eq!(list(&app).rows[1].value, "13:16");
+        // February has no 30th to offer.
+        focus_on(&mut app, "Date & Time");
+        app.handle(Command::Select);
+        choose(&mut app, "Month", "February");
+        focus_on(&mut app, "Day");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).rows.len(), 28);
     }
 
     #[test]

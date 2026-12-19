@@ -39,7 +39,7 @@ use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, demo, local_day, 
 use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
 use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
-use dacos_ui_model::{App, Button, Catalog, FakeBluetooth, FakePlayer, PressDetector};
+use dacos_ui_model::{App, Button, Catalog, FakeBluetooth, FakeClock, FakePlayer, PressDetector};
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 const KEYS: [(Key, Button); 9] = [
@@ -286,20 +286,6 @@ fn load(options: &Options) -> Result<(Catalog, Option<Sources>), String> {
     Ok((catalog, covers))
 }
 
-/// Local wall-clock time as `H:MM`.
-fn local_clock() -> String {
-    // SAFETY: `time` and `localtime_r` are given valid pointers to locals, and
-    // `tm` is fully written by `localtime_r` before it is read.
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return "--:--".to_string();
-        }
-        format!("{}:{:02}", tm.tm_hour, tm.tm_min)
-    }
-}
-
 fn save_screenshot(ui: &Ui, number: u32) -> std::io::Result<String> {
     let name = format!("dacos-screenshot-{number:02}.png");
     let mut encoder = png::Encoder::new(
@@ -336,7 +322,12 @@ fn to_window(pixels: &mut [u32], frame: &[u16], brightness: u8) {
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // The radio is invented too: it finds a few made-up devices.
     let (catalog, covers) = load(&options)?;
+    // The clock starts at the computer's time and can be set to any other.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as u32);
     let app = App::new(catalog, Box::new(FakePlayer::new()))
+        .with_clock(Box::new(FakeClock::new(now, utc_offset_s(now))))
         .with_brightness(100)
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
@@ -344,7 +335,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         let sides = ui.cover_sides();
         ui.set_covers(Box::new(CardCovers::start(covers, sides, None, || ())));
     }
-    ui.set_status(&local_clock(), 82);
+    ui.set_battery(82);
 
     // In true-pixel mode the window is half the panel's size in points. On a
     // Retina display that is exactly the panel's pixel count, so the frame is
@@ -386,7 +377,6 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let mut screenshots = 0;
     let started = Instant::now();
     let mut last = started;
-    let mut last_clock_check = 0u64;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         let now = Instant::now();
@@ -459,12 +449,6 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             ui.touch(Touch::Up, last_touch.0, last_touch.1);
         }
         touching = down;
-
-        // The status bar clock, checked once a second.
-        if now_ms - last_clock_check >= 1_000 {
-            last_clock_check = now_ms;
-            ui.set_status(&local_clock(), 82);
-        }
 
         if ui.advance(elapsed_ms) {
             dirty = true;

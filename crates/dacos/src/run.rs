@@ -18,6 +18,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dacos_audio::{Request, Service, Volume};
@@ -64,7 +65,8 @@ pub struct RealPlayer {
     /// next queue has been sent.
     rounds: VecDeque<Round>,
     log: Option<PlayLog>,
-    utc_offset_s: i32,
+    /// Seconds local time is ahead of UTC: it follows the clock.
+    ahead: Arc<AtomicI32>,
     /// The order of playing the audio thread last told of: places in `sent`.
     order: Arc<[usize]>,
     /// Where the mode is remembered.
@@ -111,7 +113,7 @@ impl RealPlayer {
             plays_sent: 0,
             rounds: VecDeque::new(),
             log: None,
-            utc_offset_s: 0,
+            ahead: Arc::default(),
             order: Arc::default(),
             mode_file: None,
         }
@@ -130,9 +132,9 @@ impl RealPlayer {
     }
 
     /// Writes every play to `log` from here on.
-    pub fn logging_to(mut self, log: PlayLog, utc_offset_s: i32) -> RealPlayer {
+    pub fn logging_to(mut self, log: PlayLog, ahead: Arc<AtomicI32>) -> RealPlayer {
         self.log = Some(log);
-        self.utc_offset_s = utc_offset_s;
+        self.ahead = ahead;
         self
     }
 
@@ -169,7 +171,7 @@ impl RealPlayer {
                     known_length_ms,
                     from: round.from,
                     user_started: chosen,
-                    utc_offset_s: self.utc_offset_s,
+                    utc_offset_s: self.ahead.load(Ordering::Relaxed),
                 },
             );
             match log.write(&event) {
@@ -364,7 +366,7 @@ pub fn utc_offset_s(unix_seconds: u32) -> i32 {
     }
 }
 
-fn now_s() -> u32 {
+pub fn now_s() -> u32 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32)
@@ -596,7 +598,9 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     use dacos_ui::Ui;
     use dacos_ui_model::App;
 
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
+
+    use crate::clock::SystemClock;
 
     // So that a log from the player says which DACOS wrote it.
     println!("dacos    {}", env!("DACOS_VERSION"));
@@ -636,7 +640,9 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
         let tell = Tell(&ready, &give_up);
         let ui = (|| {
             let now = now_s();
-            let offset = utc_offset_s(now);
+            let time = SystemClock::open(data_folder(options).join("time-zone"));
+            let ahead = time.ahead();
+            let offset = ahead.load(Ordering::Relaxed);
             let Start {
                 index, today, log, ..
             } = start(options, now, offset)?;
@@ -659,11 +665,13 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             );
             let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
             if let Some(log) = log {
-                player = player.logging_to(log, offset);
+                player = player.logging_to(log, ahead);
             }
             player = player.remembering_mode(data_folder(options).join("play-mode"));
             let covers = Sources::new(&shown, &index, &options.music);
-            let mut app = App::new(shown, Box::new(player)).with_brightness(brightness);
+            let mut app = App::new(shown, Box::new(player))
+                .with_brightness(brightness)
+                .with_clock(Box::new(time));
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.
             let radio = dacos_bt::Config {
@@ -689,7 +697,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 Some(data_folder(options).join("covers")),
                 behind_the_music,
             )));
-            ui.set_status("", battery_percent().unwrap_or(0));
+            ui.set_battery(battery_percent().unwrap_or(0));
             Ok::<Ui, String>(ui)
         })();
         if ui.is_ok() {
@@ -959,8 +967,8 @@ mod tests {
             Volume::new(20, 40),
         );
         let before = now_s();
-        let mut player =
-            RealPlayer::new(service, paths).logging_to(PlayLog::open(&log_path).unwrap(), 7_200);
+        let mut player = RealPlayer::new(service, paths)
+            .logging_to(PlayLog::open(&log_path).unwrap(), Arc::new(7_200.into()));
 
         // The third mix, from its first track. Track 20 has no file.
         player.play_queue(

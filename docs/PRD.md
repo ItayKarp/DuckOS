@@ -219,6 +219,8 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-NET-1 | Wi-Fi (2.4 GHz) with known networks; network time sync. | P1 |
 | FR-SYS-4 | Suspend-to-RAM when paused, if reliable. | P1 |
 | FR-SYS-5 | DACOS's own root filesystem with a Rust PID 1, shipped as a `.upt`. | P1 |
+| FR-SYS-6 | Date, time and time zone, set by hand in Settings; every zone comes with DACOS. | P1 |
+| FR-SYS-7 | First-time setup after installing: Wi-Fi, only to set the clock, with a way to go on without it; then the language; then the time zone. Without Wi-Fi the time is set by hand. | P1 |
 
 ---
 
