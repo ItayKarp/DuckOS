@@ -30,6 +30,7 @@ struct Air {
     written: BTreeMap<u32, Remembered>,
     on: Option<u32>,
     address: bool,
+    route: bool,
     listener: Option<PathBuf>,
 }
 
@@ -185,17 +186,21 @@ impl System for Around {
         self.running.store(false, Ordering::Relaxed);
         let mut air = self.air.lock().unwrap();
         air.log.push("off".into());
-        (air.on, air.address) = (None, false);
+        // As `ifconfig down` does: the address stays.
+        (air.on, air.route) = (None, false);
         Ok(())
     }
     fn get_address(&mut self) -> std::io::Result<()> {
         let mut air = self.air.lock().unwrap();
         air.log.push("address".into());
-        air.address = true;
+        (air.address, air.route) = (true, true);
         Ok(())
     }
     fn stop_address(&mut self) {
-        self.air.lock().unwrap().address = false;
+        // Killed, `udhcpc` leaves everything as it is.
+    }
+    fn has_route(&self) -> bool {
+        self.air.lock().unwrap().route
     }
 }
 
@@ -339,7 +344,7 @@ fn wifi_that_is_on_is_found_on_and_left_on() {
         };
         air.networks.insert(4, network);
         air.written = air.networks.clone();
-        (air.on, air.address) = (Some(4), true);
+        (air.on, air.address, air.route) = (Some(4), true, true);
     }
     around.serve();
     let running = around.running.clone();
@@ -351,11 +356,28 @@ fn wifi_that_is_on_is_found_on_and_left_on() {
         assert!(start.elapsed() < Duration::from_secs(5));
         std::thread::yield_now();
     }
-    drop(wifi);
     let log = air.lock().unwrap().log.clone();
     for never in ["on", "off", "address"] {
         assert!(!log.iter().any(|l| l == never), "{log:?}");
     }
+
+    // Off and on again: the address is still there and leads nowhere, so a
+    // new one is asked for before the network counts as joined.
+    wifi.set_power(false);
+    until(&mut wifi, "the radio going off", |s| s.power == Power::Off);
+    wifi.set_power(true);
+    until(&mut wifi, "the radio coming on", |s| s.power == Power::On);
+    air.lock().unwrap().on = Some(4);
+    until(&mut wifi, "the connection, again", |s| {
+        s.connected().is_some()
+    });
+    let start = Instant::now();
+    while joined.load(Ordering::Relaxed) < 2 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    assert!(air.lock().unwrap().route, "it was called joined too early");
+    drop(wifi);
     running.store(false, Ordering::Relaxed);
 }
 

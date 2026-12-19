@@ -503,7 +503,7 @@ Asked for by the owner 2026-12-19 ("Build real Bluetooth"), after the pull-down 
 |---|---|
 | **Status** | Works on the player (2026-12-19): a network joined, the clock set |
 | **Tests** | 4 unit, 2 against a scripted `wpa_supplicant` |
-| **Size** | 1,505 lines with tests; depends on `dacos-ui-model` |
+| **Size** | 1,550 lines with tests; depends on `dacos-ui-model` |
 
 Asked for by the owner 2026-12-19 ("lets work on wifi connection now").
 
@@ -517,6 +517,8 @@ Asked for by the owner 2026-12-19 ("lets work on wifi connection now").
 **On the player (2026-12-19, stock player running, DACOS not):** `wpa_supplicant` 2.9 runs with its control socket where it is expected, and remembers no network. A search with the stock `wpa_cli` gave 15 stations, all 2.4 GHz and WPA2 with a password, in the format the code reads.
 
 **The owner's run the same evening (7 minutes, stock player frozen):** the owner joined their own network from the setup, typing the password on the screen; the address came, and the clock went from 2 March 2020 to the right time by itself. Memory available stayed at 13.9 MB or more. The driver looked for a better station every few seconds ("WLC_E_ROAM"), with a signal of about -67 dBm. 1.7% of 2,380 frames came late, the slowest in 75 ms; on the keyboard 12 of 48, up to 42 ms. **A fault found in the log:** it held the place of every touch, so also what was typed. Nothing done on the keyboard is logged any more (`what_is_typed_is_not_in_the_log`), and those lines were wiped from the card and the Mac. **Not tried there:** a wrong password, forgetting, going on without Wi-Fi.
+
+**Wi-Fi switched off and on (two more runs the same evening):** in the first, DACOS joined the remembered network at the start and set the clock within a second. Switching off and on from the panel then left the old address without a route, which `ifconfig down` takes away; the next run called that connected and could not reach the time server ("Network is unreachable"). An address now only counts with a route to the outside, or else a new one is asked for first (`wifi_that_is_on_is_found_on_and_left_on`, which failed before). The fix has not been on the player.
 
 **Not built:** networks that hide their names; WPA3 alone, accounts (WPA2 Enterprise) and WEP, which are listed as "Not supported"; forgetting a network that is out of reach. Music over Bluetooth while Wi-Fi is on is not tried: both are one chip with one antenna. (In the run above the AirPods did not answer: "Host is down".)
 
@@ -1099,3 +1101,4 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | 2026-12-19 | (this change) | **The first-time setup, Wi-Fi on the player, and Wi-Fi on the panel.** The owner: "put it on, and make it start from the setup". Setup is three pages over Home (§3: FR-SYS-7). In a 7-minute run the owner joined their network, and the clock set itself (§2.12). The log of that run held where every finger went, the password's keys included: wiped, and no longer logged. Then: Wi-Fi in place of the play mode on the panel, holding a radio's button for its page, and no Bluetooth list there. Three more tests (483), 3 new pictures, 10 drawn again. Tally: FR-NET-1 from partial to done, FR-SYS-7 from not started to partial. |
 | 2026-12-19 | (this change) | **The panel's bars turned sideways,** under the buttons and as wide as the panel, at the owner's wish (§2.6). No new tests; the bars' test follows them sideways, and the panel's pictures were drawn again. Tried on the player the same evening: "bars feel right". |
 | 2026-12-19 | (this change) | **The panel's buttons are squares with round corners,** not circles (§2.6). The owner: "what if we make the logos in the swipedown more rounded squares rather than circles?" The panel's pictures drawn again; no new tests. Before it, a 5-minute run on the player: Wi-Fi joined the remembered network at the start and set the clock; 2.3% of 1,826 frames late; no AirPods in it. |
+| 2026-12-19 | (this change) | **Wi-Fi switched off and on reaches the internet again** (§2.12). Found in the log of a 2-minute run: connected, with an address and no way out. The test that covers it is an existing one made longer, so the count stays 483. Not yet tried on the player. |

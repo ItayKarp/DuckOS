@@ -30,6 +30,10 @@ pub trait System: Send {
     /// it, until told to stop.
     fn get_address(&mut self) -> io::Result<()>;
     fn stop_address(&mut self);
+    /// There is a way from the network to the rest of the world. Switching
+    /// the radio off takes that away and leaves the address, so that an
+    /// address alone does not say much.
+    fn has_route(&self) -> bool;
 }
 
 /// The stock system's own programs, as its scripts start them.
@@ -81,6 +85,17 @@ impl System for Player {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+
+    fn has_route(&self) -> bool {
+        // The columns are the interface and where the route goes: to
+        // everywhere, if that is 0.
+        std::fs::read_to_string("/proc/net/route").is_ok_and(|routes| {
+            routes.lines().any(|line| {
+                let mut columns = line.split_whitespace();
+                columns.next() == Some("wlan0") && columns.next() == Some("00000000")
+            })
+        })
     }
 }
 
@@ -533,7 +548,11 @@ impl Worker {
         let wanted = if tried {
             joined.asked.is_none()
         } else {
-            !has_address && joined.asked.is_none() && joined.since.elapsed() > self.config.address
+            // Somebody else may be getting one already. An address that leads
+            // nowhere is left from before the radio was switched off.
+            !(has_address && self.system.has_route())
+                && joined.asked.is_none()
+                && joined.since.elapsed() > self.config.address
         };
         if wanted {
             joined.asked = Some(Instant::now());
@@ -545,6 +564,10 @@ impl Worker {
         // Asking takes the old one away, but not at once.
         let just_asked = |at: Instant| at.elapsed() < self.config.address / 2;
         if !has_address || joined.ready || joined.asked.is_some_and(just_asked) {
+            return;
+        }
+        // A network without a way out is joined too, once it was asked.
+        if joined.asked.is_none() && !self.system.has_route() {
             return;
         }
         joined.ready = true;
