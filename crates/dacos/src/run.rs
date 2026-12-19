@@ -118,6 +118,13 @@ impl RealPlayer {
         if played.is_empty() {
             return;
         }
+        // Why a track would not play goes in the run's printout: the
+        // listening log only says that it did not.
+        for played in &played {
+            if let dacos_audio::End::Failed(why) = &played.end {
+                println!("  could not play {}: {why}", played.path.display());
+            }
+        }
         let Some(log) = self.log.as_mut() else {
             return;
         };
@@ -501,6 +508,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     use dacos_ui::Ui;
     use dacos_ui_model::App;
 
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // Before any other thread exists: it changes the environment.
@@ -542,16 +550,46 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 index, today, log, ..
             } = start(options, now, offset)?;
             let shown = catalog(&index, Some(&today), now, offset);
+            // Set by the radio code while headphones are connected; read by
+            // the playback thread, which then plays to them and not the DAC.
+            let to_bluetooth = Arc::new(AtomicBool::new(false));
+            let wanted = to_bluetooth.clone();
             let service = Service::spawn(
-                || AlsaOutput::open("hw:0", "hw:0,0").map(|o| Box::new(o) as Box<dyn Output>),
+                move || {
+                    let dac = AlsaOutput::open("hw:0", "hw:0,0")?;
+                    let bluetooth = dacos_bt::BluealsaOutput::new(dacos_bt::SoundConfig::default());
+                    Ok(Box::new(dacos_audio::Routed::new(
+                        Box::new(dac),
+                        Box::new(bluetooth),
+                        wanted.clone(),
+                    )) as Box<dyn Output>)
+                },
                 Volume::new(options.volume, options.ceiling),
             );
             let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
             if let Some(log) = log {
                 player = player.logging_to(log, offset);
             }
-            let mut ui = Ui::new(App::new(shown, Box::new(player)))
-                .map_err(|e| format!("the interface did not start: {e:?}"))?;
+            let mut app = App::new(shown, Box::new(player));
+            // The pull-down panel's Bluetooth is the player's own BlueZ, if
+            // it is there to be talked to.
+            let radio = dacos_bt::Config {
+                sound: to_bluetooth,
+                ..dacos_bt::Config::default()
+            };
+            match dacos_bt::BluezBluetooth::start(radio) {
+                Ok(radio) => {
+                    use dacos_ui_model::bluetooth::{Bluetooth, Power};
+                    let on = radio.state().power == Power::On;
+                    println!(
+                        "bluetooth BlueZ on the system bus; the radio is {}",
+                        if on { "on" } else { "off" }
+                    );
+                    app = app.with_bluetooth(Box::new(radio));
+                }
+                Err(why) => println!("bluetooth not available: {why}"),
+            }
+            let mut ui = Ui::new(app).map_err(|e| format!("the interface did not start: {e:?}"))?;
             ui.set_status("", battery_percent().unwrap_or(0));
             Ok::<Ui, String>(ui)
         })();

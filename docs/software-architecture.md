@@ -192,7 +192,7 @@ The stock kernel has no swap or zram; do not assume either.
 
 - **`dacos-ipc` crate:** one Unix domain socket (`SOCK_SEQPACKET`) between `audiod` and `shell`, carrying `serde` enums encoded with `postcard`. Request/response plus published state topics. Both ends share the schema crate, so a mismatch fails at compile time.
 - **No async runtime.** Threads and blocking I/O.
-- **D-Bus (`zbus`, blocking API)** only at the boundary with BlueZ.
+- **D-Bus** only at the boundary with BlueZ, through DACOS's own small client (§9), not `zbus`.
 - Audio samples never travel over IPC. `audiod` opens files itself.
 - `shell` talks to `rec` through files on the card (inputs are the event log and sidecars; output is the day's mix files).
 
@@ -282,10 +282,21 @@ Both radios are **off by default** and their daemons run only while the radio is
 **Bluetooth**
 - No Rust stack does A2DP (`bluer` is a binding that needs BlueZ; the embedded Rust stacks are BLE-only). The realistic stack is **BlueZ + BlueALSA** (A2DP only), controlled from Rust over D-Bus, with C codec libraries.
 - A community project runs exactly this on the HiBy R1 and negotiates LDAC → aptX HD → aptX → SBC; it calls itself experimental with occasional pairing problems.
-- The V1's stock Bluetooth stack is Broadcom's proprietary BSA, not BlueZ. Only `brcm_patchram_plus`, the firmware patch file and the UART attach procedure can be borrowed from stock.
+- **Corrected 2026-12-19 from the owner's unit:** the V1's stock system already runs BlueZ and BlueALSA (`bluetoothd`, `bt-agent`, `bluealsa -p a2dp-source`), started at boot with the adapter left powered off, with LDAC, aptX and SBC libraries present. (An earlier version of this document said it used Broadcom's BSA; those programs are on the system but are not started.) So the first real backend can drive the stock daemons as they are: power, discovery, pairing and connecting through BlueZ's D-Bus objects, and sound through a BlueALSA PCM, as the stock `bt_alsa_sink` does. Details in [hardware.md](hardware.md) §5.
+- **It must be done from inside DACOS, over D-Bus.** The stock helper programs (`bt-adapter`, `bt-device`, `bluealsa-cli`) could not start while DACOS ran beside the frozen stock player: no memory for one more thread. Starting programs to switch the radio is not an option there.
+- **In the interface** Bluetooth is one trait (`dacos_ui_model::Bluetooth`: state, power, connect, disconnect, tick). The pull-down panel (§10.8) is written against it; a stand-in implements it in the simulator. On the player it is `dacos-bt` (2026-12-19): one thread that owns the bus connection, asks BlueZ what there is every 0.7 s while the radio is on, and carries out power, a 30 s search (classic Bluetooth only), pairing through the stock agent, and connecting to one device at a time. Tried on the player as far as power, a search and pairing; no connection has worked yet. It does not trust the daemons to stay: a BlueZ that stops answering makes the tile say "not available" until it answers again, and a bus that goes away is connected to again (the stock system restarts the bus around sleep). When BlueZ is lost it writes down what the kernel says the three daemons are doing, because the stock system logs nothing.
+- **The D-Bus client is DACOS's own** (`dacos-bt`: `wire.rs`, `bus.rs`), not `zbus` as first planned: a dozen method calls on one socket did not justify an async runtime in an executable that lives in RAM. It speaks little-endian only and checks every length it reads.
+- **Sound (built 2026-12-19, on the Mac; not yet tried on the player)** goes through BlueALSA's own D-Bus interface rather than through ALSA's plug-in, so that no ALSA library is needed: `org.bluealsa.PCM1.Open` answers with a pipe for samples and a socket for commands (`Pause`, `Resume`, `Drain`), passed as file descriptors, which the client now receives. Rules, as built:
+- **The Bluetooth line is never left without sound** (2026-12-19). On the player a gap in the sound sent (one second of nothing) lost the sound in the owner's AirPods until they were connected again, whatever BlueALSA was told. So the output has a thread of its own that feeds the line: music when there is some, otherwise silence, kept 150 ms ahead of time. A pause is silence in place of the music; a skip drops what waits and the next track follows down the same line; the end of a track is not drained. BlueALSA's `Pause`, `Drop`, `Resume` and `Drain` are not used. After 20 s of nothing but silence the line is closed, and the next sound opens it again. What BlueALSA already holds (a third of a second at most) is still played after a skip or a pause.
+  - **Which output plays** is decided by one flag, kept by the radio code while a device is connected. The playback thread's output is a pair (`dacos_audio::Routed`): a track started with headphones connected goes to them; headphones connected mid-track take the track over; **headphones that go away stop the music. It never moves to the DAC by itself.**
+  - **The link's shape is fixed** when the headphones connect (rate, channels, 16 bits for SBC), so every file is converted to it (`dacos_audio::Converter`: windowed-sinc rate change, triangular dither). This is the one place DACOS resamples without asking, and §8's rule stands: Bluetooth is never bit-perfect.
+  - **Volume is the headphones' own, set from the volume bar** (changed 2026-12-19 after the first tries on the player): where the headphones take their volume from the player (AVRCP absolute volume; BlueZ shows a `Volume` on the stream), the 0 to 100 scale becomes their 0 to 127 through BlueALSA's `Volume` property and the samples are sent whole. Reasons: the owner's AirPods came up at 1 of 127, so not setting it meant silence; and a lossy codec does badly with sound turned far down before it. Where the headphones do not, the samples are scaled and their volume is left alone. The bar does not yet follow changes made on the headphones.
+  - **Opening the line takes seconds** (BlueALSA starts the stream first: 4.0 s the first time on the player, 0.4 s the next), on the playback thread; 10 s is allowed.
+  - **Memory:** BlueALSA's encoder needs room to stay in memory. With 9 MB available on the player it stalled; with 20 MB it kept up using a tenth of one core. DACOS must not be run from a RAM disk beside it.
+  - Links wider than 16 bits (LDAC, aptX HD) are refused for now and the DAC plays.
 - **Codec expectations:** SBC is certain. LDAC transmit is possible with the open AOSP encoder (it has a fixed-point build); its CPU cost alongside decoding on this core is unmeasured. aptX works through `libfreeaptx` with an unresolved patent position that is tolerable only for a private build. HiBy's UAT, aptX Lossless/Adaptive and LC3 are gone.
 - **AVRCP** through BlueZ's media-player interface, mapped to `PlayerCommand`.
-- **Risk:** BlueZ's requirements against a 4.4 kernel were not checked. Bluetooth is a late feature (stage 5); SBC first.
+- **Risk:** memory, more than the kernel: BlueZ and BlueALSA are seen running on the 4.4 kernel as the maker built them, but what a connection and an encoder cost beside DACOS is unmeasured. Whether a device connects and plays from DACOS is untested. SBC first.
 
 **Wi-Fi (2.4 GHz, Wi-Fi 4)**
 - The stock closed `cywdhd` driver with the stock `wpa_supplicant`.
@@ -418,7 +429,7 @@ Today's mixes are reused until 04:00 tomorrow, or until the library or the event
 | Lucide or Phosphor icons | Six icons drawn as simple vector paths in `app.slint` | No icon set was downloaded. They are original shapes; swap in an open set later if wanted. |
 | Momentum scrolling with rubber-band overscroll | Slint's built-in flickable list | It scrolls by touch and follows the button focus, but has no iOS-style bounce. Moving the list into the compositor is the planned fix. |
 | Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
-| Swipe-back gesture | A swipe right goes back (also: down leaves Now Playing, up from the mini player opens it). Recognised in `dacos-ui` (`gesture.rs`) while the finger is down; the slide then plays by itself | Binding the slide to the finger, with release completing or cancelling by velocity, is still to do. It needs the screen underneath drawn before the swipe is committed. |
+| Swipe-back gesture | A swipe right goes back (also: down leaves Now Playing, up from the mini player opens it; on Now Playing itself left is the next track and right the previous one, so right does not go back there; the two tracks' screens then travel sideways together, `compositor::pan`, starting when the player reports the new track). Recognised in `dacos-ui` (`gesture.rs`) while the finger is down; the slide then plays by itself | Binding the slide to the finger, with release completing or cancelling by velocity, is still to do. It needs the screen underneath drawn before the swipe is committed. |
 | Blurred album-art background, real artwork | A darkened gradient of the album's placeholder colour | No image pipeline yet. |
 | Lists of any length | Done in the renderer: 16 rows at a time (48 until 2026-12-19; every row held costs time on every frame, so fewer is faster), each keeping its own slot so that scrolling by a row rewrites one entry (measured: 0.3 ms per focus step on a 20,000-row list on the Mac, against 38 ms with every row instantiated) | The view model still builds every row of a page when it opens. Fine on the Mac; on the player the rows must be paged from the database. |
 | "Why this track?" as its own sheet | The reason replaces the queue position in Now Playing's header for tracks started from a mix | One line, about 24 characters. Enough for v0's reasons. |
@@ -438,6 +449,16 @@ Today's mixes are reused until 04:00 tomorrow, or until the library or the event
 If DACOS is ever published, the likelier exposure is redistributing TempoTec's and HiBy's proprietary kernel modules and firmware, followed by Slint's GPLv3 obligation.
 
 ---
+
+### 10.8 The pull-down panel
+
+Quick controls live on a panel that is pulled down from the top edge of any screen, as on a phone. As built on the Mac (2026-12-19), with Bluetooth as its first control:
+
+- **Opening:** a swipe down that begins in the top 32 px (the status bar and a little under it). Lower on the screen a swipe down keeps its other meanings (scrolling a list, leaving Now Playing).
+- **Motion:** the panel comes down from under the status bar, bottom edge leading, over a screen that stays where it is (`compositor::curtain`), and goes back up the same way. Like the other transitions it plays between two rendered frames and is not bound to the finger yet.
+- **It is a page on the navigation stack**, so Back, a long press of Play and the button focus work as on any page. Also closed by its handle at the bottom (a tap, or a swipe up from it), and by a swipe up anywhere while its list is too short to scroll.
+- **Bluetooth:** a tile (the mark turns the accent colour when the radio is on; the second line says Off, Turning on…, On, or the connected device), then the devices: a tap connects, another lets go. The status bar carries a small Bluetooth mark while the radio is on.
+- **To come:** the other controls, a way to open it with a button, following the finger.
 
 ### 10.9 The start-up film
 
@@ -563,7 +584,7 @@ DACOS/
 | Input | raw evdev (`evdev` crate or direct reads) | |
 | IPC / config encoding | `serde`, `postcard`, `toml` | |
 | Atomics | `portable-atomic` | No 64-bit atomics on MIPS32 |
-| D-Bus | `zbus` (blocking) | BlueZ boundary only |
+| D-Bus | none: `dacos-bt`'s own client | BlueZ boundary only; `zbus` was planned and dropped for its size (§9) |
 | HTTP + TLS | `ureq` + `rustls` (`ring`) | Player-side use is late and unconfirmed on MIPS |
 | Time | `jiff` | |
 | Logging | `log` + a RAM ring buffer | |

@@ -8,6 +8,7 @@
 //! the first thing to run on the player. `dacos fbdemo` is the second: the
 //! interface on the real panel, driven by a script and timed.
 
+mod bt;
 mod fbdemo;
 mod fonttest;
 mod keys;
@@ -49,6 +50,58 @@ fn main() -> ExitCode {
                 }
                 Err(message) => {
                     eprintln!("dacos selftest: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("bt") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let done = match args.as_slice() {
+                ["status"] => bt::status(),
+                ["scan"] => bt::scan(20),
+                ["scan", "--seconds", n]
+                    if n.parse::<u64>().is_ok_and(|n| (1..=120).contains(&n)) =>
+                {
+                    bt::scan(n.parse().unwrap())
+                }
+                ["connect", address] => bt::connect(address, 30),
+                ["connect", address, "--seconds", n]
+                    if n.parse::<u64>().is_ok_and(|n| (1..=300).contains(&n)) =>
+                {
+                    bt::connect(address, n.parse().unwrap())
+                }
+                // A tone to a device, to hear that sound gets there. Quiet
+                // unless asked otherwise.
+                ["tone", address] => bt::tone(address, 5, 28),
+                ["tone", address, "--seconds", n]
+                    if n.parse::<u64>().is_ok_and(|n| (1..=60).contains(&n)) =>
+                {
+                    bt::tone(address, n.parse().unwrap(), 28)
+                }
+                ["tone", address, "--seconds", n, "--volume", v]
+                    if n.parse::<u64>().is_ok_and(|n| (1..=60).contains(&n))
+                        && v.parse::<u8>().is_ok_and(|v| v <= 100) =>
+                {
+                    bt::tone(address, n.parse().unwrap(), v.parse().unwrap())
+                }
+                // Five tones, each reached another way of cutting sound
+                // short, to hear which of them BlueALSA plays on after.
+                ["skips", address] => bt::skips(address, 28),
+                ["skips", address, "--volume", v] if v.parse::<u8>().is_ok_and(|v| v <= 100) => {
+                    bt::skips(address, v.parse().unwrap())
+                }
+                _ => {
+                    eprintln!(
+                        "usage: dacos bt status | scan [--seconds <1-120>] | connect <address> [--seconds <1-300>] | tone <address> [--seconds <1-60> [--volume <0-100>]] | skips <address> [--volume <0-100>]"
+                    );
+                    return ExitCode::from(64);
+                }
+            };
+            match done {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("dacos bt: {message}");
                     ExitCode::FAILURE
                 }
             }
@@ -274,6 +327,10 @@ fn main() -> ExitCode {
             );
             eprintln!(
                 "            --library <file>     keep the index here instead of scanning every time"
+            );
+            eprintln!(
+                "  {:<10}the player's Bluetooth (BlueZ): status; scan [--seconds <n>]; connect <address> [--seconds <n>]. The radio is left as found",
+                "bt"
             );
             eprintln!(
                 "  {:<10}draw Hebrew, Latin and Cyrillic titles off-screen and print a checksum",

@@ -827,7 +827,7 @@ mod tests {
         // After the two long presses it is back on the home list.
         match ui.app().page() {
             Page::List(list) => assert_eq!(list.title, "Today"),
-            Page::NowPlaying => panic!("still on Now Playing"),
+            Page::NowPlaying | Page::Controls(_) => panic!("still on Now Playing"),
         }
         assert_eq!(screen.last, ui.frame());
         assert!(report.to_text().contains("frames drawn"));
@@ -970,7 +970,7 @@ mod tests {
                 assert_eq!(list.title, "Today");
                 assert_eq!(list.focus, 2);
             }
-            Page::NowPlaying => panic!("on Now Playing"),
+            Page::NowPlaying | Page::Controls(_) => panic!("on Now Playing"),
         }
         assert_ne!(ui.frame(), home.as_slice(), "the focus bar has moved");
         // The two steps, the short Play, and the first volume key, which
@@ -1064,7 +1064,7 @@ mod tests {
         assert_eq!(depths, [1]);
         match ui.app().page() {
             Page::List(list) => assert_eq!(list.title, "Today"),
-            Page::NowPlaying => panic!("on Now Playing"),
+            Page::NowPlaying | Page::Controls(_) => panic!("on Now Playing"),
         }
         assert!(
             report.press_samples >= 2,

@@ -110,6 +110,7 @@ context_id   u8    mix slot, playlist number, …
 - **Derived at scan time, not stored:** sessions, skip streaks, and what happened next.
 - **Compatibility:** unknown kinds and contexts are preserved, never rejected. A later version may append fields; readers take the record size from the header. A partial record left by a power cut is cut off when the log is next opened.
 - The track id must stay stable across library rescans and sidecar rebuilds.
+- **Undated plays and the day's mixes (2026-12-19):** a play logged with the clock untrusted cannot be placed before or after the start of the day, so it does not change the mixes already built for today; it counts from the next day's build. (`dacos_daily::inputs_of` compares dated plays only.)
 - **As built (2026-12-19, `crates/dacos/src/playlog.rs`):** seconds heard are rounded down, so 1.9 s is "under 2 s"; a track started again with Previous is one play, heard for longer than its length if it then plays through; the output route is written as "other" until the player can tell which socket is in use; daypart and weekend (Saturday and Sunday) are taken in the player's local time; a play is marked clock-untrusted when the clock reads earlier than 2026-12-01; plays are logged only when the library index is kept beside the log, because the ids must last. The play in progress when DACOS is killed or the power is cut is not written.
 
 ### 2.3 Audio analysis happens on the Mac

@@ -4,6 +4,8 @@
 //! * [`engine`]: plays a list of files to an [`Output`], obeying the keys.
 //! * [`service`]: the same on a thread of its own, steered by messages.
 //! * [`volume`]: the user's volume scale and what it means to the DAC.
+//! * [`convert`]: sound brought to one fixed rate and width, for Bluetooth.
+//! * [`route`]: the DAC or Bluetooth, whichever is to play.
 //! * [`wav`]: an output that writes a WAV file, for checking what was decoded.
 //! * `alsa` (Linux only): the player's sound card.
 //!
@@ -16,13 +18,17 @@
 
 #[cfg(target_os = "linux")]
 pub mod alsa;
+pub mod convert;
 pub mod decode;
 pub mod engine;
+pub mod route;
 pub mod service;
 pub mod volume;
 pub mod wav;
 
+pub use convert::Converter;
 pub use decode::{Decoder, Format};
 pub use engine::{Action, End, Output, Samples, TrackReport, play};
+pub use route::Routed;
 pub use service::{Played, Request, Service, Status};
 pub use volume::Volume;

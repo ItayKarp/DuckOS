@@ -12,7 +12,8 @@ use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
 use dacos_ui::{HEIGHT, TRANSITION_MS, Touch, Ui, WIDTH, rgb565_to_rgb888};
-use dacos_ui_model::{App, Button, Command, FakePlayer, Page, Press, catalog};
+use dacos_ui_model::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS};
+use dacos_ui_model::{App, Button, Command, FakeBluetooth, FakePlayer, Page, Press, catalog};
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
@@ -89,7 +90,9 @@ fn press(ui: &mut Ui, button: Button) {
 
 #[test]
 fn screens_match_their_golden_images() {
-    let app = App::new(catalog::demo(), Box::new(FakePlayer::new()));
+    // The radio is off until the end of the test, where the panel is shown.
+    let app = App::new(catalog::demo(), Box::new(FakePlayer::new()))
+        .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app).unwrap();
     ui.set_status("9:07", 82);
     ui.advance(16);
@@ -197,6 +200,69 @@ fn screens_match_their_golden_images() {
     assert!(ui.frame().iter().all(|&p| p == 0));
     ui.command(Command::ToggleScreen);
     ui.advance(16);
+
+    // The panel, pulled down from the top edge over Home. It comes down
+    // bottom edge first, over the list, which stays where it is.
+    ui.advance(dacos_ui::VOLUME_BAR_MS as u32 + 200);
+    ui.advance(16);
+    ui.touch(Touch::Down, 120.0, 6.0);
+    ui.advance(16);
+    ui.touch(Touch::Move, 121.0, 30.0);
+    ui.advance(16);
+    ui.touch(Touch::Move, 122.0, 60.0);
+    assert!(matches!(ui.app().page(), Page::Controls(_)));
+    ui.touch(Touch::Up, 122.0, 60.0);
+    ui.advance(100);
+    assert!(ui.is_animating());
+    check(&ui, "18_panel_coming_down", &mut failures);
+    settle(&mut ui);
+    check(&ui, "19_panel_bluetooth_off", &mut failures);
+
+    // A tap on the switch: the radio comes on and lists what it remembers.
+    ui.touch(Touch::Down, 120.0, 56.0);
+    ui.advance(16);
+    ui.touch(Touch::Up, 120.0, 56.0);
+    ui.advance(16);
+    check(&ui, "20_panel_bluetooth_turning_on", &mut failures);
+    ui.advance(FAKE_POWER_ON_MS);
+    ui.advance(16);
+    // Connect to the first device, and let the search find two more, one
+    // of them with a Hebrew name.
+    ui.touch(Touch::Down, 120.0, 139.0);
+    ui.advance(16);
+    ui.touch(Touch::Up, 120.0, 139.0);
+    ui.advance(16);
+    check(&ui, "21_panel_connecting", &mut failures);
+    ui.advance(FAKE_CONNECT_MS + 1_400);
+    ui.advance(16);
+    assert_eq!(ui.app().bluetooth().devices.len(), 4);
+    check(&ui, "22_panel_connected", &mut failures);
+    // With the buttons: the focus goes to the switch, then down the list.
+    press(&mut ui, Button::Next);
+    press(&mut ui, Button::Next);
+    press(&mut ui, Button::Next);
+    check(&ui, "23_panel_focus_on_a_device", &mut failures);
+
+    // Put away with its handle. The status bar keeps a Bluetooth mark.
+    ui.touch(Touch::Down, 120.0, 310.0);
+    ui.advance(16);
+    ui.touch(Touch::Up, 120.0, 310.0);
+    settle(&mut ui);
+    assert_eq!(ui.app().depth(), 1);
+    check(&ui, "24_home_bluetooth_connected", &mut failures);
+
+    // The battery's figure sits inside its body. Full, the body is all
+    // fill and holds three figures; low, the fill is red and the figure
+    // white; at nothing there is no fill at all.
+    ui.set_status("9:07", 100);
+    ui.advance(16);
+    check(&ui, "25_battery_full", &mut failures);
+    ui.set_status("9:07", 12);
+    ui.advance(16);
+    check(&ui, "26_battery_low", &mut failures);
+    ui.set_status("9:07", 0);
+    ui.advance(16);
+    check(&ui, "27_battery_empty", &mut failures);
 
     assert!(
         failures.is_empty(),

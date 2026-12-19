@@ -1,0 +1,13 @@
+[package]
+name = "dacos-bt"
+description = "Bluetooth on the player: BlueZ driven over D-Bus, with a D-Bus client small enough to read"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The sound output and the conversion to what a Bluetooth link takes.
+dacos-audio.workspace = true
+dacos-ui-model.workspace = true
+# getuid, for the bus's EXTERNAL authentication.
+libc = "0.2"

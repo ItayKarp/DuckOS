@@ -9,15 +9,19 @@
 //!   collection for the simulator.
 //! * [`player`]: playback state, and a [`player::FakePlayer`] that advances a
 //!   clock instead of making sound.
+//! * [`bluetooth`]: the radio and its devices, and a
+//!   [`bluetooth::FakeBluetooth`] that finds invented ones.
 //! * [`nav`]: the drill-down stack. [`nav::App`] takes commands and says which
 //!   transition the renderer should run.
 
+pub mod bluetooth;
 pub mod catalog;
 pub mod input;
 pub mod nav;
 pub mod player;
 
+pub use bluetooth::{Bluetooth, FakeBluetooth, NoBluetooth};
 pub use catalog::Catalog;
 pub use input::{Button, Command, Context, Press, PressDetector};
-pub use nav::{App, Effect, ListPage, Page, Row};
+pub use nav::{App, ControlsPage, Effect, ListPage, Page, Row};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};

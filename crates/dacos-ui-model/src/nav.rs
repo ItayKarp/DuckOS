@@ -4,6 +4,7 @@
 //! iPod. [`App`] owns the stack and the player; it takes [`Command`]s and
 //! reports an [`Effect`] so the renderer knows which transition to run.
 
+use crate::bluetooth::{self, Bluetooth, Link, NoBluetooth, Power};
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
 use crate::input::{Command, Context};
 use crate::player::{PlayedFrom, Player, PlayerState};
@@ -57,10 +58,20 @@ pub struct ListPage {
     pub from: PlayedFrom,
 }
 
+/// The panel that is pulled down from the top of any screen: quick
+/// controls, of which Bluetooth is the first. What it shows is live (see
+/// [`App::bluetooth`]); the page itself only remembers the button focus.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ControlsPage {
+    /// 0 is the Bluetooth switch; 1 onwards are the devices under it.
+    pub focus: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
     List(ListPage),
     NowPlaying,
+    Controls(ControlsPage),
 }
 
 /// What a command did, from the renderer's point of view.
@@ -92,6 +103,7 @@ pub struct NowPlaying {
 pub struct App {
     catalog: Catalog,
     player: Box<dyn Player>,
+    bluetooth: Box<dyn Bluetooth>,
     stack: Vec<Page>,
     screen_on: bool,
     /// The mix the current queue was started from, if any.
@@ -103,6 +115,7 @@ impl App {
         let mut app = App {
             catalog,
             player,
+            bluetooth: Box::new(NoBluetooth::default()),
             stack: Vec::new(),
             screen_on: true,
             queue_mix: None,
@@ -110,6 +123,33 @@ impl App {
         let home = app.home();
         app.stack.push(Page::List(home));
         app
+    }
+
+    /// Gives the app a Bluetooth backend. Without one the panel shows
+    /// Bluetooth as unavailable.
+    pub fn with_bluetooth(mut self, bluetooth: Box<dyn Bluetooth>) -> App {
+        self.bluetooth = bluetooth;
+        self
+    }
+
+    /// The radio and its devices, as they are now.
+    pub fn bluetooth(&self) -> &bluetooth::State {
+        self.bluetooth.state()
+    }
+
+    /// How many things on the panel can be focused: the Bluetooth switch
+    /// and each device listed under it.
+    pub fn controls_len(&self) -> usize {
+        1 + self.bluetooth.state().devices.len()
+    }
+
+    /// The panel's focused item, if the panel is showing. The list under
+    /// the switch can shrink on its own, so this is never past its end.
+    pub fn controls_focus(&self) -> Option<usize> {
+        match self.page() {
+            Page::Controls(c) => Some(c.focus.min(self.controls_len() - 1)),
+            _ => None,
+        }
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -138,6 +178,8 @@ impl App {
             match self.page() {
                 Page::List(_) => Context::List,
                 Page::NowPlaying => Context::NowPlaying,
+                // The panel is a list to the buttons: up, down, choose, back.
+                Page::Controls(_) => Context::List,
             }
         }
     }
@@ -167,6 +209,7 @@ impl App {
     pub fn tick(&mut self, elapsed_ms: u32) -> bool {
         let before = self.player.state().track;
         self.player.tick(elapsed_ms);
+        self.bluetooth.tick(elapsed_ms);
         self.player.state().track != before
     }
 
@@ -188,6 +231,19 @@ impl App {
         }
         if !self.screen_on {
             return Effect::None;
+        }
+        if let Some(focus) = self.controls_focus() {
+            let last = self.controls_len() - 1;
+            let moved = match command {
+                Command::Up if focus > 0 => focus - 1,
+                Command::Down if focus < last => focus + 1,
+                Command::Select => return self.activate_control(focus),
+                _ => return Effect::None,
+            };
+            if let Some(Page::Controls(c)) = self.stack.last_mut() {
+                c.focus = moved;
+            }
+            return Effect::Changed;
         }
         let Some(Page::List(list)) = self.stack.last_mut() else {
             return Effect::None;
@@ -252,6 +308,43 @@ impl App {
         }
     }
 
+    /// Pulls the panel down over whatever screen is showing.
+    pub fn open_controls(&mut self) -> Effect {
+        if matches!(self.page(), Page::Controls(_)) {
+            return Effect::None;
+        }
+        self.stack.push(Page::Controls(ControlsPage::default()));
+        Effect::Pushed
+    }
+
+    /// Activates an item of the panel, as a tap or Select does: item 0
+    /// turns Bluetooth on or off, and a device is connected to, or let go
+    /// if it is the one connected (or being connected to).
+    pub fn activate_control(&mut self, item: usize) -> Effect {
+        if !matches!(self.page(), Page::Controls(_)) || item >= self.controls_len() {
+            return Effect::None;
+        }
+        if let Some(Page::Controls(c)) = self.stack.last_mut() {
+            c.focus = item;
+        }
+        let state = self.bluetooth.state();
+        if item == 0 {
+            match state.power {
+                Power::Unavailable => {}
+                Power::Off => self.bluetooth.set_power(true),
+                Power::TurningOn | Power::On => self.bluetooth.set_power(false),
+            }
+        } else {
+            let device = &state.devices[item - 1];
+            let id = device.id.clone();
+            match device.link {
+                Link::Connected | Link::Connecting => self.bluetooth.disconnect(&id),
+                Link::New | Link::Paired | Link::Failed => self.bluetooth.connect(&id),
+            }
+        }
+        Effect::Changed
+    }
+
     /// Shows Now Playing, if anything is loaded.
     pub fn open_now_playing(&mut self) -> Effect {
         if self.player.state().track.is_none() || matches!(self.page(), Page::NowPlaying) {
@@ -270,7 +363,7 @@ impl App {
             // Home shows a "Now Playing" row once something is loaded.
             let focus_title = match &self.stack[0] {
                 Page::List(l) => l.rows.get(l.focus).map(|r| r.title.clone()),
-                Page::NowPlaying => None,
+                Page::NowPlaying | Page::Controls(_) => None,
             };
             let mut home = self.home();
             if let Some(title) = focus_title {
@@ -467,7 +560,7 @@ mod tests {
     fn list(app: &App) -> &ListPage {
         match app.page() {
             Page::List(l) => l,
-            Page::NowPlaying => panic!("expected a list"),
+            Page::NowPlaying | Page::Controls(_) => panic!("expected a list"),
         }
     }
 
@@ -792,6 +885,83 @@ mod tests {
         fn tick(&mut self, elapsed_ms: u32) {
             self.0.tick(elapsed_ms);
         }
+    }
+
+    #[test]
+    fn the_panel_opens_over_any_screen_and_works_with_the_buttons() {
+        use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FakeBluetooth};
+        let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
+        assert_eq!(app.controls_focus(), None);
+
+        // Over Home.
+        assert_eq!(app.open_controls(), Effect::Pushed);
+        assert_eq!(app.open_controls(), Effect::None, "it is already down");
+        assert_eq!(app.depth(), 2);
+        assert_eq!(app.context(), Context::List);
+        assert_eq!(app.controls_focus(), Some(0));
+        assert_eq!(app.controls_len(), 1, "only the switch while it is off");
+        assert_eq!(app.handle(Command::Down), Effect::None);
+
+        // Select on the switch turns Bluetooth on.
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(app.bluetooth().power, Power::TurningOn);
+        app.tick(FAKE_POWER_ON_MS);
+        assert_eq!(app.bluetooth().power, Power::On);
+        assert_eq!(app.controls_len(), 3, "the two remembered devices");
+
+        // Down to the first device and connect to it.
+        assert_eq!(app.handle(Command::Down), Effect::Changed);
+        assert_eq!(app.controls_focus(), Some(1));
+        app.handle(Command::Select);
+        assert_eq!(app.bluetooth().devices[0].link, Link::Connecting);
+        app.tick(FAKE_CONNECT_MS);
+        assert_eq!(app.bluetooth().connected().unwrap().name, "Kitchen Speaker");
+        // Select again lets it go.
+        app.handle(Command::Select);
+        assert!(app.bluetooth().connected().is_none());
+
+        // The volume keys still work with the panel down.
+        let before = app.player_state().volume;
+        app.handle(Command::VolumeUp);
+        assert_eq!(app.player_state().volume, before + 1);
+
+        // Turning it off empties the list; the focus is never left past its end.
+        app.handle(Command::Down);
+        assert_eq!(app.controls_focus(), Some(2));
+        assert_eq!(app.activate_control(0), Effect::Changed);
+        assert_eq!(app.bluetooth().power, Power::Off);
+        assert_eq!(app.controls_len(), 1);
+        assert_eq!(app.controls_focus(), Some(0));
+        assert_eq!(app.activate_control(3), Effect::None, "no such item");
+
+        // Back puts the panel away, and Home is as it was.
+        assert_eq!(app.handle(Command::Back), Effect::Popped);
+        assert_eq!(app.depth(), 1);
+        assert!(matches!(app.page(), Page::List(l) if l.title == "Today"));
+        assert_eq!(app.activate_control(0), Effect::None, "the panel is away");
+
+        // Over Now Playing, and back to it.
+        focus_on(&mut app, "Songs");
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        assert_eq!(*app.page(), Page::NowPlaying);
+        let depth = app.depth();
+        assert_eq!(app.open_controls(), Effect::Pushed);
+        assert!(matches!(app.page(), Page::Controls(_)));
+        assert_eq!(app.back(), Effect::Popped);
+        assert_eq!(*app.page(), Page::NowPlaying);
+        assert_eq!(app.depth(), depth);
+    }
+
+    #[test]
+    fn with_no_bluetooth_backend_the_switch_does_nothing() {
+        let mut app = app();
+        app.open_controls();
+        assert_eq!(app.bluetooth().power, Power::Unavailable);
+        app.handle(Command::Select);
+        app.tick(5_000);
+        assert_eq!(app.bluetooth().power, Power::Unavailable);
+        assert_eq!(app.controls_len(), 1);
     }
 
     #[test]

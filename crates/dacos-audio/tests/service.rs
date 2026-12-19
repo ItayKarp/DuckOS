@@ -78,7 +78,12 @@ fn service(delay_ms: u64, volume: Volume) -> (Service, Arc<Mutex<Seen>>) {
     let seen = Arc::new(Mutex::new(Seen::default()));
     let for_output = seen.clone();
     let service = Service::spawn(
-        move || Ok(Box::new(Slow(for_output, Duration::from_millis(delay_ms))) as Box<dyn Output>),
+        move || {
+            Ok(
+                Box::new(Slow(for_output.clone(), Duration::from_millis(delay_ms)))
+                    as Box<dyn Output>,
+            )
+        },
         volume,
     );
     (service, seen)
@@ -300,6 +305,184 @@ fn unplayable_files_are_passed_over_and_reported() {
         service.status().error.is_some(),
         "the fault is there to show"
     );
+}
+
+/// An output that takes nothing: the device is there but will not start.
+struct Refuses;
+
+impl Output for Refuses {
+    fn start(&mut self, _rate: u32, _channels: u16, _wide: bool) -> Result<(), String> {
+        Err("the sound device will not start".into())
+    }
+
+    fn write(&mut self, _samples: Samples<'_>) -> Result<(), String> {
+        Err("not started".into())
+    }
+
+    fn set_attenuation(&mut self, _attenuation: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn sound_that_will_not_start_fails_one_track_and_not_the_queue() {
+    // On the player, 2026-12-19, a device that would not open failed every
+    // track of the queue at once, 153 of them in a minute.
+    let service = Service::spawn(
+        || Ok(Box::new(Refuses) as Box<dyn Output>),
+        Volume::new(5, 10),
+    );
+    let queue: Vec<PathBuf> = (0..4)
+        .map(|n| wav(&format!("refused-{n}.wav"), 0.1))
+        .collect();
+    service.send(Request::Play {
+        queue: queue.clone(),
+        start: 1,
+    });
+    let status = wait(&service, "the error", |s| s.error.is_some());
+    assert!(!status.loaded);
+    assert_eq!(status.index, 1, "it stays at the track that was asked for");
+    std::thread::sleep(Duration::from_millis(50));
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!(played[0].index, 1);
+    assert_eq!(
+        played[0].end,
+        End::Failed("the sound device will not start".into())
+    );
+}
+
+/// Takes sound until it has had `after` blocks, then fails.
+struct Breaks {
+    after: u32,
+}
+
+impl Output for Breaks {
+    fn start(&mut self, _rate: u32, _channels: u16, _wide: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn write(&mut self, _samples: Samples<'_>) -> Result<(), String> {
+        if self.after == 0 {
+            return Err("the headphones went away".into());
+        }
+        self.after -= 1;
+        Ok(())
+    }
+
+    fn set_attenuation(&mut self, _attenuation: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn sound_that_stops_being_taken_stops_playing_there() {
+    let service = Service::spawn(
+        || Ok(Box::new(Breaks { after: 1 }) as Box<dyn Output>),
+        Volume::new(5, 10),
+    );
+    let queue: Vec<PathBuf> = (0..3)
+        .map(|n| wav(&format!("breaks-{n}.wav"), 0.5))
+        .collect();
+    service.send(Request::Play { queue, start: 0 });
+    let status = wait(&service, "the error", |s| s.error.is_some());
+    assert!(!status.loaded, "nothing goes on playing");
+    assert_eq!(status.index, 0, "and the next track is not started");
+    std::thread::sleep(Duration::from_millis(50));
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!(
+        played[0].end,
+        End::Failed("the headphones went away".into())
+    );
+}
+
+#[test]
+fn files_that_cannot_be_read_are_passed_over_only_so_far() {
+    let dir = std::env::temp_dir().join(format!("dacos-service-junk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut queue = Vec::new();
+    for n in 0..8 {
+        let junk = dir.join(format!("junk-{n}.flac"));
+        std::fs::write(&junk, b"not music").unwrap();
+        queue.push(junk);
+    }
+    queue.push(wav("after-much-junk.wav", 0.1));
+    let (service, seen) = service(0, Volume::new(5, 10));
+    service.send(Request::Play { queue, start: 0 });
+    wait(&service, "the error", |s| s.error.is_some());
+    std::thread::sleep(Duration::from_millis(50));
+    let played = service.take_played();
+    assert_eq!(played.len(), 5, "{played:?}");
+    assert!(played.iter().all(|p| matches!(p.end, End::Failed(_))));
+    assert!(!service.status().loaded);
+    assert_eq!(seen.lock().unwrap().starts, 0);
+}
+
+#[test]
+fn a_card_that_would_not_open_is_tried_again_at_the_next_play() {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let for_output = seen.clone();
+    let mut tries = 0;
+    let service = Service::spawn(
+        move || {
+            tries += 1;
+            if tries == 1 {
+                return Err("the sound device is in use".into());
+            }
+            Ok(Box::new(Slow(for_output.clone(), Duration::ZERO)) as Box<dyn Output>)
+        },
+        Volume::new(5, 10),
+    );
+    let track = wav("second-try.wav", 0.1);
+    service.send(Request::Play {
+        queue: vec![track.clone(), track.clone()],
+        start: 0,
+    });
+    wait(&service, "the error", |s| s.error.is_some());
+    std::thread::sleep(Duration::from_millis(50));
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!(
+        played[0].end,
+        End::Failed("the sound device is in use".into())
+    );
+
+    service.send(Request::Play {
+        queue: vec![track],
+        start: 0,
+    });
+    let mut played = Vec::new();
+    wait(&service, "the track to play", |_| {
+        played.extend(service.take_played());
+        !played.is_empty()
+    });
+    assert_eq!(played[0].end, End::Finished);
+    assert_eq!(seen.lock().unwrap().starts, 1);
 }
 
 #[test]

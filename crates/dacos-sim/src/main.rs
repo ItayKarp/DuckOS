@@ -19,7 +19,8 @@
 //! It starts as the player does, with the logo being drawn (`--no-boot` goes
 //! straight to the home screen).
 //!
-//! The mouse is the touchscreen.
+//! The mouse is the touchscreen. Drag down from the top edge for the panel
+//! with Bluetooth, which here finds a few invented devices.
 //!
 //! What it shows is real recommender output. With no arguments that is the
 //! invented library and listener from `dacos-daily`, run through the daily
@@ -38,7 +39,7 @@ use dacos_daily::{Params, RefreshOptions, demo, local_day, refresh};
 use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
 use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
-use dacos_ui_model::{App, Button, Catalog, FakePlayer, PressDetector};
+use dacos_ui_model::{App, Button, Catalog, FakeBluetooth, FakePlayer, PressDetector};
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 const KEYS: [(Key, Button); 9] = [
@@ -315,7 +316,9 @@ fn to_window(pixels: &mut [u32], frame: &[u16]) {
 }
 
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::new(load(&options)?, Box::new(FakePlayer::new()));
+    // The radio is invented too: it finds a few made-up devices.
+    let app = App::new(load(&options)?, Box::new(FakePlayer::new()))
+        .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
     ui.set_status(&local_clock(), 82);
 

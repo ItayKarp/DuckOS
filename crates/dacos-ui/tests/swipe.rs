@@ -1,11 +1,13 @@
 //! Swipes: right to go back, down to leave Now Playing, up from the mini
-//! player to open it. And what must stay as it was: scrolling a list, and a
-//! tap whose finger moves a little.
+//! player to open it, and on Now Playing left and right for the next track
+//! and the one before, the screen sliding the way the finger went. And what
+//! must stay as it was: scrolling a list, and a tap whose finger moves a
+//! little.
 //!
 //! One test function, because Slint's platform can be installed once per
 //! process.
 
-use dacos_ui::{TRANSITION_MS, Touch, Ui};
+use dacos_ui::{TRANSITION_MS, Touch, Ui, WIDTH, ease_out_cubic};
 use dacos_ui_model::{App, Button, FakePlayer, Page, Press, catalog};
 
 /// Lets a slide, or a list that was flicked, come to rest.
@@ -43,12 +45,30 @@ fn swipe(ui: &mut Ui, from: (f32, f32), to: (f32, f32)) {
     settle(ui);
 }
 
+/// How far across a transition has carried the screen `ms` after it began.
+fn carried(ms: u32) -> usize {
+    (ease_out_cubic(ms as f32 / TRANSITION_MS as f32) * WIDTH as f32 + 0.5) as usize
+}
+
+/// Under the status bar and the back mark, every row of `frame` is `old`
+/// moved `by` pixels: to the left, or to the right.
+fn has_moved(frame: &[u16], old: &[u16], by: usize, left: bool) -> bool {
+    let (frame, old) = (frame.as_chunks::<WIDTH>().0, old.as_chunks::<WIDTH>().0);
+    frame.iter().zip(old).skip(50).all(|(frame, old)| {
+        if left {
+            frame[..WIDTH - by] == old[by..]
+        } else {
+            frame[by..] == old[..WIDTH - by]
+        }
+    })
+}
+
 fn is_list(ui: &Ui) -> bool {
     matches!(ui.app().page(), Page::List(_))
 }
 
 #[test]
-fn swipes_go_back_and_open_now_playing() {
+fn swipes_go_back_open_now_playing_and_skip_tracks() {
     let app = App::new(catalog::demo(), Box::new(FakePlayer::new()));
     let mut ui = Ui::new(app).unwrap();
     ui.advance(16);
@@ -123,10 +143,112 @@ fn swipes_go_back_and_open_now_playing() {
         "up from the mini player"
     );
 
-    // Swipe right works there too.
+    // On Now Playing sideways is through the queue. Swipe left: the next
+    // track, under the finger, and the screen stays.
+    let playing_depth = ui.app().depth();
+    ui.touch(Touch::Down, 200.0, 120.0);
+    ui.advance(16);
+    ui.touch(Touch::Move, 175.0, 121.0);
+    ui.advance(16);
+    assert_eq!(
+        ui.app().player_state().track,
+        track,
+        "25 pixels is not yet a swipe"
+    );
+    let old = ui.frame().to_vec();
+    ui.touch(Touch::Move, 155.0, 122.0);
+    let next = ui.app().player_state().track;
+    assert!(next.is_some());
+    assert_ne!(next, track, "45 pixels to the left is the next track");
+    // The screen goes the way the finger went: the old track's off to the
+    // left, the new one's following it in from the right.
+    ui.advance(16);
+    assert!(ui.is_animating());
+    let by = carried(16);
+    assert!(
+        (20..60).contains(&by),
+        "a frame in, it has gone {by} pixels"
+    );
+    assert!(has_moved(ui.frame(), &old, by, true), "to the left");
+    ui.advance(64);
+    let by = carried(80);
+    assert!(by > WIDTH / 2, "80 ms in, it is over half way: {by}");
+    assert!(has_moved(ui.frame(), &old, by, true));
+    // The finger carries on and lifts: one swipe is one track.
+    ui.touch(Touch::Move, 60.0, 124.0);
+    ui.touch(Touch::Up, 60.0, 124.0);
+    settle(&mut ui);
+    assert_ne!(ui.frame(), &old[..], "the new track's screen");
+    assert_eq!(ui.app().player_state().track, next);
+    assert_eq!(*ui.app().page(), Page::NowPlaying);
+    assert_eq!(ui.app().depth(), playing_depth);
+    assert!(ui.app().player_state().playing, "and it goes on playing");
+
+    // Swipe right, while the track has only just begun: the one before,
+    // and the screen goes off to the right.
+    assert!(ui.app().player_state().position_ms < 3_000);
+    ui.touch(Touch::Down, 40.0, 120.0);
+    ui.advance(16);
+    let old = ui.frame().to_vec();
+    ui.touch(Touch::Move, 85.0, 122.0);
+    assert_eq!(ui.app().player_state().track, track, "right is previous");
+    ui.advance(16);
+    assert!(
+        has_moved(ui.frame(), &old, carried(16), false),
+        "to the right"
+    );
+    ui.touch(Touch::Up, 85.0, 122.0);
+    settle(&mut ui);
+    assert_eq!(ui.app().player_state().track, track);
+    assert_eq!(
+        *ui.app().page(),
+        Page::NowPlaying,
+        "and no longer the way back"
+    );
+    assert_eq!(ui.app().depth(), playing_depth);
+
+    // Further into the track, swipe right starts it again, as the previous
+    // key does.
+    ui.advance(5_000);
+    assert!(ui.app().player_state().position_ms > 3_000);
+    ui.touch(Touch::Down, 40.0, 120.0);
+    ui.advance(16);
+    let old = ui.frame().to_vec();
+    ui.touch(Touch::Move, 85.0, 122.0);
+    assert_eq!(ui.app().player_state().track, track);
+    assert!(
+        ui.app().player_state().position_ms < 3_000,
+        "the track began again"
+    );
+    // It is the same track, so nothing slides: the art has not moved.
+    ui.advance(16);
+    let art = 60 * WIDTH..180 * WIDTH;
+    assert_eq!(ui.frame()[art.clone()], old[art], "no slide for a restart");
+    ui.touch(Touch::Up, 85.0, 122.0);
+    settle(&mut ui);
+
+    // A swipe across the keys under the art is a swipe, not a press of the
+    // key it began on: from the pause key to the left is the next track,
+    // still playing.
+    swipe(&mut ui, (120.0, 293.0), (30.0, 290.0));
+    assert_eq!(ui.app().player_state().track, next);
+    assert!(
+        ui.app().player_state().playing,
+        "the pause key was not pressed"
+    );
     swipe(&mut ui, (40.0, 120.0), (160.0, 128.0));
+    assert_eq!(ui.app().player_state().track, track);
+
+    // Down is still the way out.
+    swipe(&mut ui, (120.0, 90.0), (126.0, 200.0));
     assert!(is_list(&ui));
     assert_eq!(ui.app().depth(), album_depth);
+
+    // And on a list a swipe left is still nothing, playing or not.
+    swipe(&mut ui, (200.0, 150.0), (60.0, 148.0));
+    assert!(is_list(&ui));
+    assert_eq!(ui.app().depth(), album_depth);
+    assert_eq!(ui.app().player_state().track, track);
 
     // Swipe up that does not begin on the mini player is not a swipe of
     // ours: the list keeps the touch, and nothing is opened.

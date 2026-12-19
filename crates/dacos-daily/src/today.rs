@@ -85,6 +85,7 @@ pub struct Past {
 pub struct Inputs {
     pub library_next_id: u32,
     pub library_tracks: u32,
+    /// Dated events only; see [`crate::job::inputs_of`].
     pub events: u64,
 }
 

@@ -21,14 +21,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use dacos_ui_model::catalog::Tint;
+use dacos_ui_model::bluetooth::{self, Link, Power};
+use dacos_ui_model::catalog::{Tint, TrackId};
 use dacos_ui_model::{App, Button, Command, Effect, Page, Press, input};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
 
 pub use boot::Boot;
-pub use compositor::{dissolve, ease_out_cubic, sheet, slide};
+pub use compositor::{curtain, dissolve, ease_out_cubic, pan, sheet, slide};
 
 slint::include_modules!();
 
@@ -42,6 +43,18 @@ pub const TRANSITION_MS: u64 = 320;
 
 /// How long the volume bar stays after the last press of a volume key.
 pub const VOLUME_BAR_MS: u64 = 1500;
+
+/// How long after a swipe on Now Playing a change of track still counts as
+/// that swipe's, and slides in. The simulator's player changes track at
+/// once; the real one is another thread, and says so a little later. A swipe
+/// that changes nothing (the last track of the queue, or a track started
+/// again) is forgotten after this, so that the next track coming by itself
+/// does not slide.
+pub const SKIP_SLIDE_WAIT_MS: u64 = 1000;
+
+/// A downward swipe that begins this close to the top of the screen pulls
+/// the panel down: the status bar and a little under it, 4 mm on the panel.
+pub const PULL_BAND: f32 = 32.0;
 
 const ROW_HEIGHT: f32 = 44.0;
 const ROW_HEIGHT_TWO_LINE: f32 = 54.0;
@@ -113,6 +126,13 @@ enum Request {
     Toggle,
     Next,
     Previous,
+    /// The same two, asked for by a swipe on Now Playing: the screen slides
+    /// the way the finger went.
+    SwipeNext,
+    SwipePrevious,
+    OpenControls,
+    ToggleBluetooth,
+    Device(usize),
 }
 
 /// How one screen gives way to the next.
@@ -126,9 +146,28 @@ enum Motion {
     Rise,
     /// Now Playing drops away to the bottom, uncovering the list.
     Fall,
+    /// The panel comes down from the top, over whatever was showing.
+    Drop,
+    /// The panel goes back up.
+    Lift,
     /// The screen shows through whatever the panel held before the
     /// interface: the end of the start-up film.
     Appear,
+    /// Now Playing goes off to the left and the next track's follows it in
+    /// from the right.
+    NextTrack,
+    /// Now Playing goes off to the right and the previous track's follows
+    /// it in from the left.
+    PreviousTrack,
+}
+
+/// A swipe on Now Playing has asked for another track, and the screen is to
+/// slide when the player says it has changed.
+#[derive(Debug, Clone, Copy)]
+struct SkipSlide {
+    motion: Motion,
+    /// On the interface's clock; see [`SKIP_SLIDE_WAIT_MS`].
+    until_ms: u64,
 }
 
 struct Transition {
@@ -167,11 +206,19 @@ pub struct Ui {
     fitter: fit::Fitter,
     /// The track whose texts the player's two screens were last given.
     shown_track: Option<[String; 4]>,
+    /// The track the player was last seen on, and its place in the queue.
+    shown_at: Option<(TrackId, usize)>,
+    /// A swipe is waiting for the track to change.
+    skip_slide: Option<SkipSlide>,
     /// When the volume bar goes away again, on the interface's clock, while
     /// it is showing.
     volume_until: Option<u64>,
     /// The volume the bar was last given, 0 to 100.
     shown_volume: Option<u8>,
+    /// The panel's device rows.
+    devices: Rc<VecModel<DeviceData>>,
+    /// The Bluetooth state the panel and the status bar were last given.
+    shown_bluetooth: Option<bluetooth::State>,
     /// Watches the finger for swipes.
     gesture: gesture::Recognizer,
     /// The touch in progress became a swipe that DACOS acted on, so the rest
@@ -190,6 +237,12 @@ struct Metrics {
     mini_text_w: f32,
     page_text_w: f32,
     nav_text_w: f32,
+    tile_text_w: f32,
+    device_text_w: f32,
+    device_row_h: f32,
+    /// Where the panel's device list starts and ends, in screen pixels.
+    devices_top: f32,
+    devices_bottom: f32,
 }
 
 // How each piece of text from tags is drawn. These repeat what `app.slint`
@@ -208,6 +261,9 @@ const MINI_ARTIST: fit::Style = fit::Style::new(12.0, 400);
 const NOW_TITLE: fit::Style = fit::Style::new(17.0, 600);
 const NOW_BYLINE: fit::Style = fit::Style::new(13.0, 400);
 const NOW_HEADER: fit::Style = fit::Style::new(12.0, 600);
+const TILE_SUBTITLE: fit::Style = fit::Style::new(12.0, 400);
+const DEVICE_NAME: fit::Style = fit::Style::new(15.0, 400);
+const DEVICE_NAME_CONNECTED: fit::Style = fit::Style::new(15.0, 600);
 
 /// The width `text` takes when drawn in `style`, from the toolkit's own text
 /// engine, by way of a hidden text element in the window.
@@ -288,6 +344,15 @@ impl Ui {
         view.on_toggle(push(&requests, Request::Toggle));
         view.on_next(push(&requests, Request::Next));
         view.on_previous(push(&requests, Request::Previous));
+        view.on_toggle_bluetooth(push(&requests, Request::ToggleBluetooth));
+        {
+            let requests = requests.clone();
+            view.on_device_tapped(move |device| {
+                if let Ok(device) = usize::try_from(device) {
+                    requests.borrow_mut().push(Request::Device(device));
+                }
+            });
+        }
         {
             let requests = requests.clone();
             view.on_row_tapped(move |row| {
@@ -299,6 +364,8 @@ impl Ui {
 
         let rows = Rc::new(VecModel::<RowData>::default());
         view.set_list_rows(ModelRc::from(rows.clone()));
+        let devices = Rc::new(VecModel::<DeviceData>::default());
+        view.set_bt_devices(ModelRc::from(devices.clone()));
 
         let theme = view.global::<Theme>();
         let metrics = Metrics {
@@ -312,6 +379,11 @@ impl Ui {
             mini_text_w: theme.get_mini_text_w(),
             page_text_w: theme.get_page_text_w(),
             nav_text_w: theme.get_nav_text_w(),
+            tile_text_w: theme.get_tile_text_w(),
+            device_text_w: theme.get_device_text_w(),
+            device_row_h: theme.get_device_row_h(),
+            devices_top: theme.get_status_h() + theme.get_devices_y(),
+            devices_bottom: HEIGHT as f32 - theme.get_grab_h(),
         };
 
         let mut ui = Ui {
@@ -331,8 +403,12 @@ impl Ui {
             metrics,
             fitter: fit::Fitter::default(),
             shown_track: None,
+            shown_at: None,
+            skip_slide: None,
             volume_until: None,
             shown_volume: None,
+            devices,
+            shown_bluetooth: None,
             gesture: gesture::Recognizer::default(),
             swallow_touch: false,
         };
@@ -399,6 +475,8 @@ impl Ui {
 
     /// Runs a command directly (what [`button`](Self::button) does after mapping).
     pub fn command(&mut self, command: Command) {
+        // Whatever a swipe was waiting for, this is something else.
+        self.skip_slide = None;
         let navigates = matches!(
             command,
             Command::Up | Command::Down | Command::Select | Command::Back
@@ -410,6 +488,7 @@ impl Ui {
             if matches!(command, Command::Up | Command::Down) {
                 self.sync_page(false);
                 self.keep_focus_visible();
+                self.keep_device_visible();
                 return;
             }
         }
@@ -438,9 +517,18 @@ impl Ui {
     /// Taps and scrolling are the toolkit's business and every touch is
     /// passed on to it. Swipes are DACOS's own:
     ///
-    /// - **right**, anywhere: back one level, as the back arrow does;
+    /// - **right**, on a list: back one level, as the back arrow does;
+    /// - **left** on Now Playing: the next track, as its next key does;
+    /// - **right** on Now Playing: the previous track, as its previous key
+    ///   does (so it starts the track again if it is more than a few seconds
+    ///   in);
+    ///
+    ///   and when the track does change, the screen slides the way the
+    ///   finger went, the new track's following the old one's;
+    /// - **down** from the top edge of any screen: pulls the panel down;
     /// - **down** on Now Playing: back to the list it was opened from;
-    /// - **up** from the mini player: opens Now Playing.
+    /// - **up** from the mini player: opens Now Playing;
+    /// - **up** on the panel: puts it away.
     ///
     /// A swipe is acted on while the finger is still down, as soon as it has
     /// gone far enough. From then on the touch is kept from the toolkit, and
@@ -505,13 +593,30 @@ impl Ui {
         }
         let requests: Vec<Request> = self.requests.borrow_mut().drain(..).collect();
         for request in requests {
+            // A swipe on Now Playing slides the screen once the track has
+            // changed, which `sync_player` sees. Anything else asked for in
+            // the meantime calls that off.
+            let slide = match request {
+                Request::SwipeNext => Some(Motion::NextTrack),
+                Request::SwipePrevious => Some(Motion::PreviousTrack),
+                _ => None,
+            };
+            self.skip_slide = slide.map(|motion| SkipSlide {
+                motion,
+                until_ms: self.clock_ms.get() + SKIP_SLIDE_WAIT_MS,
+            });
             let effect = match request {
                 Request::Row(row) => self.app.activate(row),
                 Request::Back => self.app.back(),
                 Request::OpenNowPlaying => self.app.open_now_playing(),
                 Request::Toggle => self.app.handle(Command::PlayPause),
-                Request::Next => self.app.handle(Command::NextTrack),
-                Request::Previous => self.app.handle(Command::PreviousTrack),
+                Request::Next | Request::SwipeNext => self.app.handle(Command::NextTrack),
+                Request::Previous | Request::SwipePrevious => {
+                    self.app.handle(Command::PreviousTrack)
+                }
+                Request::OpenControls => self.app.open_controls(),
+                Request::ToggleBluetooth => self.app.activate_control(0),
+                Request::Device(device) => self.app.activate_control(device + 1),
             };
             self.apply(effect);
         }
@@ -522,8 +627,8 @@ impl Ui {
     /// going up or down a list is scrolling it).
     ///
     /// `Some(None)` is a swipe that is claimed and does nothing: sideways
-    /// where there is nothing to go back to, or to the left. It is still not
-    /// a tap.
+    /// where there is nothing to go back to, or to the left on a list. It is
+    /// still not a tap.
     fn swipe_request(
         &self,
         swipe: gesture::Swipe,
@@ -531,7 +636,33 @@ impl Ui {
     ) -> Option<Option<Request>> {
         use gesture::Swipe;
         let on_now_playing = matches!(self.app.page(), Page::NowPlaying);
+        if matches!(self.app.page(), Page::Controls(_)) {
+            return match swipe {
+                // Up puts the panel away, unless the finger is on a device
+                // list long enough to scroll: then it is scrolling it, and
+                // the handle under the list is the way out.
+                Swipe::Up => {
+                    let m = &self.metrics;
+                    let list_h = m.devices_bottom - m.devices_top;
+                    let scrolls = self.devices.row_count() as f32 * m.device_row_h > list_h;
+                    let on_list =
+                        began.is_some_and(|(_, y)| y >= m.devices_top && y < m.devices_bottom);
+                    (!(scrolls && on_list)).then_some(Some(Request::Back))
+                }
+                Swipe::Down => None,
+                // Sideways means nothing here; it is still not a tap.
+                Swipe::Left | Swipe::Right => Some(None),
+            };
+        }
+        if swipe == Swipe::Down && began.is_some_and(|(_, y)| y < PULL_BAND) {
+            return Some(Some(Request::OpenControls));
+        }
         match swipe {
+            // On Now Playing sideways is through the queue, the way the
+            // finger pushes the track off: left for the next one, right for
+            // the one before. Down is the way out of it.
+            Swipe::Left if on_now_playing => Some(Some(Request::SwipeNext)),
+            Swipe::Right if on_now_playing => Some(Some(Request::SwipePrevious)),
             Swipe::Right => Some(Some(Request::Back)),
             Swipe::Left => Some(None),
             Swipe::Down if on_now_playing => Some(Some(Request::Back)),
@@ -556,6 +687,7 @@ impl Ui {
         }
         self.sync_player();
         self.sync_volume();
+        self.sync_bluetooth();
 
         slint::platform::update_timers_and_animations();
         // A flick may have scrolled the list since the last frame.
@@ -591,7 +723,25 @@ impl Ui {
                         progress,
                         fixed_rows,
                     ),
+                    Motion::Drop | Motion::Lift => curtain(
+                        out,
+                        &t.from,
+                        to,
+                        WIDTH,
+                        t.motion == Motion::Drop,
+                        progress,
+                        fixed_rows,
+                    ),
                     Motion::Appear => dissolve(out, &t.from, to, progress),
+                    Motion::NextTrack | Motion::PreviousTrack => pan(
+                        out,
+                        &t.from,
+                        to,
+                        WIDTH,
+                        t.motion == Motion::NextTrack,
+                        progress,
+                        fixed_rows,
+                    ),
                 }
                 true
             }
@@ -614,7 +764,9 @@ impl Ui {
             Effect::Changed => {
                 self.sync_page(false);
                 self.sync_player();
+                self.sync_bluetooth();
                 self.keep_focus_visible();
+                self.keep_device_visible();
                 self.sync_window(false);
             }
             Effect::Pushed | Effect::Popped => {
@@ -623,7 +775,12 @@ impl Ui {
                 // Now Playing is a sheet: it comes up over the list and goes
                 // back down, however it was opened or closed. Every other
                 // screen moves sideways.
-                let motion = if *self.app.page() == Page::NowPlaying {
+                // The panel comes down over anything and goes back up.
+                let motion = if matches!(self.app.page(), Page::Controls(_)) {
+                    Motion::Drop
+                } else if self.view.get_screen() == 2 {
+                    Motion::Lift
+                } else if *self.app.page() == Page::NowPlaying {
                     Motion::Rise
                 } else if self.view.get_screen() == 1 {
                     Motion::Fall
@@ -634,6 +791,8 @@ impl Ui {
                 };
                 self.sync_page(true);
                 self.sync_player();
+                self.sync_bluetooth();
+                self.view.set_controls_viewport_y(0.0);
                 // A new screen starts at the top; going back returns to where
                 // the list was, not merely to its focused row.
                 let scroll = if effect == Effect::Pushed {
@@ -740,6 +899,12 @@ impl Ui {
         self.view.set_screen_on(self.app.screen_on());
         match self.app.page() {
             Page::NowPlaying => self.view.set_screen(1),
+            Page::Controls(_) => {
+                self.view.set_screen(2);
+                let focus = self.app.controls_focus().filter(|_| self.show_focus);
+                self.view
+                    .set_controls_focus(focus.map_or(-1, |focus| focus as i32));
+            }
             Page::List(list) => {
                 self.view.set_screen(0);
                 let (style, width) = if list.large_title {
@@ -784,9 +949,30 @@ impl Ui {
         let Some(np) = self.app.now_playing() else {
             self.view.set_has_track(false);
             self.view.set_playing(false);
+            self.shown_at = None;
             return;
         };
         let state = &np.state;
+        let at = state.track.map(|track| (track, state.queue_index));
+        if at != self.shown_at {
+            // Another track. If a swipe on Now Playing asked for it, what is
+            // on the panel now (the old track's screen, not yet redrawn)
+            // slides off the way the finger went and this one follows it.
+            let now = self.clock_ms.get();
+            let waiting = self.skip_slide.take().filter(|skip| now <= skip.until_ms);
+            if let Some(skip) = waiting
+                && self.shown_at.is_some()
+                && self.view.get_screen() == 1
+                && self.app.screen_on()
+            {
+                self.transition = Some(Transition {
+                    motion: skip.motion,
+                    from: self.frame().to_vec(),
+                    start_ms: now,
+                });
+            }
+            self.shown_at = at;
+        }
         self.view.set_has_track(true);
         self.view.set_playing(state.playing);
         self.view.set_track_tint(color(np.tint));
@@ -863,6 +1049,125 @@ impl Ui {
             self.volume_until = None;
             self.view.set_volume_visible(false);
         }
+    }
+
+    /// Gives the panel and the status bar the Bluetooth state, when it has
+    /// changed. It changes on its own (the radio comes on, a device is
+    /// found), so this is looked at every frame.
+    fn sync_bluetooth(&mut self) {
+        // The focus can move without the state changing, and the other way.
+        if let Some(focus) = self.app.controls_focus() {
+            let focus = if self.show_focus { focus as i32 } else { -1 };
+            self.view.set_controls_focus(focus);
+        }
+        let state = self.app.bluetooth();
+        if self.shown_bluetooth.as_ref() == Some(state) {
+            return;
+        }
+        let state = state.clone();
+        let connected = state.connected().map(|d| d.name.as_str());
+        self.view.set_bt_power(match state.power {
+            Power::Unavailable => 0,
+            Power::Off => 1,
+            Power::TurningOn => 2,
+            Power::On => 3,
+        });
+        self.view.set_bt_status(match (state.power, connected) {
+            (Power::On, Some(_)) => 2,
+            (Power::On, None) => 1,
+            _ => 0,
+        });
+        let subtitle = match state.power {
+            Power::Unavailable => "Not available yet",
+            Power::Off => "Off",
+            Power::TurningOn => "Turning on…",
+            Power::On => connected.unwrap_or("On"),
+        };
+        self.view
+            .set_bt_subtitle(self.fit(subtitle, TILE_SUBTITLE, self.metrics.tile_text_w));
+        self.view.set_bt_subtitle_rtl(fit::reads_rtl(subtitle));
+        self.view.set_bt_scanning(state.scanning);
+        self.view.set_bt_hint(
+            match state.power {
+                Power::Unavailable => "Bluetooth is not set up in this build of DACOS yet.",
+                Power::Off => "Turn on Bluetooth to use wireless headphones or a speaker.",
+                Power::TurningOn => "",
+                Power::On if state.devices.is_empty() => "Looking for devices…",
+                Power::On => "",
+            }
+            .into(),
+        );
+        let width = self.metrics.device_text_w;
+        let rows: Vec<DeviceData> = state
+            .devices
+            .iter()
+            .map(|device| {
+                let style = if device.link == Link::Connected {
+                    DEVICE_NAME_CONNECTED
+                } else {
+                    DEVICE_NAME
+                };
+                DeviceData {
+                    name: self.fit(&device.name, style, width),
+                    name_rtl: fit::reads_rtl(&device.name),
+                    status: match device.link {
+                        Link::New => "",
+                        Link::Paired => "Not connected",
+                        Link::Connecting => "Connecting…",
+                        Link::Connected => "Connected",
+                        Link::Failed => "Couldn't connect",
+                    }
+                    .into(),
+                    link: match device.link {
+                        Link::New => 0,
+                        Link::Paired => 1,
+                        Link::Connecting => 2,
+                        Link::Connected => 3,
+                        Link::Failed => 4,
+                    },
+                }
+            })
+            .collect();
+        // Rows that are the same are left alone, so a finger on the list is
+        // not disturbed when a device is found.
+        if self.devices.row_count() == rows.len() {
+            for (i, row) in rows.into_iter().enumerate() {
+                if self.devices.row_data(i).as_ref() != Some(&row) {
+                    self.devices.set_row_data(i, row);
+                }
+            }
+        } else {
+            self.devices.set_vec(rows);
+        }
+        self.shown_bluetooth = Some(state);
+    }
+
+    /// Scrolls the panel's device list just enough to show the focused one.
+    fn keep_device_visible(&mut self) {
+        if !self.show_focus {
+            return;
+        }
+        let Some(focus) = self.app.controls_focus() else {
+            return;
+        };
+        let m = &self.metrics;
+        let visible = m.devices_bottom - m.devices_top;
+        let content = self.devices.row_count() as f32 * m.device_row_h;
+        let max_scroll = (content - visible).max(0.0);
+        let mut scroll = -self.view.get_controls_viewport_y();
+        if focus == 0 {
+            scroll = 0.0;
+        } else {
+            let top = (focus - 1) as f32 * m.device_row_h;
+            let bottom = top + m.device_row_h;
+            if top < scroll {
+                scroll = top;
+            } else if bottom > scroll + visible {
+                scroll = bottom - visible;
+            }
+        }
+        self.view
+            .set_controls_viewport_y(-scroll.clamp(0.0, max_scroll));
     }
 
     /// `text` as it should be given to the toolkit for a box `width` wide:

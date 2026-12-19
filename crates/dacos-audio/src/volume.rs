@@ -14,6 +14,17 @@ pub const MAX_STEP: u8 = 100;
 /// The control value that means silence.
 pub const SILENT: u8 = 255;
 
+/// What an attenuation is as a multiplier, for an output with no volume
+/// control of its own (Bluetooth): 1.0 at full volume, 0.0 at silence, half
+/// a decibel down for each unit in between.
+pub fn gain(attenuation: u8) -> f32 {
+    if attenuation == SILENT {
+        0.0
+    } else {
+        10f32.powf(-0.5 * f32::from(attenuation) / 20.0)
+    }
+}
+
 /// Below this step, each step is a whole decibel, not half of one.
 const FINE_FROM: u8 = 40;
 /// Below this step, each step is two decibels.
@@ -41,6 +52,17 @@ pub fn attenuation(step: u8) -> u8 {
         s => middle + 4 * u16::from(MIDDLE_FROM - s),
     };
     units as u8
+}
+
+/// The step of the scale an attenuation stands for: the loudest step that
+/// is no louder than it. The way back from [`attenuation`], for an output
+/// that sets its level in steps and not decibels (headphones with a volume
+/// of their own).
+pub fn step(attenuation: u8) -> u8 {
+    (0..=MAX_STEP)
+        .rev()
+        .find(|step| self::attenuation(*step) >= attenuation)
+        .unwrap_or(0)
 }
 
 /// How far below full volume a step is, in decibels, for showing to a person.
@@ -98,6 +120,24 @@ impl Volume {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_step_is_found_again_from_its_attenuation() {
+        for s in 0..=MAX_STEP {
+            assert_eq!(step(attenuation(s)), s);
+        }
+        // Between two steps: the quieter one.
+        assert_eq!(step(attenuation(50) + 1), 49);
+        assert_eq!(step(254), 0);
+    }
+
+    #[test]
+    fn attenuation_as_a_multiplier() {
+        assert_eq!(gain(0), 1.0);
+        assert_eq!(gain(SILENT), 0.0);
+        assert!((gain(12) - 0.501).abs() < 0.001, "6 dB down is half");
+        assert!((gain(40) - 0.1).abs() < 0.001, "20 dB down is a tenth");
+    }
 
     #[test]
     fn the_scale_runs_from_silence_to_full_volume() {

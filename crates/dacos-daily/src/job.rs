@@ -54,11 +54,20 @@ pub fn day_start(day: u32, utc_offset_s: i32) -> u32 {
 }
 
 /// What the mixes are built from, reduced to what tells two inputs apart.
+///
+/// Plays logged while the clock was not set are not counted. A dated play
+/// made today is left for tomorrow by [`build`], so building again gives
+/// the same mixes; an undated one cannot be placed before or after the
+/// start of the day, and would change today's mixes the moment it was
+/// logged. Leaving them out here keeps the day's mixes as they are until
+/// the day turns (PRD FR-MIX-2); the next day's are built from all of them.
+/// The owner's player logs every play undated, its clock never having been
+/// set, and its mixes changed on a second start the same day (2026-12-19).
 pub fn inputs_of(index: &LibIndex, events: &[Event]) -> Inputs {
     Inputs {
         library_next_id: index.next_id(),
         library_tracks: index.tracks.iter().filter(|t| !t.missing).count() as u32,
-        events: events.len() as u64,
+        events: events.iter().filter(|e| !e.clock_untrusted).count() as u64,
     }
 }
 

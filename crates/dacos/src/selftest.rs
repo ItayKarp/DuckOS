@@ -71,7 +71,7 @@ fn mean_and_max(samples: &[f64]) -> (f64, f64) {
 }
 
 /// `VmHWM` from `/proc/self/status`: the most memory this process has held.
-fn peak_memory_kb() -> Option<u64> {
+pub(crate) fn peak_memory_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
     line.split_whitespace().nth(1)?.parse().ok()

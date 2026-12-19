@@ -678,6 +678,22 @@ fn refresh_keeps_todays_mixes_until_the_day_or_the_inputs_change() {
         "today's own earlier mix is not history"
     );
 
+    // Plays logged with no clock set (the player's reads 2020) do not
+    // change today's mixes: they wait for the day to turn, as dated plays
+    // made today do.
+    let mut undated = more.clone();
+    for track in [2, 3, 2, 3, 2] {
+        let mut play = Event::play(track, 1_583_135_115, 200, 200, dacos_events::Kind::Finished);
+        play.clock_untrusted = true;
+        undated.push(play);
+    }
+    let same_day = go(&undated, NOON + 7 * 3600, RefreshOptions::default());
+    assert!(
+        same_day.loaded,
+        "undated plays do not rebuild the day's mixes"
+    );
+    assert!(same_day.today == third.today);
+
     // Looking at another date without saving leaves the file alone.
     let preview = go(
         &more,

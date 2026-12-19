@@ -21,6 +21,9 @@ use crate::volume::Volume;
 
 /// Previous restarts the track when it is further in than this.
 const RESTART_AFTER_MS: u32 = 3_000;
+/// Files in a row that may be passed over because they cannot be read,
+/// before playing stops instead of going on down the queue.
+const PASSED_OVER: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -91,10 +94,11 @@ pub struct Service {
 impl Service {
     /// Starts the thread. `make_output` is run on it, the first time
     /// something is played, because a sound card's handles stay on the
-    /// thread that opened them.
+    /// thread that opened them. If it fails it is run again the next time
+    /// something is played: a device that was busy may be free by then.
     pub fn spawn<F>(make_output: F, volume: Volume) -> Service
     where
-        F: FnOnce() -> Result<Box<dyn Output>, String> + Send + 'static,
+        F: FnMut() -> Result<Box<dyn Output>, String> + Send + 'static,
     {
         let (requests, inbox) = channel();
         let shared = Arc::new(Mutex::new(Shared {
@@ -171,6 +175,8 @@ struct Worker {
     channels: u16,
     length_ms: u32,
     error: Option<String>,
+    /// Why the sound device could not be opened, while it could not.
+    no_output: Option<String>,
     plays: u64,
 }
 
@@ -192,6 +198,7 @@ impl Worker {
             channels: 0,
             length_ms: 0,
             error: None,
+            no_output: None,
             plays: 0,
         }
     }
@@ -239,51 +246,71 @@ impl Worker {
         }
     }
 
+    /// Notes that the track at `self.index` could not be played at all.
+    fn failed(&mut self, path: PathBuf, why: String) {
+        self.error = Some(why.clone());
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.played.push(Played {
+                play: self.plays,
+                index: self.index,
+                path,
+                started: self.started,
+                played_ms: 0,
+                length_ms: 0,
+                end: End::Failed(why),
+            });
+        }
+    }
+
     /// Loads the track at `self.index`, or the next one that can be played.
     /// Leaves nothing loaded if none can.
+    ///
+    /// A file that cannot be read is passed over, a few in a row at most.
+    /// Sound that cannot be started is not the file's fault and the next
+    /// track would fare no better, so that stops here: on the player a
+    /// sound device that would not open once failed 153 tracks in a minute,
+    /// each of them into the listening log.
     fn open(&mut self) {
         self.frames = 0;
         self.paused = false;
         self.heard_before_ms = 0;
+        let mut passed_over = 0;
         while self.index < self.queue.len() {
             self.started = SystemTime::now();
             let path = self.queue[self.index].clone();
-            let opened = Decoder::open(&path).and_then(|decoder| {
-                let format = decoder.format();
-                let output = self.output.as_mut().ok_or("no sound output")?;
-                // The level first, every time: it cannot be read back.
-                output.set_attenuation(self.volume.attenuation())?;
-                output.start(format.rate, format.channels, format.wide())?;
-                Ok(decoder)
-            });
-            match opened {
-                Ok(decoder) => {
-                    let format = decoder.format();
-                    self.rate = format.rate;
-                    self.channels = format.channels;
-                    self.length_ms = format.seconds().map_or(0, |s| (s * 1000.0) as u32);
-                    self.decoder = Some(decoder);
-                    return;
-                }
+            let decoder = match Decoder::open(&path) {
+                Ok(decoder) => decoder,
                 Err(why) => {
-                    self.error = Some(why.clone());
-                    if let Ok(mut shared) = self.shared.lock() {
-                        shared.played.push(Played {
-                            play: self.plays,
-                            index: self.index,
-                            path,
-                            started: self.started,
-                            played_ms: 0,
-                            length_ms: 0,
-                            end: End::Failed(why),
-                        });
+                    self.failed(path, why);
+                    passed_over += 1;
+                    if passed_over == PASSED_OVER || self.index + 1 == self.queue.len() {
+                        return;
                     }
                     self.index += 1;
+                    continue;
                 }
+            };
+            let format = decoder.format();
+            let started = match self.output.as_mut() {
+                None => Err(self
+                    .no_output
+                    .clone()
+                    .unwrap_or_else(|| "no sound output".into())),
+                // The level first, every time: it cannot be read back.
+                Some(output) => output
+                    .set_attenuation(self.volume.attenuation())
+                    .and_then(|()| output.start(format.rate, format.channels, format.wide())),
+            };
+            if let Err(why) = started {
+                self.failed(path, why);
+                return;
             }
+            self.rate = format.rate;
+            self.channels = format.channels;
+            self.length_ms = format.seconds().map_or(0, |s| (s * 1000.0) as u32);
+            self.decoder = Some(decoder);
+            return;
         }
-        // Ran off the end without finding anything playable.
-        self.index = self.queue.len().saturating_sub(1);
     }
 
     /// Starts the current track again from its beginning. That is not
@@ -391,9 +418,9 @@ impl Worker {
 
     fn run<F>(mut self, make_output: F)
     where
-        F: FnOnce() -> Result<Box<dyn Output>, String>,
+        F: FnMut() -> Result<Box<dyn Output>, String>,
     {
-        let mut make_output = Some(make_output);
+        let mut make_output = make_output;
         loop {
             // With nothing to play, sleep until asked for something.
             let idle = self.decoder.is_none() || self.paused;
@@ -411,14 +438,18 @@ impl Worker {
                 }
             };
             if let Some(request) = request {
-                // The card is opened the first time something is to be played.
-                if matches!(request, Request::Play { .. })
-                    && self.output.is_none()
-                    && let Some(make) = make_output.take()
-                {
-                    match make() {
-                        Ok(output) => self.output = Some(output),
-                        Err(why) => self.error = Some(why),
+                // The card is opened the first time something is to be
+                // played, and tried again each time until it has opened.
+                if matches!(request, Request::Play { .. }) && self.output.is_none() {
+                    match make_output() {
+                        Ok(output) => {
+                            self.output = Some(output);
+                            self.no_output = None;
+                        }
+                        Err(why) => {
+                            self.error = Some(why.clone());
+                            self.no_output = Some(why);
+                        }
                     }
                 }
                 let carry_on = self.obey(request);
@@ -438,13 +469,17 @@ impl Worker {
                 continue;
             };
             let channels = usize::from(self.channels.max(1));
+            // An error says whether it was the output's, with why.
             let step = match decoder.next_block() {
                 Ok(Some(samples)) => {
                     let frames = (samples.len() / channels) as u64;
-                    output.write(samples).map(|()| Some(frames))
+                    output
+                        .write(samples)
+                        .map(|()| Some(frames))
+                        .map_err(|why| (true, why))
                 }
                 Ok(None) => Ok(None),
-                Err(why) => Err(why),
+                Err(why) => Err((false, why)),
             };
             match step {
                 Ok(Some(frames)) => self.frames += frames,
@@ -460,10 +495,13 @@ impl Worker {
                         self.open();
                     }
                 }
-                Err(why) => {
+                Err((outputs, why)) => {
                     self.error = Some(why.clone());
                     self.close(End::Failed(why));
-                    if self.index + 1 < self.queue.len() {
+                    // A file that breaks off is passed over. Sound that
+                    // stops being taken (headphones gone) is not the
+                    // file's fault: playing stops there.
+                    if !outputs && self.index + 1 < self.queue.len() {
                         self.index += 1;
                         self.open();
                     }

@@ -153,11 +153,12 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-UI-3 | Pressed-state feedback on touch-down or key-down within one frame. | P0 |
 | FR-UI-4 | Drill-down lists with remembered scroll positions; a Now Playing row reachable from everywhere. | P0 |
 | FR-UI-5 | Finger-tracked scrolling with momentum and rubber-band overscroll. | P1 |
-| FR-UI-6 | Push/pop transitions with swipe-back; mini-player rising into a Now Playing sheet. | P1 |
+| FR-UI-6 | Push/pop transitions with swipe-back; mini-player rising into a Now Playing sheet. On Now Playing, a swipe left skips to the next track and a swipe right to the previous one, the old track's screen sliding off the way the finger went. | P1 |
 | FR-UI-7 | Now Playing with large rounded art over a pre-blurred, darkened art background. | P1 |
 | FR-UI-8 | The typography and spacing scale in [Software §10.4](software-architecture.md#104-design-scale-dacos-scale-pixels); dark by default; one accent colour. | P0 |
 | FR-UI-9 | Compact row mode for button-only use; large-text mode. | P2 |
 | FR-UI-10 | A macOS simulator running the same UI at 240×320. | P0 |
+| FR-UI-11 | A panel pulled down from the top edge of any screen, holding quick controls: Bluetooth first (on/off, devices, connect), more later. Usable from the buttons once open. | P1 |
 | FR-UI-12 | A start-up film: the DACOS logo (the owner's six-petal flower) drawn petal by petal for as long as DACOS takes to start, then completed, held for a moment, and Home showing through it. Never shorter than one drawing of every petal (about three seconds). | P1 |
 
 ### 5.5 Buttons
@@ -329,7 +330,7 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 | 64 MB of RAM with radios on | Out-of-memory under Wi-Fi or Bluetooth | Two processes, bounded buffers, radios off by default, zram only with a rebuilt kernel |
 | Slint unproven on MIPS; western-script text limit | The UI stack may fail its spike | LVGL 9 fallback, already proven on this panel; `fontdue` path for non-Latin text |
 | Tearing-effect signal unknown | Horizontal slides may tear | Back buffer, clock-driven motion, vertical and fade transitions |
-| Bluetooth on a 4.4 kernel with a stock BSA stack | BlueZ may not run cleanly; LDAC CPU cost unknown | Bluetooth is late; SBC first |
+| Bluetooth in 64 MB | The stock system runs BlueZ + BlueALSA on the 4.4 kernel (seen on the unit 2026-12-19), but the memory left beside DACOS is small and the LDAC CPU cost is unknown | Drive the stock daemons over D-Bus from inside DACOS; SBC first; measure |
 | Battery life and suspend under a custom userspace | Could fall short of stock | Idle frame loop, large audio periods, measure against stock early |
 | Recommender budgets are arithmetic; single-user methods are unvalidated | Budgets or mix quality may miss | Spike S4; replay for regressions; interleaving for taste |
 | ListenBrainz access rules keep tightening; similarity data is sparse for obscure artists | Discovery quality or availability may drop | Token, proper User-Agent, 30-day caching, Last.fm as a second source |
