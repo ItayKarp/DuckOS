@@ -698,6 +698,7 @@ dependencies = [
  "dacos-daily",
  "dacos-events",
  "dacos-library",
+ "dacos-net",
  "dacos-ui",
  "dacos-ui-model",
  "libc",
@@ -744,6 +745,13 @@ dependencies = [
  "jpeg-decoder",
  "lofty",
  "png",
+]
+
+[[package]]
+name = "dacos-net"
+version = "0.2.0"
+dependencies = [
+ "dacos-ui-model",
 ]
 
 [[package]]

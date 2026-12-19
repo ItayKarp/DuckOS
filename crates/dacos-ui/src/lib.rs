@@ -18,6 +18,7 @@ mod compositor;
 mod fit;
 mod gesture;
 mod glass;
+mod keyboard;
 mod pull;
 
 use std::cell::{Cell, RefCell};
@@ -27,7 +28,9 @@ use std::time::Duration;
 use dacos_ui_model::bluetooth::Power;
 use dacos_ui_model::catalog::{AlbumId, Tint, TrackId};
 use dacos_ui_model::covers::{Covers, Sides};
-use dacos_ui_model::{App, Button, Command, Effect, Page, PlayMode, Press, Switch, Tone, input};
+use dacos_ui_model::{
+    App, Button, Command, Effect, Key, Layer, Page, PlayMode, Press, Switch, Tone, input,
+};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
@@ -74,22 +77,25 @@ const WINDOW_ROWS: usize = 16;
 const WINDOW_MARGIN: usize = 3;
 
 /// The places a page made of rows can be shown: one of two list screens, or
-/// the panel. Each keeps what it was last given, laid out, while another is
-/// shown.
+/// the panel. A list screen keeps what it was last given, laid out, while
+/// another is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     First,
     Second,
+    /// Its rows are drawn as buttons, all of them in their places, so that of
+    /// what is asked of rows here only the focus means something.
     Panel,
 }
 
-/// Calls one of three properties' getters or setters, by place.
+/// Calls one of the list screens' getters or setters, by place, or does
+/// what is said for the panel.
 macro_rules! at {
-    ($self:ident, $first:ident, $second:ident, $panel:ident $(, $value:expr)?) => {
+    ($self:ident, $first:ident, $second:ident, $panel:expr $(, $value:expr)?) => {
         match $self.place {
             Place::First => $self.view.$first($($value)?),
             Place::Second => $self.view.$second($($value)?),
-            Place::Panel => $self.view.$panel($($value)?),
+            Place::Panel => $panel,
         }
     };
 }
@@ -102,28 +108,17 @@ struct RowsView<'a> {
 
 impl RowsView<'_> {
     fn viewport_y(&self) -> f32 {
-        at!(
-            self,
-            get_list_a_viewport_y,
-            get_list_b_viewport_y,
-            get_panel_viewport_y
-        )
+        at!(self, get_list_a_viewport_y, get_list_b_viewport_y, 0.0)
     }
     fn set_viewport_y(&self, y: f32) {
-        at!(
-            self,
-            set_list_a_viewport_y,
-            set_list_b_viewport_y,
-            set_panel_viewport_y,
-            y
-        )
+        at!(self, set_list_a_viewport_y, set_list_b_viewport_y, (), y)
     }
     fn row_height(&self) -> f32 {
         at!(
             self,
             get_list_a_row_height,
             get_list_b_row_height,
-            get_panel_row_height
+            ROW_HEIGHT
         )
     }
     fn set_row_height(&self, height: f32) {
@@ -131,30 +126,24 @@ impl RowsView<'_> {
             self,
             set_list_a_row_height,
             set_list_b_row_height,
-            set_panel_row_height,
+            (),
             height
         )
     }
     fn set_row_count(&self, count: i32) {
-        at!(
-            self,
-            set_list_a_row_count,
-            set_list_b_row_count,
-            set_panel_row_count,
-            count
-        )
+        at!(self, set_list_a_row_count, set_list_b_row_count, (), count)
     }
     fn set_focus(&self, row: i32) {
         at!(
             self,
             set_list_a_focus,
             set_list_b_focus,
-            set_panel_focus,
+            self.view.set_panel_focus(row),
             row
         )
     }
     fn set_rows(&self, rows: ModelRc<RowData>) {
-        at!(self, set_list_a_rows, set_list_b_rows, set_panel_rows, rows)
+        at!(self, set_list_a_rows, set_list_b_rows, (), rows)
     }
     /// A list screen's header; the panel has none.
     fn set_header(&self, title: slint::SharedString, rtl: bool, large: bool, back: bool) {
@@ -224,19 +213,20 @@ impl Platform for Backend {
     }
 }
 
-/// The tall bars on the panel.
+/// The bars on the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bar {
     Brightness,
     Volume,
 }
 
-/// A finger that went down on one of the bars. It is the bar's until it is
-/// lifted: it neither pulls the panel nor taps anything.
+/// A finger that went down on one of the bars. Once the bar goes with it, it
+/// is the bar's until it is lifted. Until then it can still turn out to be
+/// pulling the panel up.
 #[derive(Debug, Clone, Copy)]
 struct Slide {
     bar: Bar,
-    from_y: f32,
+    from: (f32, f32),
     /// The bar's level when it went down.
     level: u8,
     /// It has gone far enough, and the level goes with it. A finger that
@@ -251,6 +241,25 @@ const SLIDE_SLOP: f32 = 4.0;
 /// The volume bar shows what was asked for until the player has done it, or
 /// for this long, so that it does not jump back under the finger.
 const VOLUME_ASKED_MS: u64 = 500;
+
+/// A finger on the keyboard, and the key it is on now.
+#[derive(Debug, Clone, Copy)]
+struct Typing {
+    key: usize,
+    /// When Delete, held, takes the next character.
+    again_ms: u64,
+    /// It has taken some already, and lifting the finger takes no more.
+    repeated: bool,
+}
+
+/// How long a finger is held on one of the panel's switches before the page
+/// behind it opens, and how far it may stray.
+const PRESS_MS: u64 = 450;
+const PRESS_SLOP: f32 = 10.0;
+
+/// How long Delete is held before it goes on by itself, and how fast then.
+const DELETE_AFTER_MS: u64 = 450;
+const DELETE_EVERY_MS: u64 = 90;
 
 /// Things the Slint side asks for (taps on rows and controls).
 #[derive(Debug, Clone, Copy)]
@@ -346,7 +355,7 @@ pub struct Ui {
     /// Where the page on screen is shown, or the last one made of rows.
     place: Place,
     /// The rows given to the renderer at each place, and the first of them.
-    windows: [RowWindow; 3],
+    windows: [RowWindow; 2],
     /// How many row entries have been written to the renderer so far.
     window_writes: u64,
     /// Where each list below the top of the stack was scrolled to when it was
@@ -399,6 +408,14 @@ pub struct Ui {
     mode_until: Option<u64>,
     /// The finger on one of the panel's bars.
     slide: Option<Slide>,
+    /// The finger on the keyboard.
+    typing: Option<Typing>,
+    /// The panel's button a finger is resting on, and when that counts as
+    /// holding it.
+    pressing: Option<(usize, u64)>,
+    /// What the keys on screen were made from: the layer, and whether Join
+    /// can be used.
+    shown_keys: Option<(Layer, bool)>,
     /// The volume a finger asked for, and until when that is shown if the
     /// player does not get there.
     volume_asked: Option<(u8, u64)>,
@@ -417,6 +434,8 @@ pub struct Ui {
     /// The touch in progress became a swipe that DACOS acted on, so the rest
     /// of it is kept from the toolkit.
     swallow_touch: bool,
+    /// The first-time set-up was on screen at the last change of screens.
+    setting_up: bool,
 }
 
 #[derive(Default)]
@@ -443,24 +462,25 @@ struct Metrics {
     trail_gap: f32,
     /// The width of Now Playing's progress bar.
     now_bar_w: f32,
-    /// Where the panel's list starts, below the status bar, and the height
-    /// of the handle under it.
-    panel_list_y: f32,
-    grab_h: f32,
     /// The panel's cards: how far from the sides, how round, how far in the
     /// rows on them are; and where the buttons and the bars are.
     card_x: f32,
+    keys_y: f32,
+    key_step: f32,
     card_radius: f32,
-    card_pad: f32,
     quick_y: f32,
     quick_h: f32,
     quick_w: f32,
+    bar_x: f32,
     bar_w: f32,
+    bar_h: f32,
+    bar_min: f32,
+    bar_radius: f32,
     bubble: f32,
     bubble_in: f32,
     bubble_step: f32,
-    bright_x: f32,
-    volume_x: f32,
+    bright_y: f32,
+    volume_y: f32,
 }
 
 // How each piece of text from tags is drawn. These repeat what `app.slint`
@@ -570,8 +590,8 @@ impl Ui {
             });
         }
 
-        let windows: [RowWindow; 3] = Default::default();
-        for place in [Place::First, Place::Second, Place::Panel] {
+        let windows: [RowWindow; 2] = Default::default();
+        for place in [Place::First, Place::Second] {
             let rows = ModelRc::from(windows[place as usize].rows.clone());
             RowsView { view: &view, place }.set_rows(rows);
         }
@@ -592,20 +612,23 @@ impl Ui {
             switch_w: theme.get_switch_w(),
             trail_gap: theme.get_trail_gap(),
             now_bar_w: theme.get_now_bar_w(),
-            panel_list_y: theme.get_panel_list_y(),
-            grab_h: theme.get_grab_h(),
             card_x: theme.get_card_x(),
+            keys_y: theme.get_keys_y(),
+            key_step: theme.get_key_step(),
             card_radius: theme.get_card_radius(),
-            card_pad: theme.get_card_pad(),
             quick_y: theme.get_quick_y(),
             quick_h: theme.get_quick_h(),
             quick_w: theme.get_quick_w(),
+            bar_x: theme.get_bar_x(),
             bar_w: theme.get_bar_w(),
+            bar_h: theme.get_bar_h(),
+            bar_min: theme.get_bar_min(),
+            bar_radius: theme.get_bar_radius(),
             bubble: theme.get_bubble(),
             bubble_in: theme.get_bubble_in(),
             bubble_step: theme.get_bubble_step(),
-            bright_x: theme.get_bright_x(),
-            volume_x: theme.get_volume_x(),
+            bright_y: theme.get_bright_y(),
+            volume_y: theme.get_volume_y(),
         };
 
         let mut ui = Ui {
@@ -640,6 +663,9 @@ impl Ui {
             scroll_from: 0,
             mode_until: None,
             slide: None,
+            typing: None,
+            pressing: None,
+            shown_keys: None,
             volume_asked: None,
             skip_slide: None,
             volume_until: None,
@@ -647,7 +673,14 @@ impl Ui {
             shown_bluetooth: None,
             gesture: gesture::Recognizer::default(),
             swallow_touch: false,
+            setting_up: false,
         };
+        // Started with the set-up, which lies over Home.
+        if ui.app.setting_up() {
+            ui.setting_up = true;
+            ui.scroll_stack.push((0.0, Place::First));
+            ui.place = Place::Second;
+        }
         ui.sync_page(true);
         ui.sync_player();
         ui.advance(0);
@@ -720,6 +753,7 @@ impl Ui {
             (None, Page::List(_)) => "on a list",
             (None, Page::NowPlaying) => "on Now Playing",
             (None, Page::Controls(_)) => "on the panel",
+            (None, Page::Keyboard(_)) => "on the keyboard",
         }
     }
 
@@ -868,7 +902,7 @@ impl Ui {
                     .filter(|_| still && matches!(self.app.page(), Page::Controls(_)))
                     .map(|bar| Slide {
                         bar,
-                        from_y: y,
+                        from: (x, y),
                         level: match bar {
                             Bar::Brightness => self.app.brightness(),
                             Bar::Volume => self.shown_volume.unwrap_or(0),
@@ -876,6 +910,19 @@ impl Ui {
                         sliding: false,
                     });
                 if self.slide.is_some() {
+                    return;
+                }
+                self.pressing = self
+                    .button_at(x, y)
+                    .filter(|_| still && matches!(self.app.page(), Page::Controls(_)))
+                    .map(|button| (button, self.clock_ms.get() + PRESS_MS));
+                if let Some(key) = self.key_at(x, y).filter(|_| still) {
+                    self.typing = Some(Typing {
+                        key,
+                        again_ms: self.clock_ms.get() + DELETE_AFTER_MS,
+                        repeated: false,
+                    });
+                    self.view.set_key_pressed(key as i32);
                     return;
                 }
                 self.view
@@ -892,7 +939,16 @@ impl Ui {
                     pull.moved(y, self.clock_ms.get());
                     return;
                 }
-                if self.swallow_touch || self.slide_to(y) || self.begin_pull(x, y) {
+                if let Some((x0, y0)) = self.gesture.start()
+                    && (x - x0).abs().max((y - y0).abs()) > PRESS_SLOP
+                {
+                    self.pressing = None;
+                }
+                if self.swallow_touch
+                    || self.type_to(x, y)
+                    || self.slide_to(x, y)
+                    || self.begin_pull(x, y)
+                {
                     return;
                 }
                 let began = self.gesture.start();
@@ -916,7 +972,15 @@ impl Ui {
                 self.frost_wanted = false;
                 self.frosted = None;
                 self.let_go();
+                self.pressing = None;
                 if self.slide.take().is_some() {
+                    return;
+                }
+                if let Some(typing) = self.typing.take() {
+                    self.view.set_key_pressed(-1);
+                    if !typing.repeated {
+                        self.type_key(typing.key);
+                    }
                     return;
                 }
                 if std::mem::take(&mut self.swallow_touch) {
@@ -963,36 +1027,66 @@ impl Ui {
     }
 
     /// The bar at a place on the panel, if there is one: each takes half of
-    /// the gap beside it, and the volume's reaches the screen's edge.
+    /// the gap between them, and both reach the screen's edge.
     fn bar_at(&self, x: f32, y: f32) -> Option<Bar> {
         let m = &self.metrics;
-        let top = m.status_h + m.quick_y;
-        if !(top - 4.0..top + m.quick_h + 4.0).contains(&y) {
+        let y = y - m.status_h;
+        let on = m.bright_y - 4.0..m.volume_y + m.bar_h + 4.0;
+        if x < m.bar_x - 4.0 || !on.contains(&y) {
             return None;
         }
-        let between = (m.bright_x + m.bar_w + m.volume_x) / 2.0;
-        if x >= between {
-            Some(Bar::Volume)
+        let between = (m.bright_y + m.bar_h + m.volume_y) / 2.0;
+        Some(if y >= between {
+            Bar::Volume
         } else {
-            (x >= m.bright_x - 4.0).then_some(Bar::Brightness)
+            Bar::Brightness
+        })
+    }
+
+    /// The round button at a place on the panel, counted as its rows are.
+    fn button_at(&self, x: f32, y: f32) -> Option<usize> {
+        let m = &self.metrics;
+        let around = (m.bubble_step - m.bubble) / 2.0;
+        let column = (x - m.card_x - m.bubble_in + around) / m.bubble_step;
+        let row = (y - m.status_h - m.quick_y - m.bubble_in + around) / m.bubble_step;
+        let on = (0.0..2.0).contains(&column) && (0.0..2.0).contains(&row);
+        on.then_some(row as usize * 2 + column as usize)
+    }
+
+    /// Opens the page behind the switch a finger has rested on for long
+    /// enough. Lifting it is then no tap.
+    fn sync_pressing(&mut self) {
+        let due = |&mut (_, at): &mut (usize, u64)| self.clock_ms.get() >= at;
+        let Some((button, _)) = self.pressing.take_if(due) else {
+            return;
+        };
+        let effect = self.app.hold(button);
+        if effect != Effect::None {
+            self.take_touch();
+            self.apply(effect);
         }
     }
 
     /// Takes a bar's level along with a finger on it. It goes by as much as
     /// the finger went, from where it was. Returns true if the finger is on
     /// a bar.
-    fn slide_to(&mut self, y: f32) -> bool {
+    fn slide_to(&mut self, x: f32, y: f32) -> bool {
         let Some(slide) = &mut self.slide else {
             return false;
         };
-        let up = slide.from_y - y;
-        slide.sliding |= up.abs() >= SLIDE_SLOP;
+        let (right, up) = (x - slide.from.0, slide.from.1 - y);
+        slide.sliding |= right.abs() >= SLIDE_SLOP && right.abs() >= up.abs();
         if !slide.sliding {
-            return true;
+            // Upwards it is the panel that the finger has hold of.
+            let pulls = up >= pull::SLOP;
+            if pulls {
+                self.slide = None;
+            }
+            return !pulls;
         }
-        // What the filled part's upper end has to go.
-        let way = self.metrics.quick_h - self.metrics.bar_w;
-        let level = (f32::from(slide.level) + up * 100.0 / way).round();
+        // What the filled part's end has to go.
+        let way = self.metrics.bar_w - self.metrics.bar_min;
+        let level = (f32::from(slide.level) + right * 100.0 / way).round();
         let level = level.clamp(0.0, 100.0) as u8;
         match slide.bar {
             Bar::Brightness => {
@@ -1010,6 +1104,124 @@ impl Ui {
             }
         }
         true
+    }
+
+    /// The key of the keyboard at a place on the panel, if it is showing and
+    /// that is where its keys are.
+    fn key_at(&self, x: f32, y: f32) -> Option<usize> {
+        let Page::Keyboard(keyboard) = self.app.page() else {
+            return None;
+        };
+        let m = &self.metrics;
+        let y = y - m.status_h - m.keys_y;
+        (y >= -4.0).then(|| keyboard::at(keyboard.layer, x, y, m.key_step))
+    }
+
+    /// Follows a finger from key to key. Returns true if it is typing.
+    fn type_to(&mut self, x: f32, y: f32) -> bool {
+        let Some(mut typing) = self.typing else {
+            return false;
+        };
+        // Above the keys it is still on the first row.
+        let top = self.metrics.status_h + self.metrics.keys_y;
+        if let Some(key) = self.key_at(x, y.max(top))
+            && key != typing.key
+            && !typing.repeated
+        {
+            typing.key = key;
+            typing.again_ms = self.clock_ms.get() + DELETE_AFTER_MS;
+            self.typing = Some(typing);
+            self.view.set_key_pressed(key as i32);
+        }
+        true
+    }
+
+    fn type_key(&mut self, key: usize) {
+        let Page::Keyboard(keyboard) = self.app.page() else {
+            return;
+        };
+        if let Some(&key) = keyboard.layer.keys().get(key) {
+            let effect = self.app.press_key(key);
+            self.apply(effect);
+        }
+    }
+
+    /// Delete goes on for as long as it is held.
+    fn sync_typing(&mut self) {
+        let (Some(mut typing), Page::Keyboard(keyboard)) = (self.typing, self.app.page()) else {
+            return;
+        };
+        let now = self.clock_ms.get();
+        if keyboard.layer.keys().get(typing.key) != Some(&Key::Delete) || now < typing.again_ms {
+            return;
+        }
+        typing.again_ms = now + DELETE_EVERY_MS;
+        typing.repeated = true;
+        self.typing = Some(typing);
+        self.type_key(typing.key);
+    }
+
+    /// Shows the keyboard as it is now.
+    fn sync_keyboard(&mut self) {
+        let Page::Keyboard(typed) = self.app.page() else {
+            return;
+        };
+        self.view.set_screen(3);
+        let title = self.fit(&typed.name, NAV_TITLE, self.metrics.nav_text_w);
+        self.view.set_key_title(title);
+        self.view.set_key_title_rtl(fit::reads_rtl(&typed.name));
+        self.view.set_key_text(typed.text().into());
+        let can_join = typed.can_join();
+        let hint = if can_join {
+            ""
+        } else {
+            "At least 8 characters"
+        };
+        self.view.set_key_hint(hint.into());
+        let focus = if self.show_focus {
+            typed.focus as i32
+        } else {
+            -1
+        };
+        self.view.set_key_focus(focus);
+        let shown = Some((typed.layer, can_join));
+        if self.shown_keys == shown {
+            return;
+        }
+        self.shown_keys = shown;
+        let layer = typed.layer;
+        let keys = keyboard::places(layer).into_iter().map(|place| {
+            let label = match place.key {
+                Key::Char(c) => c.to_string(),
+                Key::Shift | Key::Delete => String::new(),
+                Key::Letters => "ABC".into(),
+                Key::Figures => "123".into(),
+                Key::Signs => "#+=".into(),
+                Key::Space => "space".into(),
+                Key::Join => "Join".into(),
+            };
+            KeyData {
+                x: place.x,
+                width: place.width,
+                row: place.row as i32,
+                label: label.into(),
+                kind: match place.key {
+                    Key::Char(_) => 0,
+                    Key::Join => 2,
+                    _ => 1,
+                },
+                icon: match (place.key, layer) {
+                    (Key::Shift, Layer::Upper) => 2,
+                    (Key::Shift, Layer::Capitals) => 3,
+                    (Key::Shift, _) => 1,
+                    (Key::Delete, _) => 4,
+                    _ => 0,
+                },
+                on: place.key != Key::Join || can_join,
+            }
+        });
+        let keys: Vec<KeyData> = keys.collect();
+        self.view.set_keys(Rc::new(VecModel::from(keys)).into());
     }
 
     /// Keeps the rest of the touch in progress from the toolkit, and calls
@@ -1047,15 +1259,10 @@ impl Ui {
         }
         let closing = matches!(self.app.page(), Page::Controls(_));
         if closing {
-            // On a list long enough to scroll the finger is scrolling it,
-            // and the buttons above it and the handle below are the way out.
-            let m = &self.metrics;
-            let list = m.status_h + m.panel_list_y..HEIGHT as f32 - m.grab_h;
-            let scrolls = self.list_extent().is_some_and(|(_, max)| max > 0.0);
-            if dy > 0.0 || (scrolls && list.contains(&y0)) {
+            if dy > 0.0 {
                 return false;
             }
-        } else if dy < 0.0 || y0 >= PULL_BAND || self.app.controls_open() {
+        } else if dy < 0.0 || y0 >= PULL_BAND || self.app.controls_open() || self.app.setting_up() {
             return false;
         }
         self.take_touch();
@@ -1102,7 +1309,7 @@ impl Ui {
         let on_now_playing = matches!(self.app.page(), Page::NowPlaying);
         if matches!(self.app.page(), Page::Controls(_)) {
             return match swipe {
-                // The list scrolls; pulling the panel is `begin_pull`'s.
+                // Pulling the panel is `begin_pull`'s.
                 Swipe::Up | Swipe::Down => None,
                 // Sideways means nothing here; it is still not a tap.
                 Swipe::Left | Swipe::Right => Some(None),
@@ -1143,6 +1350,8 @@ impl Ui {
         self.sync_scroll();
         self.sync_volume();
         self.sync_live();
+        self.sync_typing();
+        self.sync_pressing();
         if self.hold.is_some() {
             self.began = false;
             self.shelf.get_mut().step();
@@ -1275,7 +1484,7 @@ impl Ui {
         self.backdrop = Some(Backdrop {
             frost: frosted.unwrap_or_else(|| glass::frost(&under)),
             under,
-            // Painted by `lay_cards`, when the panel's rows are known.
+            // Painted by `lay_cards`.
             cards: Vec::new(),
         });
         // It may still have been on its way up: it turns round there.
@@ -1283,11 +1492,10 @@ impl Ui {
         self.pull = Some(pull::Pull::down_from(shown, self.clock_ms.get()));
     }
 
-    /// Paints the panel's glass with a card under the buttons, one under each bar
-    /// and one under its list, as tall as its rows need, unless they are there already.
+    /// Paints the panel's glass with a card under the buttons and one under
+    /// each bar, unless they are there already.
     fn lay_cards(&mut self) {
-        let row_height = self.rows_view().row_height();
-        let (Some(backdrop), Some(list)) = (&mut self.backdrop, self.app.page().list()) else {
+        let Some(backdrop) = &mut self.backdrop else {
             return;
         };
         let m = &self.metrics;
@@ -1298,13 +1506,15 @@ impl Ui {
             height: height as usize,
             radius: m.card_radius as usize,
         };
-        let mut cards = [
-            (m.card_x, m.quick_w),
-            (m.bright_x, m.bar_w),
-            (m.volume_x, m.bar_w),
-        ]
-        .map(|(x, width)| card(x, width, m.quick_y, m.quick_h))
-        .to_vec();
+        let bar = |y: f32| glass::Card {
+            radius: m.bar_radius as usize,
+            ..card(m.bar_x, m.bar_w, y, m.bar_h)
+        };
+        let mut cards = vec![
+            card(m.card_x, m.quick_w, m.quick_y, m.quick_h),
+            bar(m.bright_y),
+            bar(m.volume_y),
+        ];
         // The round buttons lie on the first card.
         for (column, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
             let x = m.card_x + m.bubble_in + column * m.bubble_step;
@@ -1313,12 +1523,6 @@ impl Ui {
                 radius: m.bubble as usize / 2,
                 ..card(x, m.bubble, y, m.bubble)
             });
-        }
-        let rows = (list.rows.len() - list.pinned) as f32 * row_height;
-        if rows > 0.0 {
-            let room = HEIGHT as f32 - m.status_h - m.panel_list_y - m.grab_h;
-            let width = WIDTH as f32 - 2.0 * m.card_x;
-            cards.push(card(m.card_x, width, m.panel_list_y, rows.min(room)));
         }
         if backdrop.cards != cards {
             let picture = glass::picture(&backdrop.frost.paint(&cards));
@@ -1372,7 +1576,12 @@ impl Ui {
                 } else {
                     self.pull = None;
                 }
-                let motion = if matches!(self.app.page(), Page::Controls(_))
+                let motion = if std::mem::replace(&mut self.setting_up, self.app.setting_up())
+                    && !self.setting_up
+                {
+                    // Set up: Home shows through, as it does at every start.
+                    Motion::Appear
+                } else if matches!(self.app.page(), Page::Controls(_))
                     || self.view.get_screen() == 2
                 {
                     if pushed { Motion::Push } else { Motion::Pop }
@@ -1403,7 +1612,7 @@ impl Ui {
                     // The other list screen than the last one, so that the
                     // page now left stays as it is.
                     (Page::List(_), None) => self.other_list(),
-                    (Page::NowPlaying, None) => came_from,
+                    (Page::NowPlaying | Page::Keyboard(_), None) => came_from,
                 };
                 self.sync_page(true);
                 self.sync_player();
@@ -1464,11 +1673,10 @@ impl Ui {
     /// `refresh` is for when the contents may have changed under the same
     /// window (a new page, or a different track playing).
     fn sync_window(&mut self, refresh: bool) {
-        let Some(list) = self.app.page().list() else {
+        let Page::List(list) = self.app.page() else {
             return;
         };
-        // Rows here are counted from the first one that scrolls.
-        let total = list.rows.len() - list.pinned;
+        let total = list.rows.len();
         let len = total.min(WINDOW_ROWS);
         let row_height = self.rows_view().row_height().max(1.0);
         let scroll = (-self.rows_view().viewport_y()).max(0.0);
@@ -1480,21 +1688,14 @@ impl Ui {
         }
 
         let playing = self.app.player_state().track;
-        // On the panel the rows lie on a card, further in from the sides.
-        let pad = if matches!(self.app.page(), Page::Controls(_)) {
-            2.0 * self.metrics.card_pad
-        } else {
-            0.0
-        };
         let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
         let shelf = &self.shelf;
         let entry = |r: usize| {
-            let index = list.pinned + r;
-            let row = &list.rows[index];
+            let row = &list.rows[r];
             let has_art = row.tint.is_some();
             let cover = row.cover.and_then(|album| shelf.borrow_mut().thumb(album));
             let playing = row.track.is_some() && row.track == playing;
-            let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)] - pad;
+            let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)];
             let cut = |text: &str, style, width| {
                 fitter.fit(text, style, width, |t, s| measure(view, t, s))
             };
@@ -1523,7 +1724,7 @@ impl Ui {
             };
             let fit = |text: &str, style| cut(text, style, width);
             RowData {
-                index: index as i32,
+                index: r as i32,
                 title: fit(&row.title, title_style),
                 subtitle: fit(&row.subtitle, ROW_SUBTITLE),
                 title_rtl: fit::reads_rtl(&row.title),
@@ -1576,21 +1777,14 @@ impl Ui {
         self.view.set_screen_on(self.app.screen_on());
         match self.app.page() {
             Page::NowPlaying => self.view.set_screen(1),
+            Page::Keyboard(_) => self.sync_keyboard(),
             Page::Controls(list) => {
                 self.view.set_screen(2);
                 self.view.set_brightness(i32::from(self.app.brightness()));
-                // The first row is the Bluetooth switch.
-                if let Some(switch) = list.rows.first() {
-                    self.view.set_bt_power(toggle_code(switch.switch));
-                }
-                self.view.set_bt_hint(
-                    match self.app.bluetooth().power {
-                        Power::Unavailable => "Bluetooth is not set up in this build of DACOS yet.",
-                        Power::Off => "Turn on Bluetooth to use wireless headphones or a speaker.",
-                        Power::TurningOn | Power::On => "",
-                    }
-                    .into(),
-                );
+                let code = |row: usize| toggle_code(list.rows.get(row).and_then(|r| r.switch));
+                self.view.set_bt_power(code(0));
+                self.view.set_wifi_power(code(2));
+                self.lay_cards();
             }
             Page::List(list) => {
                 self.view.set_screen(0);
@@ -1604,7 +1798,7 @@ impl Ui {
                     self.fit(&list.title, style, width),
                     fit::reads_rtl(&list.title),
                     list.large_title,
-                    self.app.depth() > 1,
+                    self.app.can_go_back(),
                 );
             }
         }
@@ -1617,17 +1811,12 @@ impl Ui {
                 ROW_HEIGHT
             });
             self.rows_view().set_row_count(list.rows.len() as i32);
-            let on_card = matches!(self.app.page(), Page::Controls(_));
             let focus = if self.show_focus {
                 list.focus as i32
             } else {
                 -1
             };
             self.rows_view().set_focus(focus);
-            if on_card {
-                self.view.set_panel_pinned(list.pinned as i32);
-                self.lay_cards();
-            }
             if rebuild_rows {
                 self.sync_window(true);
             }
@@ -1966,21 +2155,19 @@ impl Ui {
     /// The height of the list's visible part and how far it can scroll, for
     /// the page on screen. `None` on a page that is not a list.
     fn list_extent(&self) -> Option<(f32, f32)> {
-        let list = self.app.page().list()?;
-        let m = &self.metrics;
-        let (above, below) = if matches!(self.app.page(), Page::Controls(_)) {
-            (m.panel_list_y, m.grab_h)
-        } else {
-            let header = if list.large_title {
-                m.large_title_h
-            } else {
-                m.nav_h
-            };
-            let mini = self.app.player_state().track.is_some();
-            (header, if mini { m.mini_h } else { 0.0 })
+        let Page::List(list) = self.app.page() else {
+            return None;
         };
+        let m = &self.metrics;
+        let above = if list.large_title {
+            m.large_title_h
+        } else {
+            m.nav_h
+        };
+        let mini = self.app.player_state().track.is_some();
+        let below = if mini { m.mini_h } else { 0.0 };
         let visible = HEIGHT as f32 - m.status_h - above - below;
-        let content = (list.rows.len() - list.pinned) as f32 * self.rows_view().row_height();
+        let content = list.rows.len() as f32 * self.rows_view().row_height();
         Some((visible, (content - visible).max(0.0)))
     }
 
@@ -1996,8 +2183,7 @@ impl Ui {
             return;
         };
         let row_height = self.rows_view().row_height();
-        // A pinned row is always on screen; with it goes the list's top.
-        let top = list.focus.saturating_sub(list.pinned) as f32 * row_height;
+        let top = list.focus as f32 * row_height;
         let bottom = top + row_height;
         let mut scroll = -self.rows_view().viewport_y();
         if top < scroll {

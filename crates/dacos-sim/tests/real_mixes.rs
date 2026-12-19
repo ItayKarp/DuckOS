@@ -59,7 +59,7 @@ fn rows(ui: &Ui) -> Vec<(String, String)> {
             .iter()
             .map(|r| (r.title.clone(), r.subtitle.clone()))
             .collect(),
-        Page::NowPlaying | Page::Controls(_) => panic!("expected a list"),
+        _ => panic!("expected a list"),
     }
 }
 
@@ -142,7 +142,7 @@ fn the_recommenders_mixes_reach_the_screen() {
     let albums_at = home.iter().position(|r| r.0 == "Albums").unwrap();
     let focus = match ui.app().page() {
         Page::List(list) => list.focus,
-        Page::NowPlaying | Page::Controls(_) => unreachable!(),
+        _ => unreachable!(),
     };
     for _ in focus..albums_at {
         press(&mut ui, Button::Next);
@@ -181,7 +181,7 @@ fn long_lists_scroll_tap_and_remember_their_place(ui: &mut Ui) {
     let songs_at = rows(ui).iter().position(|r| r.0 == "Songs").unwrap();
     let focus = match ui.app().page() {
         Page::List(list) => list.focus,
-        Page::NowPlaying | Page::Controls(_) => unreachable!(),
+        _ => unreachable!(),
     };
     assert!(focus <= songs_at);
     for _ in focus..songs_at {
@@ -191,7 +191,7 @@ fn long_lists_scroll_tap_and_remember_their_place(ui: &mut Ui) {
     settle(ui);
     let songs: Vec<Option<u32>> = match ui.app().page() {
         Page::List(list) => list.rows.iter().map(|r| r.track).collect(),
-        Page::NowPlaying | Page::Controls(_) => unreachable!(),
+        _ => unreachable!(),
     };
     assert!(songs.len() > 1_000);
 

@@ -8,8 +8,10 @@ use crate::bluetooth::{self, Bluetooth, Link, NoBluetooth, Power};
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
 use crate::clock::{self, Clock};
 use crate::input::{Command, Context};
+use crate::keyboard::{Key, Keyboard};
 use crate::order::PlayMode;
 use crate::player::{PlayedFrom, Player, PlayerState};
+use crate::wifi::{self, Lock, Wifi};
 
 /// One row of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,14 +80,28 @@ enum Action {
     Brightness,
     /// Plays, or pauses.
     Toggle,
-    /// The next play mode.
-    NextMode,
     /// Opens a page that shows the radio as it is.
     OpenLive(Live),
     Radio(Radio),
     /// Sets one part of the clock to what the row says.
     SetClock(Part, i32),
     SetZone(&'static str),
+    Net(Net),
+    /// On to the next step of the first-time set-up.
+    NextStep,
+}
+
+/// Something asked of Wi-Fi from a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Net {
+    /// On if it is off, off if it is on.
+    Power,
+    /// A network was chosen from the list: join it, ask for its password
+    /// first, or show the one that is joined.
+    Choose(String),
+    Leave,
+    Forget(String),
+    Search,
 }
 
 /// A part of the date or the time, which is chosen from a list.
@@ -109,13 +125,12 @@ enum Radio {
     Forget(String),
 }
 
-/// A page whose rows are made from the radio's state or the clock, and made
-/// again whenever one of them changes.
+/// A page whose rows are made from how Bluetooth, Wi-Fi or the clock stands,
+/// and made again whenever one of them changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Live {
     Settings,
-    /// The panel: the round buttons, the way into the Bluetooth page, and the
-    /// devices within reach of one tap.
+    /// The panel: the round buttons and the brightness.
     Panel,
     /// The switch, and the devices to connect to.
     Bluetooth,
@@ -130,6 +145,12 @@ enum Live {
     /// The parts of the world, and the places in one of them.
     Regions,
     Places(&'static str),
+    /// The switch, and the networks in reach.
+    Wifi,
+    /// The first step of the set-up: the same, with a way past it.
+    Welcome,
+    /// One network, as it was last known.
+    Network(wifi::Network),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,10 +169,6 @@ pub struct ListPage {
     /// The root page shows its title large, iOS-style.
     pub large_title: bool,
     pub rows: Vec<Row>,
-    /// How many rows at the start are drawn in place by the screen itself
-    /// (the panel's buttons and bars) and not in the list that scrolls. 0 but for the
-    /// panel.
-    pub pinned: usize,
     /// Row the button focus is on.
     pub focus: usize,
     /// The mix this page lists, if it is one.
@@ -172,12 +189,13 @@ impl ListPage {
 pub enum Page {
     List(ListPage),
     NowPlaying,
+    /// A password is being typed.
+    Keyboard(Keyboard),
     /// The panel that is pulled down from the top of any screen. It is a
-    /// list like any other, with the same rows doing the same things; only
-    /// the frame around it is drawn differently. Its first rows
-    /// ([`ListPage::pinned`]) are the round buttons (Bluetooth, play, the
-    /// play mode, Settings) and the brightness bar. The volume bar is no row:
-    /// volume has keys of its own.
+    /// list to the buttons, with rows doing the things they do anywhere; only
+    /// they are drawn as round buttons (Bluetooth, play, Wi-Fi, Settings) and
+    /// the brightness bar. The volume bar is no row: volume has keys of its
+    /// own.
     Controls(ListPage),
 }
 
@@ -186,14 +204,14 @@ impl Page {
     pub fn list(&self) -> Option<&ListPage> {
         match self {
             Page::List(list) | Page::Controls(list) => Some(list),
-            Page::NowPlaying => None,
+            Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
 
     fn list_mut(&mut self) -> Option<&mut ListPage> {
         match self {
             Page::List(list) | Page::Controls(list) => Some(list),
-            Page::NowPlaying => None,
+            Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
 }
@@ -231,6 +249,8 @@ pub struct App {
     bluetooth: Box<dyn Bluetooth>,
     /// The time, if there is a clock to ask.
     clock: Option<Box<dyn Clock>>,
+    /// Wi-Fi, if the player has it.
+    wifi: Option<Box<dyn Wifi>>,
     stack: Vec<Page>,
     screen_on: bool,
     /// How bright the screen is, 0..=100. 0 is the dimmest it can still be
@@ -242,8 +262,12 @@ pub struct App {
     radio_seen: bluetooth::State,
     /// And the clock's.
     clock_seen: Option<clock::State>,
-    /// Counts the changes of either.
+    wifi_seen: Option<wifi::State>,
+    /// Counts the changes of any of them.
     live_version: u32,
+    /// While the player is being set up for the first time: what to do once
+    /// it is.
+    set_up: Option<Box<dyn FnOnce()>>,
 }
 
 impl App {
@@ -253,13 +277,16 @@ impl App {
             player,
             bluetooth: Box::new(NoBluetooth::default()),
             clock: None,
+            wifi: None,
             stack: Vec::new(),
             screen_on: true,
             brightness: 75,
             queue_mix: None,
             radio_seen: bluetooth::State::default(),
             clock_seen: None,
+            wifi_seen: None,
             live_version: 0,
+            set_up: None,
         };
         let home = app.home();
         app.stack.push(Page::List(home));
@@ -280,6 +307,85 @@ impl App {
         self.clock = Some(clock);
         self.follow();
         self
+    }
+
+    /// Gives the app Wi-Fi. Without it Settings has no Wi-Fi.
+    pub fn with_wifi(mut self, wifi: Box<dyn Wifi>) -> App {
+        self.wifi = Some(wifi);
+        self.follow();
+        self
+    }
+
+    /// Starts with the first-time set-up, over Home: a network, which can be
+    /// passed by, the time zone, and the clock if no network sets it. `done`
+    /// is called at its end. Comes after the other `with_` calls, whose parts
+    /// it asks about.
+    pub fn with_set_up(mut self, done: Box<dyn FnOnce()>) -> App {
+        self.set_up = Some(done);
+        if let Some(wifi) = &mut self.wifi {
+            // Nobody comes here to be asked to switch it on.
+            if wifi.state().power == Power::Off {
+                wifi.set_power(true);
+            }
+            self.follow();
+            self.open_live(Live::Welcome);
+        } else if self.clock.is_some() {
+            self.open_live(Live::Regions);
+        } else {
+            self.finish_set_up();
+        }
+        self
+    }
+
+    /// The first-time set-up is on screen.
+    pub fn setting_up(&self) -> bool {
+        self.set_up.is_some()
+    }
+
+    /// There is a screen under this one to go back to.
+    pub fn can_go_back(&self) -> bool {
+        self.stack.len() > if self.setting_up() { 2 } else { 1 }
+    }
+
+    /// From one step of the set-up to the next.
+    fn next_step(&mut self) -> Effect {
+        let wifi = self.wifi_seen.as_ref();
+        let network = wifi.is_some_and(|wifi| {
+            use wifi::Link;
+            let joining = |n: &wifi::Network| matches!(n.link, Link::Connected | Link::Connecting);
+            wifi.networks.iter().any(joining)
+        });
+        let on = self.page().list().and_then(|list| list.live.clone());
+        match on {
+            Some(Live::Welcome) if self.clock.is_some() => {
+                if !network && let Some(wifi) = &mut self.wifi {
+                    wifi.set_power(false);
+                    self.follow();
+                }
+                self.open_live(Live::Regions)
+            }
+            // A network sets the clock. Without one it is set by hand, if it
+            // is not right already.
+            Some(Live::Places(_))
+                if !network && self.clock_seen.as_ref().is_some_and(|c| !c.is_set()) =>
+            {
+                self.open_live(Live::Clock)
+            }
+            _ => self.finish_set_up(),
+        }
+    }
+
+    fn finish_set_up(&mut self) -> Effect {
+        if let Some(done) = self.set_up.take() {
+            done();
+        }
+        self.stack.truncate(1);
+        Effect::Popped
+    }
+
+    /// How Wi-Fi stands, if there is any.
+    pub fn wifi(&self) -> Option<&wifi::State> {
+        self.wifi_seen.as_ref()
     }
 
     /// How the clock stands, if there is one.
@@ -318,8 +424,8 @@ impl App {
         self.bluetooth.state()
     }
 
-    /// Goes up whenever [`bluetooth`](Self::bluetooth) or
-    /// [`clock`](Self::clock) changes, so that a renderer can tell without
+    /// Goes up whenever [`bluetooth`](Self::bluetooth), [`wifi`](Self::wifi)
+    /// or [`clock`](Self::clock) changes, so that a renderer can tell without
     /// keeping a copy of them.
     pub fn live_version(&self) -> u32 {
         self.live_version
@@ -353,6 +459,8 @@ impl App {
                 Page::NowPlaying => Context::NowPlaying,
                 // The panel is a list to the buttons: up, down, choose, back.
                 Page::Controls(_) => Context::List,
+                // So is the keyboard: from key to key, and press.
+                Page::Keyboard(_) => Context::List,
             }
         }
     }
@@ -387,6 +495,9 @@ impl App {
         if let Some(clock) = &mut self.clock {
             clock.tick(elapsed_ms);
         }
+        if let Some(wifi) = &mut self.wifi {
+            wifi.tick(elapsed_ms);
+        }
         self.follow();
         self.player.state().track != before
     }
@@ -414,6 +525,19 @@ impl App {
         if !self.screen_on {
             return Effect::None;
         }
+        if let Some(Page::Keyboard(keyboard)) = self.stack.last_mut() {
+            let keys = keyboard.layer.keys();
+            // Round from the last key to the first: Join is the last.
+            keyboard.focus = match command {
+                Command::Up => (keyboard.focus + keys.len() - 1) % keys.len(),
+                Command::Down => (keyboard.focus + 1) % keys.len(),
+                _ => {
+                    let key = keys[keyboard.focus];
+                    return self.press_key(key);
+                }
+            };
+            return Effect::Changed;
+        }
         let Some(list) = self.stack.last_mut().and_then(Page::list_mut) else {
             return Effect::None;
         };
@@ -430,6 +554,38 @@ impl App {
                 let focus = list.focus;
                 self.activate(focus)
             }
+            _ => Effect::None,
+        }
+    }
+
+    /// Presses a key of the keyboard, if it is on screen.
+    pub fn press_key(&mut self, key: Key) -> Effect {
+        let Some(Page::Keyboard(keyboard)) = self.stack.last_mut() else {
+            return Effect::None;
+        };
+        if key != Key::Join {
+            keyboard.press(key);
+            return Effect::Changed;
+        }
+        if !keyboard.can_join() {
+            return Effect::None;
+        }
+        if let Some(wifi) = &mut self.wifi {
+            wifi.join(&keyboard.id, Some(keyboard.text()));
+        }
+        self.follow();
+        self.back()
+    }
+
+    /// A finger was held on one of the panel's buttons: the page behind a
+    /// switch opens, which a tap would have switched.
+    pub fn hold(&mut self, row: usize) -> Effect {
+        let Page::Controls(panel) = self.page() else {
+            return Effect::None;
+        };
+        match panel.rows.get(row).map(|r| &r.action) {
+            Some(Action::Radio(Radio::Power)) => self.open_live(Live::Bluetooth),
+            Some(Action::Net(Net::Power)) => self.open_live(Live::Wifi),
             _ => Effect::None,
         }
     }
@@ -452,7 +608,6 @@ impl App {
             }
             Action::NowPlaying => self.open_now_playing(),
             Action::Toggle => self.handle(Command::PlayPause),
-            Action::NextMode => self.handle(Command::NextMode),
             Action::Brightness => {
                 // The buttons go up by quarters, and round again.
                 let next = (self.brightness / 25 + 1) * 25;
@@ -476,6 +631,8 @@ impl App {
                 self.follow();
                 Effect::Changed
             }
+            Action::Net(asked) => self.ask_wifi(asked),
+            Action::NextStep => self.next_step(),
             Action::SetClock(part, to) => {
                 self.set_clock(part, to);
                 self.follow();
@@ -486,6 +643,9 @@ impl App {
                     clock.set_zone(zone);
                 }
                 self.follow();
+                if self.setting_up() {
+                    return self.next_step();
+                }
                 self.back_to_the_clock()
             }
             Action::PlayHere => {
@@ -520,9 +680,10 @@ impl App {
     }
 
     /// Pulls the panel down over whatever screen is showing. Not over a
-    /// page that was opened from the panel: it is already down, under it.
+    /// page that was opened from the panel: it is already down, under it. Nor
+    /// over the set-up, which it would lead out of.
     pub fn open_controls(&mut self) -> Effect {
-        if self.controls_open() {
+        if self.controls_open() || self.setting_up() {
             return Effect::None;
         }
         let panel = self.live_page(Live::Panel);
@@ -596,6 +757,51 @@ impl App {
         }
     }
 
+    fn ask_wifi(&mut self, asked: Net) -> Effect {
+        let (Some(wifi), Some(state)) = (&mut self.wifi, &self.wifi_seen) else {
+            return Effect::None;
+        };
+        let mut effect = Effect::Changed;
+        match asked {
+            Net::Power => match state.power {
+                Power::Unavailable => {}
+                Power::Off => wifi.set_power(true),
+                Power::TurningOn | Power::On => wifi.set_power(false),
+            },
+            Net::Search => wifi.search(),
+            Net::Choose(id) => {
+                let Some(network) = state.network(&id) else {
+                    return Effect::None;
+                };
+                use wifi::Link;
+                match (network.link, network.lock) {
+                    (Link::Connected | Link::Connecting, _) => {
+                        return self.open_live(Live::Network(network.clone()));
+                    }
+                    (Link::New | Link::Failed, Lock::Open) | (Link::Saved, _) => {
+                        wifi.join(&id, None);
+                    }
+                    _ => {
+                        let keyboard = Keyboard::new(&id, &network.name);
+                        self.stack.push(Page::Keyboard(keyboard));
+                        return Effect::Pushed;
+                    }
+                }
+            }
+            Net::Leave => wifi.leave(),
+            Net::Forget(id) => {
+                // Its page has nothing left to show.
+                wifi.forget(&id);
+                effect = Effect::Popped;
+            }
+        }
+        self.follow();
+        if effect == Effect::Popped {
+            return self.back();
+        }
+        effect
+    }
+
     fn set_clock(&mut self, part: Part, to: i32) {
         let Some(clock) = &mut self.clock else {
             return;
@@ -618,14 +824,19 @@ impl App {
         self.open_live(Live::Clock)
     }
 
-    /// Makes the live pages again if the radio's state or the clock's has
-    /// changed since they were made: all of them, so that going back shows
+    /// Makes the live pages again if what they show has changed since they
+    /// were made: all of them, so that going back shows
     /// what is true.
     fn follow(&mut self) {
         let clock = self.clock.as_ref().map(|clock| clock.state());
-        if *self.bluetooth.state() == self.radio_seen && clock == self.clock_seen {
+        let wifi = self.wifi.as_ref().map(|wifi| wifi.state());
+        if *self.bluetooth.state() == self.radio_seen
+            && clock == self.clock_seen
+            && wifi == self.wifi_seen.as_ref()
+        {
             return;
         }
+        self.wifi_seen = wifi.cloned();
         self.radio_seen = self.bluetooth.state().clone();
         self.clock_seen = clock;
         self.live_version = self.live_version.wrapping_add(1);
@@ -656,11 +867,12 @@ impl App {
     fn live_page(&self, live: Live) -> ListPage {
         let state = self.bluetooth.state();
         let clock = self.clock_seen.as_ref();
-        let mut pinned = 0;
         let mut focus = 0;
         let (live, title, rows) = match live {
             Live::Settings => {
-                let mut rows = vec![bluetooth_row(state)];
+                let mut rows = Vec::new();
+                rows.extend(self.wifi_seen.as_ref().map(wifi_row));
+                rows.push(bluetooth_row(state));
                 rows.extend(clock.map(clock_row));
                 rows.extend(
                     ["Output", "Adventurousness", "Buttons", "Display", "About"]
@@ -669,23 +881,13 @@ impl App {
                 (Live::Settings, "Settings".to_string(), rows)
             }
             Live::Panel => {
-                let mut rows = vec![
+                let rows = vec![
                     switch_row(state),
                     plain("Play", Action::Toggle),
-                    plain("Play Mode", Action::NextMode),
+                    wifi_switch(self.wifi_seen.as_ref()),
                     plain("Settings", Action::OpenLive(Live::Settings)),
                     plain("Brightness", Action::Brightness),
                 ];
-                pinned = rows.len();
-                rows.push(bluetooth_row(state));
-                if state.power == Power::On {
-                    rows.extend(device_rows(&state.devices, false));
-                    if state.scanning {
-                        rows.push(muted("Searching…"));
-                    } else if state.devices.is_empty() {
-                        rows.push(muted("No devices found"));
-                    }
-                }
                 (Live::Panel, String::new(), rows)
             }
             Live::Bluetooth => {
@@ -759,8 +961,63 @@ impl App {
                 let title = device.name.clone();
                 (Live::Device(device), title, rows)
             }
+            Live::Wifi => {
+                let rows = self.wifi_seen.as_ref().map(wifi_rows);
+                (Live::Wifi, "Wi-Fi".to_string(), rows.unwrap_or_default())
+            }
+            Live::Welcome => {
+                let wifi = self.wifi_seen.as_ref();
+                let mut rows = wifi.map(wifi_rows).unwrap_or_default();
+                if let Some(switch) = rows.first_mut() {
+                    switch.subtitle = "Sets the clock".to_string();
+                }
+                let joined = wifi.is_some_and(|wifi| wifi.connected().is_some());
+                let title = if joined {
+                    "Continue"
+                } else {
+                    "Continue Without Wi-Fi"
+                };
+                let mut r = plain(title, Action::NextStep);
+                r.tone = Tone::Action;
+                rows.insert(rows.len().min(1), r);
+                (Live::Welcome, "Welcome".to_string(), rows)
+            }
+            Live::Network(last) => {
+                let wifi = self.wifi_seen.as_ref();
+                let now = wifi.and_then(|w| w.network(&last.id)).cloned();
+                let network = now.unwrap_or(last);
+                let mut status = plain("Status", Action::None);
+                status.value = match network_text(&network).0 {
+                    "" | "Saved" => "Not connected",
+                    text => text,
+                }
+                .to_string();
+                let mut rows = vec![status];
+                let mut add = |title: &str, tone, action| {
+                    let mut r = plain(title, action);
+                    r.tone = tone;
+                    rows.push(r);
+                };
+                if matches!(network.link, wifi::Link::Connected | wifi::Link::Connecting) {
+                    add("Disconnect", Tone::Action, Action::Net(Net::Leave));
+                } else {
+                    let choose = Net::Choose(network.id.clone());
+                    add("Connect", Tone::Action, Action::Net(choose));
+                }
+                let forget = Net::Forget(network.id.clone());
+                add("Forget This Network", Tone::Danger, Action::Net(forget));
+                let title = network.name.clone();
+                (Live::Network(network), title, rows)
+            }
             Live::Clock => {
-                let rows = clock.map(clock_rows).unwrap_or_default();
+                let mut rows = clock.map(clock_rows).unwrap_or_default();
+                if self.setting_up() && !rows.is_empty() {
+                    // The zone has just been chosen.
+                    rows.remove(0);
+                    let mut r = plain("Done", Action::NextStep);
+                    r.tone = Tone::Action;
+                    rows.push(r);
+                }
                 (Live::Clock, "Date & Time".to_string(), rows)
             }
             Live::Choose(part) => {
@@ -805,9 +1062,8 @@ impl App {
         };
         ListPage {
             title,
-            large_title: false,
+            large_title: live == Live::Welcome,
             rows,
-            pinned,
             focus,
             mix: None,
             from: PlayedFrom::Library,
@@ -825,7 +1081,7 @@ impl App {
     }
 
     pub fn back(&mut self) -> Effect {
-        if self.stack.len() <= 1 {
+        if !self.can_go_back() {
             return Effect::None;
         }
         self.stack.pop();
@@ -877,7 +1133,6 @@ impl App {
             title: "Today".to_string(),
             large_title: true,
             rows,
-            pinned: 0,
             focus: 0,
             mix: None,
             from: PlayedFrom::Library,
@@ -988,7 +1243,6 @@ impl App {
             title,
             large_title: false,
             rows,
-            pinned: 0,
             focus: 0,
             mix: match target {
                 Target::Mix(slot) => Some(slot),
@@ -1056,8 +1310,7 @@ fn switch_row(state: &bluetooth::State) -> Row {
     r
 }
 
-/// The way into the Bluetooth page, with how Bluetooth stands: in Settings,
-/// and on the panel's list.
+/// The way into the Bluetooth page, with how Bluetooth stands.
 fn bluetooth_row(state: &bluetooth::State) -> Row {
     let mut r = plain("Bluetooth", Action::OpenLive(Live::Bluetooth));
     r.chevron = true;
@@ -1069,6 +1322,86 @@ fn bluetooth_row(state: &bluetooth::State) -> Row {
     }
     .to_string();
     r
+}
+
+/// The way into the Wi-Fi page, with how Wi-Fi stands.
+fn wifi_row(state: &wifi::State) -> Row {
+    let mut r = plain("Wi-Fi", Action::OpenLive(Live::Wifi));
+    r.chevron = true;
+    r.value = match state.power {
+        Power::Unavailable => "Not available",
+        Power::Off => "Off",
+        Power::TurningOn => "Turning on…",
+        Power::On => state.connected().map_or("On", |n| &n.name),
+    }
+    .to_string();
+    r
+}
+
+/// How a network stands, as it is said under its name.
+fn network_text(network: &wifi::Network) -> (&'static str, Tone) {
+    match (network.link, network.lock) {
+        (_, Lock::Unsupported) => ("Not supported", Tone::Muted),
+        (wifi::Link::New, _) => ("", Tone::Normal),
+        (wifi::Link::Saved, _) => ("Saved", Tone::Normal),
+        (wifi::Link::Connecting, _) => ("Connecting…", Tone::Normal),
+        (wifi::Link::Connected, _) => ("Connected", Tone::Good),
+        (wifi::Link::Failed, _) => ("Couldn't connect", Tone::Bad),
+        (wifi::Link::WrongPassword, _) => ("Wrong password", Tone::Bad),
+    }
+}
+
+/// The Wi-Fi switch: on the Wi-Fi page, and a round button on the panel.
+fn wifi_switch(state: Option<&wifi::State>) -> Row {
+    let mut r = plain("Wi-Fi", Action::Net(Net::Power));
+    r.switch = match state.map_or(Power::Unavailable, |s| s.power) {
+        Power::Unavailable => {
+            r.value = "Not available".into();
+            r.tone = Tone::Muted;
+            r.action = Action::None;
+            None
+        }
+        Power::Off => Some(Switch::Off),
+        Power::TurningOn => Some(Switch::TurningOn),
+        Power::On => Some(Switch::On),
+    };
+    r
+}
+
+/// The switch, and while it is on the networks, the one that is joined first.
+fn wifi_rows(state: &wifi::State) -> Vec<Row> {
+    let mut rows = vec![wifi_switch(Some(state))];
+    if state.power != Power::On {
+        return rows;
+    }
+    let joined = |n: &&wifi::Network| n.link == wifi::Link::Connected;
+    let (first, rest): (Vec<_>, Vec<_>) = state.networks.iter().partition(joined);
+    for network in first.into_iter().chain(rest) {
+        let (text, tone) = network_text(network);
+        let action = match network.lock {
+            Lock::Unsupported => Action::None,
+            _ => Action::Net(Net::Choose(network.id.clone())),
+        };
+        let mut r = row(&network.name, text, false, None, None, action);
+        r.tone = tone;
+        // Most have a password and can be heard well enough: only the other
+        // kind is worth a word.
+        r.value = match (network.lock, network.bars) {
+            (_, 0) => "Weak",
+            (Lock::Open, _) => "Open",
+            _ => "",
+        }
+        .to_string();
+        rows.push(r);
+    }
+    rows.push(if state.scanning {
+        muted("Searching…")
+    } else {
+        let mut r = plain("Search Again", Action::Net(Net::Search));
+        r.tone = Tone::Action;
+        r
+    });
+    rows
 }
 
 /// The way into Date & Time, with the time.
@@ -1206,10 +1539,7 @@ mod tests {
     }
 
     fn list(app: &App) -> &ListPage {
-        match app.page() {
-            Page::List(l) | Page::Controls(l) => l,
-            Page::NowPlaying => panic!("expected a list"),
-        }
+        app.page().list().expect("expected a list")
     }
 
     fn focus_on(app: &mut App, title: &str) {
@@ -1568,7 +1898,7 @@ mod tests {
 
     #[test]
     fn the_panel_opens_over_any_screen_and_works_with_the_buttons() {
-        use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FakeBluetooth};
+        use crate::bluetooth::{FAKE_POWER_ON_MS, FakeBluetooth};
         let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
 
         // Over Home.
@@ -1577,40 +1907,15 @@ mod tests {
         assert_eq!(app.depth(), 2);
         assert_eq!(app.context(), Context::List);
         assert_eq!(list(&app).focus, 0);
-        assert_eq!(list(&app).pinned, 5, "the buttons and the bar");
-        assert_eq!(list(&app).rows.len(), 6, "no devices while it is off");
-        assert_eq!(list(&app).rows[5].value, "Off", "the way in");
+        assert_eq!(list(&app).rows.len(), 5, "the buttons and the bar");
 
-        // Select on the switch turns Bluetooth on.
+        // Select on the switch turns Bluetooth on. Its devices are on its
+        // page, not here.
         assert_eq!(app.handle(Command::Select), Effect::Changed);
         assert_eq!(app.bluetooth().power, Power::TurningOn);
         app.tick(FAKE_POWER_ON_MS);
         assert_eq!(app.bluetooth().power, Power::On);
-
-        // The devices are under it, to be connected to from here. The one
-        // that is connected is at the top, and the way in names it.
-        assert_eq!(
-            rows(&app)[6..],
-            pairs(&[
-                ("Kitchen Speaker", "Not connected"),
-                ("Old Earbuds", "Not connected"),
-                ("Searching…", ""),
-            ])
-        );
-        app.tick(1_500);
-        focus_on(&mut app, "Studio Headphones");
-        assert_eq!(list(&app).focus, 8);
-        assert_eq!(app.handle(Command::Select), Effect::Changed);
-        app.tick(FAKE_CONNECT_MS);
-        assert_eq!(
-            rows(&app)[5..8],
-            pairs(&[
-                ("Bluetooth", "Studio Headphones"),
-                ("Studio Headphones", "Connected"),
-                ("Kitchen Speaker", "Not connected"),
-            ])
-        );
-        assert_eq!(list(&app).focus, 6, "the focus went up with it");
+        assert_eq!(list(&app).rows.len(), 5);
 
         // The volume keys still work with the panel down.
         let before = app.player_state().volume;
@@ -1621,7 +1926,7 @@ mod tests {
         assert_eq!(app.activate(0), Effect::Changed);
         assert_eq!(app.bluetooth().power, Power::Off);
         assert_eq!(list(&app).focus, 0);
-        assert_eq!(app.activate(6), Effect::None, "no such row any more");
+        assert_eq!(app.activate(5), Effect::None, "no such row");
 
         // Back puts the panel away, and Home is as it was.
         assert_eq!(app.handle(Command::Back), Effect::Popped);
@@ -1668,7 +1973,7 @@ mod tests {
         use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FAKE_SCAN_MS, FakeBluetooth};
         let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
         app.open_controls();
-        assert_eq!(app.activate(5), Effect::Pushed);
+        assert_eq!(app.hold(0), Effect::Pushed);
         assert_eq!(app.depth(), 3);
         assert!(list(&app).is_live());
         assert_eq!(list(&app).title, "Bluetooth");
@@ -1745,7 +2050,7 @@ mod tests {
         // Back is the panel, and back again whatever was under it.
         assert_eq!(app.back(), Effect::Popped);
         assert!(matches!(app.page(), Page::Controls(_)));
-        assert_eq!(list(&app).focus, 5, "where it was left");
+        assert_eq!(list(&app).focus, 0, "where it was left");
         assert_eq!(app.back(), Effect::Popped);
         assert_eq!(app.depth(), 1);
     }
@@ -1755,7 +2060,7 @@ mod tests {
         use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FakeBluetooth};
         let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
         app.open_controls();
-        app.activate(5);
+        app.hold(0);
         focus_on(&mut app, "Known Devices");
         assert_eq!(app.handle(Command::Select), Effect::Pushed);
         assert_eq!(list(&app).title, "Known Devices");
@@ -1858,11 +2163,11 @@ mod tests {
         let from_settings = list(&app).clone();
         assert_eq!(from_settings.title, "Bluetooth");
 
-        // The panel over it: its row leads back to the page that is there
+        // The panel over it: its button leads back to the page that is there
         // already, not to a second one over it.
         assert_eq!(app.depth(), 3);
         assert_eq!(app.open_controls(), Effect::Pushed);
-        assert_eq!(app.activate(5), Effect::Popped);
+        assert_eq!(app.hold(0), Effect::Popped);
         assert_eq!(app.depth(), 3);
         assert_eq!(*list(&app), from_settings);
         // Also from a page deeper in.
@@ -1870,7 +2175,7 @@ mod tests {
         app.handle(Command::Select);
         app.open_controls();
         assert_eq!(app.depth(), 5);
-        assert_eq!(app.activate(5), Effect::Popped);
+        assert_eq!(app.hold(0), Effect::Popped);
         assert_eq!(app.depth(), 3);
         assert_eq!(list(&app).title, "Bluetooth");
 
@@ -1892,13 +2197,14 @@ mod tests {
         app.back();
         app.back();
         app.open_controls();
-        app.activate(5);
+        app.hold(0);
         assert_eq!(*list(&app), from_settings);
     }
 
     #[test]
     fn the_panels_round_buttons_and_bars_do_what_they_show() {
-        let mut app = app();
+        use crate::wifi::{FAKE_POWER_ON_MS, FakeWifi};
+        let mut app = app().with_wifi(Box::new(FakeWifi::new()));
         focus_on(&mut app, "Songs");
         app.handle(Command::Select);
         app.handle(Command::Select);
@@ -1910,13 +2216,20 @@ mod tests {
         assert!(!app.player_state().playing);
         app.activate(1);
         assert!(app.player_state().playing);
-        // The play mode goes round, as on Now Playing.
+        // Wi-Fi goes on and off at a tap; held, its page opens. Only the two
+        // switches have one.
+        assert_eq!(app.activate(2), Effect::Changed);
+        app.tick(FAKE_POWER_ON_MS);
+        assert_eq!(list(&app).rows[2].switch, Some(Switch::On));
+        assert_eq!(app.hold(2), Effect::Pushed);
+        assert_eq!(list(&app).title, "Wi-Fi");
+        assert_eq!(app.hold(0), Effect::None, "that is no panel");
+        assert_eq!(app.back(), Effect::Popped);
         app.activate(2);
-        assert_eq!(app.player_state().mode, PlayMode::Shuffle);
-        for _ in 0..3 {
-            app.activate(2);
+        assert_eq!(app.wifi().unwrap().power, Power::Off);
+        for row in [1, 3, 4, 5] {
+            assert_eq!(app.hold(row), Effect::None);
         }
-        assert_eq!(app.player_state().mode, PlayMode::InOrder);
 
         // Select on the brightness goes up by quarters, and round again.
         assert_eq!(app.brightness(), 75);
@@ -2004,6 +2317,152 @@ mod tests {
     }
 
     #[test]
+    fn a_network_is_joined_with_a_password_and_then_without() {
+        use crate::wifi::{FAKE_JOIN_MS, FAKE_POWER_ON_MS, FakeWifi};
+        let mut app = app().with_wifi(Box::new(FakeWifi::new()));
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        assert_eq!(rows(&app)[0], ("Wi-Fi".to_string(), "Off".to_string()));
+        focus_on(&mut app, "Wi-Fi");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).rows.len(), 1, "only the switch while it is off");
+        app.handle(Command::Select);
+        app.tick(FAKE_POWER_ON_MS);
+        app.tick(5_000);
+        assert_eq!(list(&app).rows.len(), 7, "the switch, five, Search Again");
+        assert_eq!(list(&app).rows[4].value, "Weak");
+
+        // An open one is joined at a tap.
+        focus_on(&mut app, "Corner Cafe");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        app.tick(FAKE_JOIN_MS);
+        assert_eq!(
+            list(&app).rows[1].title,
+            "Corner Cafe",
+            "the joined one first"
+        );
+        assert_eq!(list(&app).rows[1].subtitle, "Connected");
+
+        // Another wants a password, and does not take a wrong one.
+        let join = |app: &mut App, password: &str| {
+            focus_on(app, "Olive Tree");
+            assert_eq!(app.handle(Command::Select), Effect::Pushed);
+            assert_eq!(app.press_key(Key::Join), Effect::None, "nothing typed");
+            for c in password.chars() {
+                app.press_key(Key::Char(c));
+            }
+            assert_eq!(app.press_key(Key::Join), Effect::Popped);
+            app.tick(FAKE_JOIN_MS);
+        };
+        let said = |app: &App| {
+            let there = list(app).rows.iter().find(|r| r.title == "Olive Tree");
+            there.unwrap().subtitle.clone()
+        };
+        join(&mut app, "wrong-one");
+        assert_eq!(said(&app), "Wrong password");
+        join(&mut app, "peach-tree7");
+        assert_eq!(said(&app), "Connected");
+
+        // The one that is joined opens, and can be left: then it is joined
+        // again without being asked. Forgotten, it asks.
+        focus_on(&mut app, "Olive Tree");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        focus_on(&mut app, "Disconnect");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).rows[0].value, "Not connected");
+        focus_on(&mut app, "Connect");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        app.tick(FAKE_JOIN_MS);
+        assert_eq!(list(&app).rows[0].value, "Connected");
+        focus_on(&mut app, "Forget This Network");
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!(said(&app), "");
+        focus_on(&mut app, "Olive Tree");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+
+        // With the buttons: one back from the first key is Join, and the
+        // long press that goes back everywhere goes back here.
+        app.handle(Command::Up);
+        let Page::Keyboard(keyboard) = app.page() else {
+            panic!("the keyboard")
+        };
+        assert_eq!(keyboard.layer.keys()[keyboard.focus], Key::Join);
+        assert_eq!(app.back(), Effect::Popped);
+        // What cannot be joined does nothing.
+        focus_on(&mut app, "University");
+        app.handle(Command::Select);
+        assert!(app.wifi().unwrap().connected().is_none());
+    }
+
+    #[test]
+    fn the_first_time_a_network_and_a_zone_are_asked_for_and_then_there_is_music() {
+        use crate::wifi::{FAKE_JOIN_MS, FAKE_POWER_ON_MS, FakeWifi};
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let fresh = || {
+            let done = Rc::new(Cell::new(0));
+            let count = done.clone();
+            let mut app = app()
+                .with_clock(Box::new(crate::FakeClock::new(1_583_178_083, 0)))
+                .with_wifi(Box::new(FakeWifi::new()))
+                .with_set_up(Box::new(move || count.set(count.get() + 1)));
+            app.tick(FAKE_POWER_ON_MS);
+            app.tick(5_000);
+            (app, done)
+        };
+
+        // With a network: it is joined, the zone chosen, and that is all.
+        let (mut app, done) = fresh();
+        assert_eq!(list(&app).title, "Welcome");
+        assert_eq!(list(&app).rows[1].title, "Continue Without Wi-Fi");
+        assert_eq!(app.back(), Effect::None, "there is nothing behind it");
+        assert_eq!(app.open_controls(), Effect::None);
+        focus_on(&mut app, "Corner Cafe");
+        app.handle(Command::Select);
+        app.tick(FAKE_JOIN_MS);
+        focus_on(&mut app, "Continue");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).title, "Time Zone");
+        // Back for another look at the networks, and on again.
+        assert_eq!(app.back(), Effect::Popped);
+        assert_eq!(list(&app).title, "Welcome");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Asia");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Jerusalem");
+        assert_eq!(done.get(), 0);
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!((done.get(), app.depth(), app.setting_up()), (1, 1, false));
+        assert_eq!(list(&app).title, "Today");
+        assert_eq!(app.clock().unwrap().zone.as_deref(), Some("Asia/Jerusalem"));
+        assert!(app.wifi().unwrap().connected().is_some());
+        // From here on everything is as ever.
+        assert_eq!(app.open_controls(), Effect::Pushed);
+
+        // Without one: the radio goes off again, and the clock is set by
+        // hand, or left.
+        let (mut app, done) = fresh();
+        focus_on(&mut app, "Continue Without Wi-Fi");
+        app.handle(Command::Select);
+        assert_eq!(app.wifi().unwrap().power, Power::Off);
+        focus_on(&mut app, "Europe");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Rome");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).title, "Date & Time");
+        assert_eq!(list(&app).rows[0].title, "Year");
+        focus_on(&mut app, "Year");
+        app.handle(Command::Select);
+        focus_on(&mut app, "2027");
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!(list(&app).rows[0].value, "2027");
+        focus_on(&mut app, "Done");
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!((done.get(), app.depth()), (1, 1));
+        assert_eq!(app.back(), Effect::None);
+    }
+
+    #[test]
     fn with_no_bluetooth_backend_the_switch_does_nothing() {
         let mut app = app();
         app.open_controls();
@@ -2012,7 +2471,8 @@ mod tests {
         app.tick(5_000);
         assert_eq!(app.bluetooth().power, Power::Unavailable);
         // The page says so, and offers nothing.
-        assert_eq!(app.activate(5), Effect::Pushed);
+        assert_eq!(app.hold(0), Effect::None);
+        assert_eq!(app.open_live(Live::Bluetooth), Effect::Pushed);
         assert_eq!(rows(&app), pairs(&[("Bluetooth", "Not available")]));
         assert_eq!(list(&app).rows[0].switch, None);
         assert_eq!(app.handle(Command::Select), Effect::Changed);

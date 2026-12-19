@@ -39,7 +39,9 @@ use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, demo, local_day, 
 use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
 use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
-use dacos_ui_model::{App, Button, Catalog, FakeBluetooth, FakeClock, FakePlayer, PressDetector};
+use dacos_ui_model::{
+    App, Button, Catalog, FakeBluetooth, FakeClock, FakePlayer, FakeWifi, PressDetector,
+};
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
 const KEYS: [(Key, Button); 9] = [
@@ -329,6 +331,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(catalog, Box::new(FakePlayer::new()))
         .with_clock(Box::new(FakeClock::new(now, utc_offset_s(now))))
         .with_brightness(100)
+        .with_wifi(Box::new(FakeWifi::new()))
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
     if let Some(covers) = covers {

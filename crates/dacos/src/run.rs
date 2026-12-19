@@ -690,6 +690,31 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 }
                 Err(why) => println!("bluetooth not available: {why}"),
             }
+            // Wi-Fi is the player's own wpa_supplicant. What it is for here
+            // is the clock.
+            if std::path::Path::new("/sys/class/net/wlan0").exists() {
+                let wifi = dacos_net::Config {
+                    joined: Arc::new(crate::clock::set_from_network),
+                    ..dacos_net::Config::default()
+                };
+                let system = Box::new(dacos_net::Player::default());
+                match dacos_net::SupplicantWifi::start(wifi, system) {
+                    Ok(wifi) => app = app.with_wifi(Box::new(wifi)),
+                    Err(why) => println!("wifi     not available: {why}"),
+                }
+            }
+            // The first time on this card, the player is set up. Remove the
+            // file and it is again.
+            let set_up = data_folder(options).join("set-up");
+            if !set_up.exists() {
+                println!("set-up   the first time on this card");
+                app = app.with_set_up(Box::new(move || {
+                    match std::fs::write(&set_up, env!("DACOS_VERSION")) {
+                        Ok(()) => println!("  set up"),
+                        Err(why) => println!("  set up, which was not kept: {why}"),
+                    }
+                }));
+            }
             let mut ui = Ui::new(app).map_err(|e| format!("the interface did not start: {e:?}"))?;
             ui.set_covers(Box::new(CardCovers::start(
                 covers,

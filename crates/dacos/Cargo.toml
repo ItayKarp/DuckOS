@@ -15,3 +15,7 @@ dacos-ui.workspace = true
 dacos-ui-model.workspace = true
 # The framebuffer calls of `dacos fbdemo`, and the local time zone.
 libc = "0.2"
+
+# Wi-Fi is only there on the player.
+[target.'cfg(target_os = "linux")'.dependencies]
+dacos-net.workspace = true

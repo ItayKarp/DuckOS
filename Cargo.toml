@@ -13,6 +13,7 @@ dacos-bt = { path = "crates/dacos-bt" }
 dacos-daily = { path = "crates/dacos-daily" }
 dacos-events = { path = "crates/dacos-events" }
 dacos-library = { path = "crates/dacos-library" }
+dacos-net = { path = "crates/dacos-net" }
 dacos-rec = { path = "crates/dacos-rec" }
 dacos-ui = { path = "crates/dacos-ui" }
 dacos-ui-model = { path = "crates/dacos-ui-model" }

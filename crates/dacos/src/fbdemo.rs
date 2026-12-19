@@ -396,7 +396,9 @@ pub fn tour(
 ///
 /// `now_ms` is a steady clock for pacing; `wall_ms` is the wall clock, the
 /// one key edges are stamped with. Holding both volume keys ends it early.
-/// Every edge is passed to `log` as text.
+/// Every edge is passed to `log` as text, but for what is done on the
+/// keyboard: where a finger went there is what it typed, and that is a
+/// password.
 #[allow(clippy::too_many_arguments)]
 pub fn live(
     ui: &mut Ui,
@@ -429,6 +431,9 @@ pub fn live(
     let mut brightness = ui.app().brightness();
     // Since when it is at a level that has not been kept.
     let mut unkept: Option<f64> = None;
+    // The finger went down on the keyboard.
+    let mut typed = false;
+    let typing = |ui: &Ui| matches!(ui.app().page(), dacos_ui_model::Page::Keyboard(_));
     loop {
         let tick_start = now_ms();
         let before = cost::so_far();
@@ -438,12 +443,14 @@ pub fn live(
         }
         for edge in keys.edges() {
             let button = button_for(edge.code);
-            log(&format!(
-                "key {} {} -> {}",
-                edge.code,
-                if edge.down { "down" } else { "up" },
-                button.map_or("not one of the six".to_string(), |b| format!("{b:?}"))
-            ));
+            if !typing(ui) {
+                log(&format!(
+                    "key {} {} -> {}",
+                    edge.code,
+                    if edge.down { "down" } else { "up" },
+                    button.map_or("not one of the six".to_string(), |b| format!("{b:?}"))
+                ));
+            }
             let Some(button) = button else { continue };
             match button {
                 Button::VolumeUp => volume_up = edge.down,
@@ -472,10 +479,15 @@ pub fn live(
                 }
             } else {
                 moved_at = None;
-                log(&format!(
-                    "touch {:?} at {:.0},{:.0}",
-                    contact.kind, contact.x, contact.y
-                ));
+                if contact.kind == dacos_ui::Touch::Down {
+                    typed = typing(ui);
+                }
+                if !typed && !typing(ui) {
+                    log(&format!(
+                        "touch {:?} at {:.0},{:.0}",
+                        contact.kind, contact.x, contact.y
+                    ));
+                }
             }
             if contact.kind == dacos_ui::Touch::Down {
                 presses += 1;
@@ -1182,7 +1194,7 @@ mod tests {
         // After the two long presses it is back on the home list.
         match ui.app().page() {
             Page::List(list) => assert_eq!(list.title, "Today"),
-            Page::NowPlaying | Page::Controls(_) => panic!("still on Now Playing"),
+            _ => panic!("still on Now Playing"),
         }
         assert_eq!(screen.last, ui.frame());
         assert!(report.to_text().contains("frames drawn"));
@@ -1325,7 +1337,7 @@ mod tests {
                 assert_eq!(list.title, "Today");
                 assert_eq!(list.focus, 2);
             }
-            Page::NowPlaying | Page::Controls(_) => panic!("on Now Playing"),
+            _ => panic!("on Now Playing"),
         }
         assert_ne!(ui.frame(), home.as_slice(), "the focus bar has moved");
         // The two steps, the short Play, and the first volume key, which
@@ -1441,14 +1453,14 @@ mod tests {
                 at(230.0, Touch::Move, 120.0, 60.0),
                 at(260.0, Touch::Move, 120.0, 160.0),
                 at(290.0, Touch::Up, 120.0, 160.0),
-                at(1_000.0, Touch::Down, 163.0, 60.0),
-                at(1_040.0, Touch::Move, 163.0, 70.0),
-                at(1_080.0, Touch::Move, 164.0, 90.0),
-                at(1_120.0, Touch::Move, 164.0, 110.0),
-                at(1_160.0, Touch::Up, 164.0, 110.0),
-                at(4_000.0, Touch::Down, 163.0, 150.0),
-                at(4_040.0, Touch::Move, 163.0, 30.0),
-                at(4_080.0, Touch::Up, 163.0, 30.0),
+                at(1_000.0, Touch::Down, 200.0, 178.0),
+                at(1_040.0, Touch::Move, 193.0, 178.0),
+                at(1_080.0, Touch::Move, 180.0, 179.0),
+                at(1_120.0, Touch::Move, 167.0, 179.0),
+                at(1_160.0, Touch::Up, 167.0, 179.0),
+                at(4_000.0, Touch::Down, 110.0, 178.0),
+                at(4_040.0, Touch::Move, 230.0, 178.0),
+                at(4_080.0, Touch::Up, 230.0, 178.0),
             ],
             clock.clone(),
         );
@@ -1491,6 +1503,73 @@ mod tests {
             self.0.retain(|c| c.at_ms > now);
             due
         }
+    }
+
+    #[test]
+    fn what_is_typed_is_not_in_the_log() {
+        use crate::touch::Contact;
+        use dacos_ui::Touch;
+        use dacos_ui_model::{FakeWifi, Page, Press};
+
+        let app = App::new(dacos_ui_model::catalog::demo(), Box::new(FakePlayer::new()))
+            .with_wifi(Box::new(FakeWifi::new()))
+            .with_set_up(Box::new(|| ()));
+        let mut ui = Ui::new(app).unwrap();
+        for _ in 0..50 {
+            ui.advance(100);
+        }
+        for _ in 0..2 {
+            ui.button(Button::Next, Press::Short);
+        }
+        ui.button(Button::Play, Press::Short);
+        ui.advance(1_000);
+        ui.advance(16);
+        assert!(matches!(ui.app().page(), Page::Keyboard(_)));
+
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let tap = |at_ms: f64, x: f32, y: f32| {
+            [(0.0, Touch::Down), (50.0, Touch::Up)].map(|(after, kind)| Contact {
+                kind,
+                x,
+                y,
+                at_ms: at_ms + after,
+            })
+        };
+        // Two letters and the way back, with a button in between; then a tap
+        // on the list, which is said again.
+        let taps = [
+            tap(200.0, 36.0, 160.0),
+            tap(400.0, 100.0, 200.0),
+            tap(900.0, 16.0, 36.0),
+            tap(2_000.0, 120.0, 300.0),
+        ];
+        let mut touches = Taps(taps.concat(), clock.clone());
+        let mut keys = Script(
+            vec![
+                (600.0, crate::keys::KEY_VOLUMEUP, true),
+                (650.0, crate::keys::KEY_VOLUMEUP, false),
+            ],
+            clock.clone(),
+        );
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        let mut said = Vec::new();
+        live(
+            &mut ui,
+            &mut Switched::default(),
+            &mut keys,
+            &mut touches,
+            3,
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |line| said.push(line.to_string()),
+            "test",
+        )
+        .unwrap();
+        assert_eq!(
+            said,
+            ["touch Down at 120,300", "touch Up at 120,300", "time is up"]
+        );
     }
 
     #[test]
@@ -1565,7 +1644,7 @@ mod tests {
         assert_eq!(depths, [1]);
         match ui.app().page() {
             Page::List(list) => assert_eq!(list.title, "Today"),
-            Page::NowPlaying | Page::Controls(_) => panic!("on Now Playing"),
+            _ => panic!("on Now Playing"),
         }
         assert!(
             report.press_samples >= 2,

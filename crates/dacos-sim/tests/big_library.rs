@@ -62,7 +62,7 @@ fn a_twenty_thousand_track_library() {
     // Home → Songs: every track in one list.
     let songs_at = match ui.app().page() {
         Page::List(list) => list.rows.iter().position(|r| r.title == "Songs").unwrap(),
-        Page::NowPlaying | Page::Controls(_) => unreachable!(),
+        _ => unreachable!(),
     };
     for _ in 0..songs_at {
         ui.button(Button::Next, Press::Short);
@@ -95,6 +95,6 @@ fn a_twenty_thousand_track_library() {
     );
     match ui.app().page() {
         Page::List(list) => assert_eq!(list.rows.len(), TRACKS as usize),
-        Page::NowPlaying | Page::Controls(_) => unreachable!(),
+        _ => unreachable!(),
     }
 }

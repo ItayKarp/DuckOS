@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 use dacos_ui::{HEIGHT, TRANSITION_MS, Touch, Ui, WIDTH, rgb565_to_rgb888};
 use dacos_ui_model::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS};
-use dacos_ui_model::{App, Button, Command, FakeBluetooth, FakePlayer, Page, Press, catalog};
+use dacos_ui_model::{
+    App, Button, Command, FakeBluetooth, FakePlayer, FakeWifi, Page, Press, catalog,
+};
 
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
@@ -92,7 +94,8 @@ fn press(ui: &mut Ui, button: Button) {
 fn screens_match_their_golden_images() {
     // The radio is off until the end of the test, where the panel is shown.
     let app = App::new(catalog::demo(), Box::new(FakePlayer::new()))
-        .with_bluetooth(Box::new(FakeBluetooth::new()));
+        .with_bluetooth(Box::new(FakeBluetooth::new()))
+        .with_wifi(Box::new(FakeWifi::new()));
     let mut ui = Ui::new(app).unwrap();
     ui.set_status("9:07", 82);
     ui.advance(16);
@@ -232,11 +235,13 @@ fn screens_match_their_golden_images() {
     ui.advance(FAKE_POWER_ON_MS);
     ui.advance(16);
 
-    // A tap on the rest of the tile opens the Bluetooth page, with the
-    // devices the radio remembers.
-    ui.touch(Touch::Down, 120.0, 188.0);
-    ui.advance(16);
-    ui.touch(Touch::Up, 120.0, 188.0);
+    // Held, it opens the Bluetooth page, with the devices the radio
+    // remembers.
+    ui.touch(Touch::Down, 42.0, 64.0);
+    for _ in 0..30 {
+        ui.advance(16);
+    }
+    ui.touch(Touch::Up, 42.0, 64.0);
     settle(&mut ui);
     assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Bluetooth"));
     check(&ui, "21_bluetooth_page", &mut failures);
@@ -271,12 +276,17 @@ fn screens_match_their_golden_images() {
     assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Kitchen Speaker"));
     check(&ui, "26_device", &mut failures);
 
-    // Back three times is the panel again, whose list names the device.
+    // Back three times is the panel again. Wi-Fi goes on beside it.
     for _ in 0..3 {
         ui.button(Button::Play, Press::Long);
         settle(&mut ui);
     }
     assert!(matches!(ui.app().page(), Page::Controls(_)));
+    ui.touch(Touch::Down, 42.0, 120.0);
+    ui.advance(16);
+    ui.touch(Touch::Up, 42.0, 120.0);
+    ui.advance(2_000);
+    ui.advance(16);
     check(&ui, "27_panel_connected", &mut failures);
 
     // Put away with its handle. The status bar keeps a Bluetooth mark.
@@ -302,8 +312,8 @@ fn screens_match_their_golden_images() {
     ui.advance(16);
     check(&ui, "31_battery_empty", &mut failures);
 
-    // Settings, whose first row says how Bluetooth stands and leads to the
-    // same page as the panel's row.
+    // Settings, whose first rows say how Wi-Fi and Bluetooth stand and lead
+    // to the same pages as the panel's buttons, held.
     ui.set_status("9:07", 82);
     while ui
         .app()

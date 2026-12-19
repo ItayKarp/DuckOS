@@ -162,6 +162,30 @@ fn set_system(_utc: u32) -> Result<(), String> {
     Err("only the player's clock is set".into())
 }
 
+/// Sets the clock from the network, once one has been joined. A name server
+/// may take a moment to be there, so it is asked more than once.
+#[cfg(target_os = "linux")]
+pub fn set_from_network() {
+    use dacos_net::time::{RESOLV_CONF, SERVER, from_network};
+    use std::time::Duration;
+
+    let mut last = String::new();
+    for _ in 0..4 {
+        match from_network(SERVER, RESOLV_CONF.as_ref()) {
+            Ok(utc) => {
+                match set_system(utc) {
+                    Ok(()) => println!("  clock set over Wi-Fi to {utc}"),
+                    Err(why) => println!("  the clock was not set: {why}"),
+                }
+                return;
+            }
+            Err(why) => last = why.to_string(),
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    println!("  no time from the network: {last}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

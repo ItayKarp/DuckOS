@@ -37,6 +37,22 @@ export struct RowData {
     trail: length,
 }
 
+// A key of the keyboard on the screen. Where it lies is worked out in Rust
+// (keyboard.rs), which also follows the finger on it.
+export struct KeyData {
+    x: length,
+    width: length,
+    row: int,
+    label: string,
+    // 0 a character, 1 a key that does something, 2 Join.
+    kind: int,
+    // 0 its label, 1 shift, 2 shift for one letter, 3 shift locked,
+    // 4 delete.
+    icon: int,
+    // It can be used, and is not greyed.
+    on: bool,
+}
+
 export global Theme {
     out property <color> bg: #000000;
     out property <color> bg-elevated: #1c1c1e;
@@ -103,10 +119,9 @@ export global Theme {
     // `glass.rs` paints both, so that they are free of colour bands.
     out property <length> card-x: 6px;
     out property <length> card-radius: 18px;
-    // How much further in than on a page the rows on a card are.
-    out property <length> card-pad: 8px;
-    // Its top: a card with four round buttons, and beside it two bars as tall
-    // as the card, for the brightness and the volume.
+    // Its top: a card with four round buttons, two by two, with room beside it
+    // for a second one. Under it two bars as wide as the panel, for the
+    // brightness and the volume.
     out property <length> quick-y: 8px;
     out property <length> quick-h: 128px;
     out property <length> quick-w: 128px;
@@ -114,11 +129,17 @@ export global Theme {
     out property <length> bubble: 48px;
     out property <length> bubble-in: 12px;
     out property <length> bubble-step: 56px;
-    out property <length> bar-w: 42px;
-    out property <length> bright-x: self.card-x + self.quick-w + 8px;
-    out property <length> volume-x: self.bright-x + self.bar-w + 8px;
-    // Where the panel's list starts, below the status bar.
-    out property <length> panel-list-y: self.quick-y + self.quick-h + 8px;
+    out property <length> bar-x: self.card-x;
+    out property <length> bar-w: self.screen-w - self.card-x - self.bar-x;
+    out property <length> bar-h: 28px;
+    out property <length> bright-y: self.quick-y + self.quick-h + 8px;
+    out property <length> volume-y: self.bright-y + self.bar-h + 8px;
+    out property <length> bar-radius: self.bar-h / 2;
+    // As far as a bar is filled at 0, under its icon.
+    out property <length> bar-min: 36px;
+    // The keyboard: its first row, and from one row to the next.
+    out property <length> keys-y: 120px;
+    out property <length> key-step: 45px;
     // The handle at the panel's lower edge.
     out property <length> grab-h: 24px;
     // A switch in a list row.
@@ -351,6 +372,33 @@ component BluetoothIcon inherits Path {
     stroke-width: 1.5px;
 }
 
+// Three waves over a point, drawn with curves and not with arcs, which the
+// player draws otherwise than the Mac.
+component WifiIcon inherits Rectangle {
+    in property <color> ink: Theme.label;
+    width: 24px;
+    height: 20px;
+    Path {
+        width: 24px;
+        height: 20px;
+        viewbox-width: 24;
+        viewbox-height: 20;
+        commands: "M 2.4 7.4 C 7.8 2.2 16.2 2.2 21.6 7.4 M 6 11.4 C 9.4 8.2 14.6 8.2 18 11.4";
+        stroke: root.ink;
+        stroke-width: 2.2px;
+    }
+    Path {
+        width: 24px;
+        height: 20px;
+        viewbox-width: 24;
+        viewbox-height: 20;
+        commands: "M 12 17.6 L 9 14.6 C 10.7 13.1 13.3 13.1 15 14.6 Z";
+        fill: root.ink;
+        stroke: root.ink;
+        stroke-width: 0.8px;
+    }
+}
+
 // A cogwheel: the way to Settings.
 component SettingsIcon inherits Path {
     in property <color> ink: Theme.label;
@@ -500,29 +548,22 @@ component StatusBar inherits Rectangle {
 component ListRow inherits Rectangle {
     in property <RowData> data;
     in property <bool> focused;
-    // The last one on a card, whose round corners are line enough.
-    in property <bool> ends-card;
     callback tapped();
 
-    // How much further in from both sides than usual the contents are.
-    in property <length> pad;
-    property <length> text-x: Theme.row-text-x(data.has-art) + root.pad;
-    property <length> text-w: Theme.row-text-w(data.has-art, data.chevron) - 2 * root.pad - data.trail;
+    property <length> text-x: Theme.row-text-x(data.has-art);
+    property <length> text-w: Theme.row-text-w(data.has-art, data.chevron) - data.trail;
     property <bool> two-line: data.subtitle != "";
     property <color> ink: self.focused ? Theme.on-accent : data.playing || data.tone == 1 ? Theme.accent : data.tone == 2 ? Theme.danger : data.tone == 5 ? Theme.label-3 : Theme.label;
     property <color> ink-2: self.focused ? Theme.on-accent-2 : data.tone == 3 ? Theme.accent : data.tone == 4 ? Theme.danger : Theme.label-2;
     // Where the row's right end is, inside its margin or its chevron.
-    property <length> right-end: self.width - root.pad - (data.chevron ? 27px : Theme.margin);
-
-    // How far the focus bar stays clear of the sides.
-    in property <length> bar-inset: 4px;
+    property <length> right-end: self.width - (data.chevron ? 27px : Theme.margin);
 
     // The focus bar, and the feedback to a finger: drawn on touch-down, not
     // on release.
     if root.focused || touch.pressed: Rectangle {
-        x: root.bar-inset;
+        x: 4px;
         y: 1px;
-        width: parent.width - 2 * root.bar-inset;
+        width: parent.width - 8px;
         height: parent.height - 3px;
         border-radius: 12px;
         border-width: 1px;
@@ -531,7 +572,7 @@ component ListRow inherits Rectangle {
     }
 
     if data.has-art: Cover {
-        x: Theme.margin + root.pad;
+        x: Theme.margin;
         y: (parent.height - self.height) / 2;
         width: Theme.thumb;
         height: Theme.thumb;
@@ -568,7 +609,7 @@ component ListRow inherits Rectangle {
     }
 
     if data.chevron: Chevron {
-        x: parent.width - root.pad - Theme.margin - self.width;
+        x: parent.width - Theme.margin - self.width;
         y: (parent.height - self.height) / 2;
         ink: root.focused ? Theme.on-accent-2 : Theme.label-3;
     }
@@ -609,7 +650,7 @@ component ListRow inherits Rectangle {
         y: parent.height - 1px;
         width: parent.width - root.text-x;
         height: 1px;
-        background: root.focused || touch.pressed || root.ends-card ? transparent : Theme.separator;
+        background: root.focused || touch.pressed ? transparent : Theme.separator;
     }
 
     touch := TouchArea {
@@ -754,8 +795,7 @@ component MiniPlayer inherits Rectangle {
     }
 }
 
-// The rows of a page, scrolling. Every page made of rows is drawn by this
-// one, whatever is around it: a list screen, or the pull-down panel.
+// The rows of a page, scrolling.
 //
 // Only the rows near the screen are given, out of a list of `row-count`.
 // Each says which row of the list it is (`index`) and is placed by that,
@@ -765,27 +805,20 @@ component MiniPlayer inherits Rectangle {
 component RowList inherits Flickable {
     in property <[RowData]> rows;
     in property <int> row-count;
-    // Rows at the start that are drawn elsewhere (the panel's buttons).
-    in property <int> pinned;
     in property <int> focus-index: -1;
     in property <length> row-height: 44px;
-    in property <length> bar-inset: 4px;
-    in property <length> pad;
     callback row-tapped(int);
 
     content-width: self.width;
-    content-height: max(self.height, (root.row-count - root.pinned) * root.row-height);
+    content-height: max(self.height, root.row-count * root.row-height);
 
     for row in root.rows: ListRow {
         x: 0px;
-        y: (row.index - root.pinned) * root.row-height;
+        y: row.index * root.row-height;
         width: root.width;
         height: root.row-height;
         data: row;
-        bar-inset: root.bar-inset;
-        pad: root.pad;
         focused: row.index == root.focus-index;
-        ends-card: root.pinned > 0 && row.index == root.row-count - 1;
         tapped => {
             root.row-tapped(row.index);
         }
@@ -1214,54 +1247,45 @@ component Bubble inherits Rectangle {
     }
 }
 
-// A tall bar on the panel, filled from below. Its glass is in the picture,
-// like every card's. A finger on it is followed in Rust (`Slide` in lib.rs).
-component TallBar inherits Rectangle {
+// A bar on the panel, filled from the left. Its glass is in the picture, like
+// every card's. A finger on it is followed in Rust (`Slide` in lib.rs).
+component LevelBar inherits Rectangle {
     in property <int> level;
     in property <bool> focused;
     width: Theme.bar-w;
-    height: Theme.quick-h;
+    height: Theme.bar-h;
 
     // Filled as far as the level, and never less than the icon needs.
     Rectangle {
         x: 0px;
-        y: parent.height - self.height;
-        height: parent.width + (parent.height - parent.width) * clamp(root.level, 0, 100) / 100;
-        border-radius: Theme.card-radius;
+        width: Theme.bar-min + (parent.width - Theme.bar-min) * clamp(root.level, 0, 100) / 100;
+        border-radius: Theme.bar-radius;
         background: @linear-gradient(180deg, #ffffff 0%, #ececf0 100%);
     }
 
     @children
 
     Rectangle {
-        border-radius: Theme.card-radius;
+        border-radius: Theme.bar-radius;
         border-width: root.focused ? 2px : 0px;
         border-color: Theme.accent;
     }
 }
 
 // The panel pulled down from the top of any screen: round buttons with
-// icons, two tall bars, and under them a list. It is a page of rows like any
-// other: its first five rows are the buttons and the brightness bar, and the
-// others (the way to the Bluetooth page, the devices) are the list.
+// icons, and two bars under them. It is a page of rows like any other: its
+// five rows are the buttons and the brightness bar.
 component ControlsScreen inherits Rectangle {
     // 0 unavailable, 1 off, 2 turning on, 3 on.
     in property <int> power;
+    in property <int> wifi;
     in property <bool> playing;
     // Something is loaded that could be played.
     in property <bool> loaded;
-    in property <int> mode;
     // 0 to 100.
     in property <int> brightness;
     in property <int> volume;
-    // Said under the list's one row while the radio is off.
-    in property <string> hint;
-    in property <[RowData]> rows;
-    in property <int> row-count;
-    in property <int> pinned;
     in property <int> focus-index: -1;
-    in property <length> row-height: 44px;
-    in-out property <length> viewport-y <=> flick.content-y;
     // The screen it was pulled down over, through frosted glass.
     in property <image> glass;
     callback row-tapped(int);
@@ -1322,16 +1346,16 @@ component ControlsScreen inherits Rectangle {
     Bubble {
         x: Theme.card-x + Theme.bubble-in;
         y: Theme.quick-y + Theme.bubble-in + Theme.bubble-step;
-        on: root.mode > 0;
+        on: root.wifi >= 2;
+        fill: root.wifi == 2 ? Theme.accent.darker(0.6) : Theme.accent;
         focused: root.focus-index == 2;
         clicked => {
             root.row-tapped(2);
         }
-        ModeIcon {
+        WifiIcon {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            mode: root.mode;
-            ink: root.mode > 0 ? Theme.on-accent : Theme.label;
+            ink: root.wifi >= 2 ? Theme.on-accent : root.wifi == 1 ? Theme.label : Theme.label-3;
         }
     }
 
@@ -1348,70 +1372,31 @@ component ControlsScreen inherits Rectangle {
         }
     }
 
-    TallBar {
-        x: Theme.bright-x;
-        y: Theme.quick-y;
+    LevelBar {
+        x: Theme.bar-x;
+        y: Theme.bright-y;
         level: root.brightness;
         focused: root.focus-index == 4;
         SunIcon {
-            x: (parent.width - self.width) / 2;
-            y: parent.height - parent.width / 2 - self.height / 2;
-            width: 22px;
-            height: 22px;
-            ink: #3a3a3f;
-        }
-    }
-
-    TallBar {
-        x: Theme.volume-x;
-        y: Theme.quick-y;
-        level: root.volume;
-        SpeakerIcon {
-            x: (parent.width - self.width) / 2;
-            y: parent.height - parent.width / 2 - self.height / 2;
+            x: (Theme.bar-min - self.width) / 2;
+            y: (parent.height - self.height) / 2;
             width: 18px;
             height: 18px;
             ink: #3a3a3f;
         }
     }
 
-    // The list lies on a card of its own, as tall as its rows need.
-    property <length> list-h: root.height - Theme.panel-list-y - Theme.grab-h;
-
-    // A window as wide as the card, so that the rows' lines end at its edge.
-    Rectangle {
-        x: Theme.card-x + 1px;
-        y: Theme.panel-list-y + 1px;
-        width: parent.width - 2 * Theme.card-x - 2px;
-        height: root.list-h - 2px;
-        clip: true;
-        flick := RowList {
-            x: -Theme.card-x - 1px;
-            y: -1px;
-            width: root.width;
-            height: root.list-h;
-            bar-inset: Theme.card-x + 4px;
-            pad: Theme.card-pad;
-            rows: root.rows;
-            row-count: root.row-count;
-            pinned: root.pinned;
-            focus-index: root.focus-index;
-            row-height: root.row-height;
-            row-tapped(i) => {
-                root.row-tapped(i);
-            }
+    LevelBar {
+        x: Theme.bar-x;
+        y: Theme.volume-y;
+        level: root.volume;
+        SpeakerIcon {
+            x: (Theme.bar-min - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 16px;
+            height: 16px;
+            ink: #3a3a3f;
         }
-    }
-
-    if root.hint != "": Text {
-        x: Theme.margin + 8px;
-        y: Theme.panel-list-y + root.row-height + 12px;
-        width: parent.width - 2 * Theme.margin - 16px;
-        horizontal-alignment: center;
-        wrap: word-wrap;
-        text: root.hint;
-        font-size: 12px;
-        color: Theme.label-2;
     }
 
     // The handle: tap it, or swipe up from it, to put the panel away.
@@ -1437,6 +1422,170 @@ component ControlsScreen inherits Rectangle {
     }
 }
 
+// The keyboard, for a network's password. Fingers are followed in Rust: a key
+// is typed when the finger is lifted from it, and until then the finger can
+// move to another, since each is narrower than a fingertip. The key under the
+// finger is shown large above it.
+component KeyboardScreen inherits Rectangle {
+    in property <string> title;
+    in property <bool> title-rtl;
+    in property <string> text;
+    in property <string> hint;
+    in property <[KeyData]> keys;
+    in property <int> pressed;
+    in property <int> focus-index;
+    callback back();
+    background: Theme.bg;
+
+    Text {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: Theme.nav-text-w;
+        height: Theme.nav-h;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.title;
+        font-size: 17px;
+        font-weight: 600;
+        color: Theme.label;
+    }
+
+    BackChevron {
+        x: Theme.margin;
+        y: (Theme.nav-h - self.height) / 2;
+    }
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 60px;
+        height: Theme.nav-h + 8px;
+        clicked => {
+            root.back();
+        }
+    }
+
+    // What has been typed. It is shown as it is: on keys this small nobody
+    // types a password right without seeing it. A long one shows its end.
+    Rectangle {
+        x: Theme.margin;
+        y: Theme.nav-h + 4px;
+        width: parent.width - 2 * Theme.margin;
+        height: 38px;
+        border-radius: 11px;
+        background: Theme.bg-elevated;
+        clip: true;
+
+        typed := Text {
+            property <length> room: parent.width - 24px;
+            x: min(12px, 12px + self.room - self.preferred-width);
+            width: self.preferred-width;
+            height: parent.height;
+            vertical-alignment: center;
+            text: root.text;
+            font-size: 16px;
+            color: Theme.label;
+        }
+
+        if root.text == "": Text {
+            x: 16px;
+            height: parent.height;
+            vertical-alignment: center;
+            text: "Password";
+            font-size: 16px;
+            color: Theme.label-3;
+        }
+
+        // Where the next character comes.
+        Rectangle {
+            x: typed.x + (root.text == "" ? 0px : typed.width + 1px);
+            y: 9px;
+            width: 2px;
+            height: parent.height - 18px;
+            background: Theme.accent;
+        }
+    }
+
+    Text {
+        x: Theme.margin;
+        y: Theme.nav-h + 46px;
+        width: parent.width - 2 * Theme.margin;
+        height: 24px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.hint;
+        font-size: 12px;
+        color: Theme.label-2;
+    }
+
+    for key[i] in root.keys: Rectangle {
+        property <bool> down: root.pressed == i;
+        property <bool> focused: root.focus-index == i;
+        x: key.x + 1.5px;
+        y: Theme.keys-y + key.row * Theme.key-step;
+        width: key.width - 3px;
+        height: Theme.key-step - 7px;
+        border-radius: 6px;
+        background: self.focused ? Theme.accent : self.down && key.kind > 0 ? #8e8e93 : key.kind == 2 && key.on ? Theme.accent : key.kind > 0 ? #3a3a3c : #636366;
+
+        if key.icon == 0: Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: key.label;
+            font-size: key.kind > 0 ? 14px : 18px;
+            color: parent.focused || (key.kind == 2 && key.on) ? Theme.on-accent : key.on ? Theme.label : Theme.label-3;
+        }
+
+        if key.icon > 0 && key.icon < 4: Path {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 18px;
+            height: 18px;
+            viewbox-width: 18;
+            viewbox-height: 18;
+            commands: key.icon == 3 ? "M 9 1.5 L 16 8.5 L 12.4 8.5 L 12.4 12.5 L 5.6 12.5 L 5.6 8.5 L 2 8.5 Z M 5.6 15 L 12.4 15 L 12.4 16.6 L 5.6 16.6 Z" : "M 9 2 L 16 9 L 12.4 9 L 12.4 15.5 L 5.6 15.5 L 5.6 9 L 2 9 Z";
+            fill: key.icon == 1 && !parent.focused ? transparent : parent.focused ? Theme.on-accent : Theme.label;
+            stroke: parent.focused ? Theme.on-accent : Theme.label;
+            stroke-width: 1.5px;
+        }
+
+        if key.icon == 4: Path {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 20px;
+            height: 16px;
+            viewbox-width: 20;
+            viewbox-height: 16;
+            commands: "M 7 2 L 18 2 L 18 14 L 7 14 L 1.5 8 Z M 9.5 5.2 L 15 10.8 M 15 5.2 L 9.5 10.8";
+            stroke: parent.focused ? Theme.on-accent : Theme.label;
+            stroke-width: 1.5px;
+        }
+    }
+
+    // The character under the finger, where the finger does not hide it.
+    for key[i] in root.keys: Rectangle {
+        visible: root.pressed == i && key.kind == 0;
+        x: clamp(key.x + key.width / 2 - self.width / 2, 2px, root.width - self.width - 2px);
+        y: Theme.keys-y + key.row * Theme.key-step - self.height - 4px;
+        width: 42px;
+        height: 48px;
+        border-radius: 11px;
+        background: #8e8e93;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: key.label;
+            font-size: 30px;
+            color: Theme.label;
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     width: Theme.screen-w;
     height: 320px;
@@ -1449,12 +1598,12 @@ export component AppWindow inherits Window {
     in property <int> battery: 100;
     in property <bool> screen-on: true;
 
-    // Which screen: 0 = list, 1 = Now Playing, 2 = the pull-down panel
+    // Which screen: 0 = list, 1 = Now Playing, 2 = the pull-down panel,
+    // 3 = the keyboard
     in property <int> screen: 0;
 
     // The pull-down panel and Bluetooth
     in property <int> bt-power;
-    in property <string> bt-hint;
     // Pictures made in Rust: the glass the panel lies on, and the glow
     // behind Now Playing. Empty while nothing needs them.
     in property <image> panel-glass;
@@ -1462,6 +1611,15 @@ export component AppWindow inherits Window {
     in property <image> now-glow;
     // For the status bar: 0 off, 1 on, 2 connected.
     in property <int> bt-status;
+
+    // The keyboard, and what it is typing
+    in property <string> key-title;
+    in property <bool> key-title-rtl;
+    in property <string> key-text;
+    in property <string> key-hint;
+    in property <[KeyData]> keys;
+    in property <int> key-pressed: -1;
+    in property <int> key-focus: -1;
 
     // Two list screens, of which one is shown while the other keeps the page
     // it last had. Laying out a page's text is most of the work of drawing it
@@ -1488,13 +1646,9 @@ export component AppWindow inherits Window {
     in property <length> list-b-row-height: 44px;
     in-out property <length> list-b-viewport-y;
 
-    // The panel's rows
-    in property <int> panel-pinned;
-    in property <[RowData]> panel-rows;
-    in property <int> panel-row-count;
+    // The panel
     in property <int> panel-focus: -1;
-    in property <length> panel-row-height: 44px;
-    in-out property <length> panel-viewport-y;
+    in property <int> wifi-power;
 
     // Player
     in property <bool> has-track;
@@ -1679,21 +1833,32 @@ export component AppWindow inherits Window {
         power: root.bt-power;
         playing: root.playing;
         loaded: root.has-track;
-        mode: root.play-mode;
+        wifi: root.wifi-power;
         volume: root.volume;
-        hint: root.bt-hint;
         brightness: root.brightness;
         glass: root.panel-glass;
-        rows: root.panel-rows;
-        row-count: root.panel-row-count;
-        pinned: root.panel-pinned;
         focus-index: root.panel-focus;
-        row-height: root.panel-row-height;
-        viewport-y <=> root.panel-viewport-y;
         row-tapped(i) => {
             root.row-tapped(i);
         }
         close => {
+            root.back();
+        }
+    }
+
+    if root.screen == 3: KeyboardScreen {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        title: root.key-title;
+        title-rtl: root.key-title-rtl;
+        text: root.key-text;
+        hint: root.key-hint;
+        keys: root.keys;
+        pressed: root.key-pressed;
+        focus-index: root.key-focus;
+        back => {
             root.back();
         }
     }

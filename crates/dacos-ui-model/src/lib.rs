@@ -13,6 +13,8 @@
 //! * [`bluetooth`]: the radio and its devices, and a
 //!   [`bluetooth::FakeBluetooth`] that finds invented ones.
 //! * [`clock`]: the time, the time zones, and a [`clock::FakeClock`].
+//! * [`wifi`]: the networks in reach, and a [`wifi::FakeWifi`].
+//! * [`keyboard`]: the keys on the screen a password is typed with.
 //! * [`covers`]: album covers, asked for and collected when ready.
 //! * [`nav`]: the drill-down stack. [`nav::App`] takes commands and says which
 //!   transition the renderer should run.
@@ -22,15 +24,19 @@ pub mod catalog;
 pub mod clock;
 pub mod covers;
 pub mod input;
+pub mod keyboard;
 pub mod nav;
 pub mod order;
 pub mod player;
+pub mod wifi;
 
 pub use bluetooth::{Bluetooth, FakeBluetooth, NoBluetooth};
 pub use catalog::Catalog;
 pub use clock::{Clock, FakeClock};
 pub use covers::{Cover, Covers};
 pub use input::{Button, Command, Context, Press, PressDetector};
+pub use keyboard::{Key, Keyboard, Layer};
 pub use nav::{App, Effect, ListPage, Page, Row, Switch, Tone};
 pub use order::{Order, PlayMode};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};
+pub use wifi::{FakeWifi, Wifi};

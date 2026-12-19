@@ -1,4 +1,4 @@
-//! The tall bars and the round buttons on the pull-down panel: a drag takes a
+//! The bars and the round buttons on the pull-down panel: a drag takes a
 //! bar along, and is never taken for pulling the panel up. One test function, because Slint's platform can be installed once per process.
 //!
 //! To accept new images after an intended change:
@@ -9,7 +9,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::Path;
 
 use dacos_ui::{HEIGHT, TRANSITION_MS, Touch, Ui, WIDTH, rgb565_to_rgb888};
-use dacos_ui_model::{App, Button, FakeBluetooth, FakePlayer, Page, PlayMode, Press, catalog};
+use dacos_ui_model::{App, Button, FakeBluetooth, FakePlayer, Page, Press, catalog};
 
 fn settle(ui: &mut Ui) {
     ui.advance(TRANSITION_MS as u32 + 50);
@@ -53,9 +53,9 @@ fn check(ui: &Ui, name: &str, failures: &mut Vec<String>) {
     }
 }
 
-/// Across the middle of each bar.
-const BRIGHT: f32 = 163.0;
-const VOLUME: f32 = 213.0;
+/// Down the middle of each bar.
+const BRIGHT: f32 = 178.0;
+const VOLUME: f32 = 214.0;
 
 #[test]
 fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
@@ -77,9 +77,9 @@ fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
         assert!(panel_down(ui));
     };
     // The same place on Home is no bar.
-    touch(&mut ui, Touch::Down, BRIGHT, 120.0);
-    touch(&mut ui, Touch::Move, BRIGHT, 80.0);
-    touch(&mut ui, Touch::Up, BRIGHT, 80.0);
+    touch(&mut ui, Touch::Down, 160.0, BRIGHT);
+    touch(&mut ui, Touch::Move, 200.0, BRIGHT);
+    touch(&mut ui, Touch::Up, 200.0, BRIGHT);
     for _ in 0..200 {
         ui.advance(16);
     }
@@ -90,50 +90,59 @@ fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
     check(&ui, "panel_nothing_loaded", &mut failures);
 
     // A bar does not jump to the finger, but goes as far as the finger
-    // goes: 86 pixels are the whole of it. Resting on it does nothing.
-    for x in [BRIGHT, VOLUME] {
-        touch(&mut ui, Touch::Down, x, 40.0);
-        touch(&mut ui, Touch::Move, x, 38.0);
-        touch(&mut ui, Touch::Up, x, 38.0);
+    // goes: 192 pixels are the whole of it. Resting on it does nothing.
+    for y in [BRIGHT, VOLUME] {
+        touch(&mut ui, Touch::Down, 220.0, y);
+        touch(&mut ui, Touch::Move, 222.0, y);
+        touch(&mut ui, Touch::Up, 222.0, y);
     }
     assert_eq!((ui.app().brightness(), volume(&ui)), (60, quiet));
-    touch(&mut ui, Touch::Down, BRIGHT, 100.0);
-    assert!(touch(&mut ui, Touch::Move, BRIGHT, 78.5));
+    touch(&mut ui, Touch::Down, 120.0, BRIGHT);
+    assert!(touch(&mut ui, Touch::Move, 168.0, BRIGHT));
     assert_eq!(ui.app().brightness(), 85);
     // Once it has hold it keeps it, wherever the finger strays, and does
-    // not pull the panel up.
-    touch(&mut ui, Touch::Move, VOLUME, 121.5);
+    // not pull the panel up, nor go back.
+    touch(&mut ui, Touch::Move, 72.0, VOLUME);
     assert_eq!(ui.app().brightness(), 35);
     assert!(!ui.advance(16), "a finger at rest draws nothing");
-    touch(&mut ui, Touch::Move, BRIGHT, 2.0);
+    touch(&mut ui, Touch::Move, 236.0, 2.0);
     assert_eq!(ui.app().brightness(), 100);
-    touch(&mut ui, Touch::Up, BRIGHT, 2.0);
+    touch(&mut ui, Touch::Up, 236.0, 2.0);
     assert!(panel_down(&ui));
     assert_eq!(volume(&ui), quiet, "the other bar is left alone");
-    touch(&mut ui, Touch::Down, BRIGHT, 40.0);
-    touch(&mut ui, Touch::Move, BRIGHT, 150.0);
-    touch(&mut ui, Touch::Up, BRIGHT, 150.0);
+    touch(&mut ui, Touch::Down, 220.0, BRIGHT);
+    touch(&mut ui, Touch::Move, 20.0, BRIGHT);
+    touch(&mut ui, Touch::Up, 20.0, BRIGHT);
     assert_eq!(ui.app().brightness(), 0);
 
     // The volume in the same way. The bar in the status bar's place does
     // not come up for it: there is one here.
-    touch(&mut ui, Touch::Down, VOLUME, 100.0);
-    touch(&mut ui, Touch::Move, VOLUME, 78.5);
+    touch(&mut ui, Touch::Down, 120.0, VOLUME);
+    touch(&mut ui, Touch::Move, 168.0, VOLUME);
     assert_eq!(volume(&ui), quiet + 25);
-    touch(&mut ui, Touch::Move, VOLUME, 290.0);
+    touch(&mut ui, Touch::Move, 4.0, VOLUME);
     assert_eq!(volume(&ui), 0);
-    touch(&mut ui, Touch::Move, VOLUME, 57.0);
-    touch(&mut ui, Touch::Up, VOLUME, 57.0);
+    touch(&mut ui, Touch::Move, 216.0, VOLUME);
+    touch(&mut ui, Touch::Up, 216.0, VOLUME);
     assert_eq!(volume(&ui), quiet + 50);
     assert!(!ui.volume_bar_showing());
     check(&ui, "panel_brightness_0", &mut failures);
+    // Straight up from a bar is the way out, as from anywhere else.
+    touch(&mut ui, Touch::Down, 190.0, VOLUME);
+    touch(&mut ui, Touch::Move, 191.0, VOLUME - 30.0);
+    touch(&mut ui, Touch::Move, 192.0, VOLUME - 90.0);
+    touch(&mut ui, Touch::Up, 192.0, VOLUME - 90.0);
+    settle(&mut ui);
+    assert!(!panel_down(&ui));
+    assert_eq!((ui.app().brightness(), volume(&ui)), (0, quiet + 50));
+    pull(&mut ui);
     // The keys move it too.
     ui.button(Button::VolumeUp, Press::Short);
     ui.advance(16);
     assert_eq!(volume(&ui), quiet + 51);
     assert!(!ui.volume_bar_showing());
 
-    // The round buttons: the play mode, and Settings. Play has nothing to
+    // The round buttons: Wi-Fi, which this player does not have, and Settings. Play has nothing to
     // play yet.
     let tap = |ui: &mut Ui, x: f32, y: f32| {
         touch(ui, Touch::Down, x, y);
@@ -143,7 +152,7 @@ fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
     tap(&mut ui, 98.0, 64.0);
     assert!(!ui.app().player_state().playing);
     tap(&mut ui, 42.0, 120.0);
-    assert_eq!(ui.app().player_state().mode, PlayMode::Shuffle);
+    assert!(panel_down(&ui));
     tap(&mut ui, 98.0, 120.0);
     assert!(matches!(ui.app().page(), Page::List(list) if list.title == "Settings"));
     ui.button(Button::Play, Press::Long);
@@ -168,9 +177,9 @@ fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
     }
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     pull(&mut ui);
-    touch(&mut ui, Touch::Down, BRIGHT, 150.0);
-    touch(&mut ui, Touch::Move, BRIGHT, 80.0);
-    touch(&mut ui, Touch::Up, BRIGHT, 80.0);
+    touch(&mut ui, Touch::Down, 60.0, BRIGHT);
+    touch(&mut ui, Touch::Move, 214.0, BRIGHT);
+    touch(&mut ui, Touch::Up, 214.0, BRIGHT);
     assert!(ui.app().player_state().playing);
     check(&ui, "panel_playing", &mut failures);
     tap(&mut ui, 98.0, 64.0);
