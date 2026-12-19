@@ -7,6 +7,7 @@
 use crate::bluetooth::{self, Bluetooth, Link, NoBluetooth, Power};
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
 use crate::input::{Command, Context};
+use crate::order::PlayMode;
 use crate::player::{PlayedFrom, Player, PlayerState};
 
 /// One row of a list.
@@ -318,6 +319,10 @@ impl App {
             Command::NextTrack => return self.changed(|p| p.next()),
             Command::PreviousTrack => return self.changed(|p| p.previous()),
             Command::Seek(seconds) => return self.changed(|p| p.seek_by(i32::from(seconds))),
+            Command::NextMode => {
+                let mode = self.player.state().mode.after();
+                return self.changed(|p| p.set_mode(mode));
+            }
             Command::ToggleScreen => {
                 self.screen_on = !self.screen_on;
                 return Effect::Changed;
@@ -403,6 +408,11 @@ impl App {
                 let queue = self.catalog.queue_of(&tracks);
                 self.queue_mix = list.mix;
                 let from = list.from;
+                if state.mode == PlayMode::LoopOne {
+                    // That was for the song that was on, and nobody who
+                    // chooses another expects to hear only that one.
+                    self.player.set_mode(PlayMode::InOrder);
+                }
                 self.player.play_queue(queue, start, from);
                 self.open_now_playing()
             }
@@ -423,8 +433,16 @@ impl App {
     /// The albums of the next track in the queue and of the one before, with
     /// their colours: what a skip would show.
     pub fn neighbours(&self) -> [Option<(AlbumId, Tint)>; 2] {
-        let at = self.player.state().queue_index;
-        [at.checked_add(1), at.checked_sub(1)].map(|at| {
+        let state = self.player.state();
+        let (at, last) = (state.queue_index, state.queue_len.saturating_sub(1));
+        let round = matches!(state.mode, PlayMode::Loop | PlayMode::LoopOne);
+        let next = if round && at >= last { 0 } else { at + 1 };
+        let before = if round && at == 0 {
+            Some(last)
+        } else {
+            at.checked_sub(1)
+        };
+        [Some(next), before].map(|at| {
             let track = self.catalog.track(self.player.queued(at?)?)?;
             let album = self.catalog.album(track.album)?;
             Some((album.id, album.tint))
@@ -1152,6 +1170,33 @@ mod tests {
         assert_eq!(app.activate(9_999), Effect::None);
         app.handle(Command::Back);
         assert_eq!(list(&app).focus, albums);
+    }
+
+    #[test]
+    fn loop_one_ends_when_another_song_is_chosen() {
+        let mut app = app();
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        let first = app.player_state().track;
+        let mut modes = Vec::new();
+        for _ in 0..3 {
+            assert_eq!(app.handle(Command::NextMode), Effect::Changed);
+            modes.push(app.player_state().mode);
+        }
+        assert_eq!(
+            modes,
+            [PlayMode::Shuffle, PlayMode::Loop, PlayMode::LoopOne]
+        );
+        assert_eq!(app.player_state().track, first, "it plays on");
+        // The same song again is the song it was for.
+        app.back();
+        app.handle(Command::Select);
+        assert_eq!(app.player_state().mode, PlayMode::LoopOne);
+        app.back();
+        app.handle(Command::Down);
+        app.handle(Command::Select);
+        assert_ne!(app.player_state().track, first);
+        assert_eq!(app.player_state().mode, PlayMode::InOrder);
     }
 
     #[test]

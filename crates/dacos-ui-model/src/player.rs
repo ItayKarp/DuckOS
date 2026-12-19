@@ -1,6 +1,7 @@
 //! Playback state as the interface sees it.
 
 use crate::catalog::TrackId;
+use crate::order::{Order, PlayMode};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlayerState {
@@ -10,9 +11,10 @@ pub struct PlayerState {
     pub playing: bool,
     /// 0..=100.
     pub volume: u8,
-    /// Position in the queue, and its length.
+    /// How far down the order of playing it is, and how long that is.
     pub queue_index: usize,
     pub queue_len: usize,
+    pub mode: PlayMode,
 }
 
 /// What the interface needs from the audio engine. On the device this talks
@@ -32,8 +34,8 @@ pub enum PlayedFrom {
 
 pub trait Player {
     fn state(&self) -> PlayerState;
-    /// The track at `index` in the queue, if there is one and the player
-    /// knows.
+    /// The track at `index` in the order of playing, if there is one and
+    /// the player knows.
     fn queued(&self, _index: usize) -> Option<TrackId> {
         None
     }
@@ -49,6 +51,9 @@ pub trait Player {
     fn previous(&mut self);
     fn seek_by(&mut self, seconds: i32);
     fn volume_by(&mut self, steps: i8);
+    /// Changes what comes after the track that is on, which plays on. It
+    /// holds for the queues after this one too.
+    fn set_mode(&mut self, _mode: PlayMode) {}
     /// Lets time pass. The real player ignores this; the fake one advances.
     fn tick(&mut self, elapsed_ms: u32);
 }
@@ -59,7 +64,7 @@ pub trait Player {
 pub struct FakePlayer {
     /// (track, duration in ms)
     queue: Vec<(TrackId, u32)>,
-    index: usize,
+    order: Order,
     position_ms: u32,
     playing: bool,
     volume: u8,
@@ -69,7 +74,7 @@ impl Default for FakePlayer {
     fn default() -> Self {
         FakePlayer {
             queue: Vec::new(),
-            index: 0,
+            order: Order::new(1),
             position_ms: 0,
             playing: false,
             volume: 40,
@@ -90,7 +95,7 @@ const VOLUME_STEP: i16 = 1;
 impl FakePlayer {
     /// At rest after the end of the queue.
     fn ended(&self) -> bool {
-        let last = self.queue.get(self.index);
+        let last = self.queue.get(self.order.index());
         !self.playing && last.is_some_and(|&(_, length)| self.position_ms >= length)
     }
 
@@ -102,24 +107,26 @@ impl FakePlayer {
 
 impl Player for FakePlayer {
     fn state(&self) -> PlayerState {
-        let current = self.queue.get(self.index);
+        let current = self.queue.get(self.order.index());
         PlayerState {
             track: current.map(|&(id, _)| id),
             position_ms: self.position_ms,
             duration_ms: current.map_or(0, |&(_, d)| d),
             playing: self.playing,
             volume: self.volume,
-            queue_index: self.index,
+            queue_index: self.order.at(),
             queue_len: self.queue.len(),
+            mode: self.order.mode(),
         }
     }
 
     fn queued(&self, index: usize) -> Option<TrackId> {
-        self.queue.get(index).map(|&(track, _)| track)
+        let &place = self.order.places().get(index)?;
+        self.queue.get(place).map(|&(track, _)| track)
     }
 
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, _from: PlayedFrom) {
-        self.index = start.min(tracks.len().saturating_sub(1));
+        self.order.begin(tracks.len(), start);
         self.queue = tracks;
         self.position_ms = 0;
         self.playing = !self.queue.is_empty();
@@ -134,8 +141,7 @@ impl Player for FakePlayer {
     }
 
     fn next(&mut self) {
-        if self.index + 1 < self.queue.len() {
-            self.index += 1;
+        if self.order.skip() {
             self.position_ms = 0;
         } else {
             // End of the queue: stop on the last track.
@@ -147,16 +153,16 @@ impl Player for FakePlayer {
     fn previous(&mut self) {
         if self.ended() {
             self.play_again();
-        } else if self.position_ms > RESTART_AFTER_MS || self.index == 0 {
-            self.position_ms = 0;
         } else {
-            self.index -= 1;
+            if self.position_ms <= RESTART_AFTER_MS {
+                self.order.back();
+            }
             self.position_ms = 0;
         }
     }
 
     fn seek_by(&mut self, seconds: i32) {
-        let duration = self.queue.get(self.index).map_or(0, |&(_, d)| d);
+        let duration = self.queue.get(self.order.index()).map_or(0, |&(_, d)| d);
         let target = i64::from(self.position_ms) + i64::from(seconds) * 1000;
         self.position_ms = target.clamp(0, i64::from(duration)) as u32;
     }
@@ -166,20 +172,28 @@ impl Player for FakePlayer {
         self.volume = v.clamp(0, 100) as u8;
     }
 
+    fn set_mode(&mut self, mode: PlayMode) {
+        self.order.set_mode(mode);
+    }
+
     fn tick(&mut self, elapsed_ms: u32) {
         if !self.playing {
             return;
         }
         let mut left = elapsed_ms;
         while left > 0 && self.playing {
-            let duration = self.queue[self.index].1;
+            let duration = self.queue[self.order.index()].1;
             let remaining = duration.saturating_sub(self.position_ms);
             if left < remaining {
                 self.position_ms += left;
                 left = 0;
             } else {
                 left -= remaining;
-                self.next();
+                if self.order.mode() == PlayMode::LoopOne && duration > 0 {
+                    self.position_ms = 0;
+                } else {
+                    self.next();
+                }
             }
         }
     }
@@ -232,6 +246,32 @@ mod tests {
             p.tick(1_000);
             assert_eq!(p.state().position_ms, 1_000);
         }
+    }
+
+    #[test]
+    fn what_comes_next_follows_the_mode() {
+        let mut p = player();
+        p.set_mode(PlayMode::Loop);
+        p.tick(36_000);
+        let s = p.state();
+        assert_eq!((s.track, s.position_ms), (Some(1), 1_000), "round again");
+
+        p.set_mode(PlayMode::LoopOne);
+        p.tick(25_000);
+        let s = p.state();
+        assert_eq!((s.track, s.position_ms), (Some(1), 6_000));
+        p.next();
+        assert_eq!(p.state().track, Some(2));
+
+        // Shuffle keeps the track that is on, and what `queued` says is next
+        // is what comes next.
+        p.set_mode(PlayMode::Shuffle);
+        let s = p.state();
+        assert_eq!((s.track, s.queue_index, s.queue_len), (Some(2), 0, 3));
+        let next = p.queued(1);
+        p.next();
+        assert_eq!(p.state().track, next);
+        assert_ne!(next, Some(2));
     }
 
     #[test]

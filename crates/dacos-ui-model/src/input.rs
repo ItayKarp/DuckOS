@@ -48,6 +48,8 @@ pub enum Command {
     Seek(i8),
     VolumeUp,
     VolumeDown,
+    /// In order, shuffle, loop, loop one, and round again. No key has it.
+    NextMode,
     /// Turn the screen off and lock touch, or back on. Buttons stay live.
     ToggleScreen,
 }

@@ -64,7 +64,10 @@ export global Theme {
     // text to fit before handing it over (see `fit` in lib.rs).
     out property <length> screen-w: 240px;
     out property <length> mini-text-x: self.margin + self.thumb + 10px;
-    out property <length> mini-text-w: self.screen-w - self.mini-text-x - 48px;
+    // The play mode's block on the mini player, and the play button.
+    out property <length> mini-mode-w: 38px;
+    out property <length> mini-mode-x: self.screen-w - 50px - self.mini-mode-w - 2px;
+    out property <length> mini-text-w: self.mini-mode-x - self.mini-text-x - 6px;
     out property <length> page-text-w: self.screen-w - 2 * self.margin;
     out property <length> nav-text-w: self.screen-w - 88px;
 
@@ -84,6 +87,14 @@ export global Theme {
     out property <length> now-block: 54px;
     out property <length> now-block-gap: 8px;
     out property <length> now-block-radius: 17px;
+    // The play mode's block, at the end of the song's two lines: as wide as
+    // the skip block it stands over.
+    out property <length> now-mode-y: 167px;
+    out property <length> now-mode-h: 38px;
+    out property <length> now-mode-radius: 13px;
+    out property <length> now-text-w: self.page-text-w - self.now-block - self.now-block-gap;
+    // Between the end of a name that scrolls and its beginning again.
+    out property <length> scroll-gap: 36px;
     // The progress bar, with room for a time on either side of it.
     out property <length> now-time-w: 40px;
     out property <length> now-bar-w: self.screen-w - 2 * self.margin - 2 * self.now-time-w;
@@ -237,6 +248,59 @@ component PreviousIcon inherits Path {
     viewbox-height: 24;
     commands: "M 20 6.4 Q 20 3.6 17.6 5.1 L 9.2 10.4 Q 7 12 9.2 13.6 L 17.6 18.9 Q 20 20.4 20 17.6 Z M 6 6 Q 6 4.6 4.7 4.6 Q 3.4 4.6 3.4 6 L 3.4 18 Q 3.4 19.4 4.7 19.4 Q 6 19.4 6 18 Z";
     fill: ink;
+}
+
+// What comes after the song: 0 down the list, 1 shuffled, 2 the list over
+// and over, 3 this song over and over.
+component ModeIcon inherits Path {
+    in property <int> mode;
+    in property <color> ink: Theme.label;
+    width: 22px;
+    height: 22px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: root.mode == 1 ? "M 2.5 7 L 5.5 7 C 11 7 11 17 16.5 17 L 21 17 M 2.5 17 L 5.5 17 C 11 17 11 7 16.5 7 L 21 7 M 18 3.8 L 21.2 7 L 18 10.2 M 18 13.8 L 21.2 17 L 18 20.2"
+        : root.mode == 2 ? "M 3 11 L 3 9 Q 3 5.5 6.5 5.5 L 20.5 5.5 M 17.7 2.6 L 20.7 5.5 L 17.7 8.4 M 21 13 L 21 15 Q 21 18.5 17.5 18.5 L 3.5 18.5 M 6.3 15.6 L 3.3 18.5 L 6.3 21.4"
+        : root.mode == 3 ? "M 3 11 L 3 9 Q 3 5.5 6.5 5.5 L 20.5 5.5 M 17.7 2.6 L 20.7 5.5 L 17.7 8.4 M 21 13 L 21 15 Q 21 18.5 17.5 18.5 L 3.5 18.5 M 6.3 15.6 L 3.3 18.5 L 6.3 21.4 M 10.4 10.6 L 12.5 9.4 L 12.5 15"
+        : "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 14 18";
+    stroke: ink;
+    stroke-width: 2px;
+}
+
+// One line of text. One that is too long for its box scrolls through it: it
+// goes out at one end and comes in again at the other, `gap` behind itself.
+// How far it has got is Rust's to say (`sync_scroll` in lib.rs).
+component ScrollText inherits Rectangle {
+    in property <string> text;
+    in property <bool> rtl;
+    in property <length> font-size;
+    in property <int> font-weight;
+    // From the text's beginning to its next beginning; 0 if it fits.
+    in property <length> run;
+    in property <length> shift;
+    clip: true;
+    if root.run == 0: Text {
+        width: parent.width;
+        height: parent.height;
+        vertical-alignment: center;
+        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        color: Theme.label;
+        overflow: elide;
+    }
+    for copy in root.run == 0 ? 0 : 2: Text {
+        x: root.rtl ? parent.width - self.width + root.shift - copy * root.run : copy * root.run - root.shift;
+        width: root.run - Theme.scroll-gap;
+        height: parent.height;
+        vertical-alignment: center;
+        horizontal-alignment: root.rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        color: Theme.label;
+    }
 }
 
 component SpeakerIcon inherits Path {
@@ -527,8 +591,12 @@ component MiniPlayer inherits Rectangle {
     in property <bool> has-cover;
     in property <image> cover;
     in property <bool> playing;
+    in property <int> mode;
+    in property <length> title-run;
+    in property <length> title-shift;
     callback open();
     callback toggle();
+    callback next-mode();
 
     height: Theme.mini-h;
     background: Theme.bg;
@@ -561,18 +629,17 @@ component MiniPlayer inherits Rectangle {
         picture: root.cover;
     }
 
-    Text {
+    ScrollText {
         x: Theme.mini-text-x;
         y: 8px;
         width: Theme.mini-text-w;
         height: 19px;
-        vertical-alignment: center;
         text: root.title;
-        horizontal-alignment: root.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        rtl: root.title-rtl;
         font-size: 15px;
         font-weight: 600;
-        color: Theme.label;
-        overflow: elide;
+        run: root.title-run;
+        shift: root.title-shift;
     }
 
     Text {
@@ -586,6 +653,41 @@ component MiniPlayer inherits Rectangle {
         font-size: 12px;
         color: Theme.label-2;
         overflow: elide;
+    }
+
+    // The play mode: its own block, lit while it is anything but in order.
+    Rectangle {
+        x: Theme.mini-mode-x;
+        y: 7px;
+        width: Theme.mini-mode-w;
+        height: 36px;
+        border-radius: 11px;
+        background: root.mode > 0 ? root.tint.mix(#ffffff, 0.3) : transparent;
+        if root.mode == 0: Glass {
+            border-radius: 11px;
+            pressed: mode-area.pressed;
+            tint: root.tint.mix(#ffffff, 0.5);
+            strength: 1.3;
+        }
+        ModeIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 20px;
+            height: 20px;
+            mode: root.mode;
+            ink: root.mode > 0 ? #0b0b0f : Theme.label;
+        }
+    }
+
+    // It takes the bar's whole height, up to the play button.
+    mode-area := TouchArea {
+        x: Theme.mini-mode-x - 4px;
+        y: 0px;
+        width: Theme.mini-mode-w + 6px;
+        height: parent.height;
+        clicked => {
+            root.next-mode();
+        }
     }
 
     Rectangle {
@@ -796,10 +898,14 @@ component NowPlayingScreen inherits Rectangle {
     in property <string> elapsed;
     in property <string> remaining;
     in property <string> queue-text;
+    in property <int> mode;
+    in property <length> title-run;
+    in property <length> title-shift;
     callback back();
     callback toggle();
     callback next();
     callback previous();
+    callback next-mode();
 
     in property <image> glow;
     in property <bool> has-cover;
@@ -877,24 +983,23 @@ component NowPlayingScreen inherits Rectangle {
         source: root.cover;
     }
 
-    Text {
+    ScrollText {
         x: Theme.margin;
         y: 167px;
-        width: Theme.page-text-w;
+        width: Theme.now-text-w;
         height: 23px;
-        vertical-alignment: center;
         text: root.title;
-        horizontal-alignment: root.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        rtl: root.title-rtl;
         font-size: 18px;
         font-weight: 700;
-        color: Theme.label;
-        overflow: elide;
+        run: root.title-run;
+        shift: root.title-shift;
     }
 
     Text {
         x: Theme.margin;
         y: 189px;
-        width: Theme.page-text-w;
+        width: Theme.now-text-w;
         height: 17px;
         vertical-alignment: center;
         text: root.byline;
@@ -902,6 +1007,34 @@ component NowPlayingScreen inherits Rectangle {
         font-size: 13px;
         color: Theme.label-2;
         overflow: elide;
+    }
+
+    // The play mode. Its glass is part of the glow picture, like the skip
+    // blocks'; lit, it is solid, in the play block's colour.
+    Rectangle {
+        x: parent.width - Theme.margin - Theme.now-block;
+        y: Theme.now-mode-y;
+        width: Theme.now-block;
+        height: Theme.now-mode-h;
+        border-radius: Theme.now-mode-radius;
+        background: root.mode > 0 ? root.tint.mix(#ffffff, 0.3) : now-mode-area.pressed ? #ffffff30 : transparent;
+        ModeIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            mode: root.mode;
+            ink: root.mode > 0 ? #0b0b0f : Theme.label;
+        }
+    }
+
+    // From the side of the screen, and up over the corner beside the art.
+    now-mode-area := TouchArea {
+        x: parent.width - self.width;
+        y: Theme.now-mode-y - 14px;
+        width: Theme.margin + Theme.now-block + Theme.now-block-gap / 2;
+        height: Theme.now-mode-h + 14px + 6px;
+        clicked => {
+            root.next-mode();
+        }
     }
 
     // The time gone, the bar, and the time left, on one line.
@@ -1228,6 +1361,12 @@ export component AppWindow inherits Window {
     in property <string> track-artist;
     in property <string> now-title;
     in property <string> now-byline;
+    // How far each title has to go to come round, and how far it has got.
+    in property <length> track-title-run;
+    in property <length> now-title-run;
+    in property <length> title-shift;
+    // What comes after the song (see ModeIcon).
+    in property <int> play-mode;
     in property <bool> track-title-rtl;
     in property <bool> track-artist-rtl;
     in property <bool> now-byline-rtl;
@@ -1272,6 +1411,7 @@ export component AppWindow inherits Window {
     callback toggle();
     callback next();
     callback previous();
+    callback next-mode();
 
     if root.screen == 0: list := ListScreen {
         x: 0px;
@@ -1308,6 +1448,12 @@ export component AppWindow inherits Window {
         has-cover: root.mini-has-cover;
         cover: root.mini-cover;
         playing: root.playing;
+        mode: root.play-mode;
+        title-run: root.track-title-run;
+        title-shift: root.title-shift;
+        next-mode => {
+            root.next-mode();
+        }
         open => {
             root.open-now-playing();
         }
@@ -1334,6 +1480,12 @@ export component AppWindow inherits Window {
         elapsed: root.elapsed;
         remaining: root.remaining;
         queue-text: root.queue-text;
+        mode: root.play-mode;
+        title-run: root.now-title-run;
+        title-shift: root.title-shift;
+        next-mode => {
+            root.next-mode();
+        }
         back => {
             root.back();
         }

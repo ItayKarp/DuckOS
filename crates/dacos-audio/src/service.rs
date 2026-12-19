@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
+use dacos_ui_model::{Order, PlayMode};
+
 use crate::decode::Decoder;
 use crate::engine::{End, Output};
 use crate::volume::Volume;
@@ -50,6 +52,8 @@ pub enum Request {
     /// Back to the start of the track, or to the one before it. After the
     /// end of the queue: play the track it rests on again.
     Previous,
+    /// Changes what comes after the track that is on, which plays on.
+    Mode(PlayMode),
     /// This many steps louder (or, negative, quieter).
     Volume(i8),
     Quit,
@@ -70,6 +74,8 @@ pub struct Played {
     /// playing, heard for longer, so this can be more than its length.
     pub played_ms: u32,
     pub length_ms: u32,
+    /// Shuffle was on when it started.
+    pub shuffled: bool,
     pub end: End,
 }
 
@@ -79,7 +85,12 @@ pub struct Status {
     /// skipped to shows here at once, however long it takes to start.
     pub loaded: bool,
     pub playing: bool,
+    /// The track's place in the queue as it was given.
     pub index: usize,
+    /// How far down the order of playing that is, and the whole order:
+    /// places in the queue.
+    pub at: usize,
+    pub order: Arc<[usize]>,
     pub queue_len: usize,
     pub position_ms: u32,
     /// 0 until the track has been opened.
@@ -200,6 +211,13 @@ impl Drop for Service {
     }
 }
 
+/// Another order of shuffling each time DACOS runs.
+fn seed() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(1, |since| since.as_nanos() as u64)
+}
+
 struct Worker {
     inbox: Receiver<Request>,
     /// Taken from the inbox while looking for more of the one before it.
@@ -213,9 +231,11 @@ struct Worker {
     level_at: Instant,
     output: Option<Box<dyn Output>>,
     queue: Vec<PathBuf>,
-    index: usize,
+    order: Order,
+    /// Files in a row that could not be played, or not for long.
+    broken: u32,
     decoder: Option<Decoder>,
-    /// The track at `index` is to be opened, once nothing else is waiting:
+    /// The track the order is at is to be opened, once nothing else is waiting:
     /// of several skips in a row only the last one's track is.
     to_open: bool,
     paused: bool,
@@ -251,7 +271,8 @@ impl Worker {
             level_at: Instant::now(),
             output: None,
             queue: Vec::new(),
-            index: 0,
+            order: Order::new(seed()),
+            broken: 0,
             decoder: None,
             to_open: false,
             paused: false,
@@ -293,7 +314,9 @@ impl Worker {
             shared.status = Status {
                 loaded: self.loaded(),
                 playing: self.loaded() && !self.paused,
-                index: self.index,
+                index: self.order.index(),
+                at: self.order.at(),
+                order: self.order.places().clone(),
                 queue_len: self.queue.len(),
                 position_ms: self.position_ms(),
                 length_ms: self.length_ms,
@@ -322,9 +345,8 @@ impl Worker {
         }
     }
 
-    /// Makes the track at `index` the one to play next.
-    fn go_to(&mut self, index: usize) {
-        self.index = index;
+    /// The track the order is at is the one to play now, from its start.
+    fn begin(&mut self) {
         self.decoder = None;
         self.to_open = true;
         self.paused = false;
@@ -337,7 +359,7 @@ impl Worker {
     /// leaving it: it stays one playing, with what was heard so far kept.
     fn restart(&mut self) {
         let heard = self.heard_ms();
-        self.go_to(self.index);
+        self.begin();
         self.heard_before_ms = heard;
     }
 
@@ -346,7 +368,8 @@ impl Worker {
     fn play_again(&mut self) {
         if !self.queue.is_empty() {
             self.error = None;
-            self.go_to(self.index);
+            self.broken = 0;
+            self.begin();
         }
     }
 
@@ -364,30 +387,33 @@ impl Worker {
         }
     }
 
-    /// Goes on to the track after this one, if there is one.
-    fn go_on(&mut self) {
-        if self.index + 1 < self.queue.len() {
-            self.go_to(self.index + 1);
-        }
+    /// Goes on past a file that could not be played. False at the end of the
+    /// queue, or after enough of them in a row: a queue that loops would
+    /// otherwise go round its broken files for ever.
+    fn pass_over(&mut self) -> bool {
+        self.broken += 1;
+        let this = self.order.index();
+        self.broken < PASSED_OVER && self.order.skip() && self.order.index() != this
     }
 
-    /// Notes that the track at `self.index` could not be played at all.
+    /// Notes that the track the order is at could not be played at all.
     fn failed(&mut self, path: PathBuf, why: String) {
         self.error = Some(why.clone());
         if let Ok(mut shared) = self.shared.lock() {
             shared.played.push(Played {
                 play: self.plays,
-                index: self.index,
+                index: self.order.index(),
                 path,
                 started: self.started,
                 played_ms: 0,
                 length_ms: 0,
+                shuffled: self.order.mode() == PlayMode::Shuffle,
                 end: End::Failed(why),
             });
         }
     }
 
-    /// Loads the track at `self.index`, or the next one that can be played.
+    /// Loads the track the order is at, or the next one that can be played.
     /// Leaves nothing loaded if none can.
     ///
     /// A file that cannot be read is passed over, a few in a row at most.
@@ -399,23 +425,19 @@ impl Worker {
         self.to_open = false;
         // Started again with Previous, it is still the one it was.
         let mut again = self.shared.lock().is_ok_and(|s| s.current.is_some());
-        let mut passed_over = 0;
-        while self.index < self.queue.len() {
+        while let Some(path) = self.queue.get(self.order.index()).cloned() {
             if !again {
                 self.started = SystemTime::now();
             }
-            let path = self.queue[self.index].clone();
             let decoder = match Decoder::open(&path) {
                 Ok(decoder) => decoder,
                 Err(why) => {
                     self.failed(path, why);
                     self.give_up_on(&mut again);
-                    passed_over += 1;
-                    if passed_over == PASSED_OVER || self.index + 1 == self.queue.len() {
-                        return;
+                    if self.pass_over() {
+                        continue;
                     }
-                    self.index += 1;
-                    continue;
+                    return;
                 }
             };
             let format = decoder.format();
@@ -442,11 +464,12 @@ impl Worker {
             if !again && let Ok(mut shared) = self.shared.lock() {
                 shared.current = Some(Played {
                     play: self.plays,
-                    index: self.index,
+                    index: self.order.index(),
                     path,
                     started: self.started,
                     played_ms: 0,
                     length_ms: self.length_ms,
+                    shuffled: self.order.mode() == PlayMode::Shuffle,
                     end: End::Stopped,
                 });
             }
@@ -487,9 +510,10 @@ impl Worker {
                 self.queue = queue;
                 self.error = None;
                 self.plays += 1;
-                self.index = start.min(self.queue.len().saturating_sub(1));
+                self.broken = 0;
+                self.order.begin(self.queue.len(), start);
                 if !self.queue.is_empty() {
-                    self.go_to(self.index);
+                    self.begin();
                 }
             }
             Request::Toggle => {
@@ -513,22 +537,26 @@ impl Worker {
                 if self.loaded() {
                     self.silence();
                     self.close(End::Skipped);
-                    self.go_on();
+                    self.broken = 0;
+                    if self.order.skip() {
+                        self.begin();
+                    }
                 }
             }
             Request::Previous => {
                 if self.loaded() {
                     self.silence();
-                    if self.position_ms() > RESTART_AFTER_MS || self.index == 0 {
+                    if self.position_ms() > RESTART_AFTER_MS || !self.order.back() {
                         self.restart();
                     } else {
                         self.close(End::Skipped);
-                        self.go_to(self.index - 1);
+                        self.begin();
                     }
                 } else {
                     self.play_again();
                 }
             }
+            Request::Mode(mode) => self.order.set_mode(mode),
             Request::Volume(steps) => {
                 let mut changed = false;
                 for _ in 0..steps.unsigned_abs() {
@@ -647,12 +675,15 @@ impl Worker {
                 Ok(Some(frames)) => self.frames += frames,
                 Ok(None) => {
                     // The end of the track: on to the next, or stop.
-                    let last = self.index + 1 >= self.queue.len();
-                    if last {
+                    self.broken = 0;
+                    let goes_on = self.order.go_on();
+                    if !goes_on {
                         let _ = output.finish();
                     }
                     self.close(End::Finished);
-                    self.go_on();
+                    if goes_on {
+                        self.begin();
+                    }
                 }
                 Err((outputs, why)) => {
                     self.error = Some(why.clone());
@@ -661,7 +692,12 @@ impl Worker {
                     // stops being taken (headphones gone) is not the
                     // file's fault: playing stops there.
                     if !outputs {
-                        self.go_on();
+                        if self.position_ms() > RESTART_AFTER_MS {
+                            self.broken = 0;
+                        }
+                        if self.pass_over() {
+                            self.begin();
+                        }
                     }
                 }
             }

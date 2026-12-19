@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dacos_audio::{Request, Service, Volume};
@@ -24,7 +25,7 @@ use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, Today, build, cat
 use dacos_events::Event;
 use dacos_library::{LibIndex, ScanOptions, scan};
 use dacos_ui_model::catalog::TrackId;
-use dacos_ui_model::{PlayedFrom, Player, PlayerState};
+use dacos_ui_model::{PlayMode, PlayedFrom, Player, PlayerState};
 
 use crate::playlog::{self, About, PlayLog};
 
@@ -64,6 +65,10 @@ pub struct RealPlayer {
     rounds: VecDeque<Round>,
     log: Option<PlayLog>,
     utc_offset_s: i32,
+    /// The order of playing the audio thread last told of: places in `sent`.
+    order: Arc<[usize]>,
+    /// Where the mode is remembered.
+    mode_file: Option<PathBuf>,
 }
 
 /// One queue as it was sent to the audio thread.
@@ -86,6 +91,11 @@ struct Round {
 const ROUNDS_KEPT: usize = 4;
 
 impl RealPlayer {
+    /// The order of playing is not the queue's.
+    fn shuffled(&self) -> bool {
+        self.state.mode == PlayMode::Shuffle
+    }
+
     pub fn new(service: Service, paths: HashMap<TrackId, PathBuf>) -> RealPlayer {
         let status = service.status();
         RealPlayer {
@@ -102,7 +112,21 @@ impl RealPlayer {
             rounds: VecDeque::new(),
             log: None,
             utc_offset_s: 0,
+            order: Arc::default(),
+            mode_file: None,
         }
+    }
+
+    /// Takes up the mode kept in `file`, and keeps every change of it there.
+    /// Loop One is not taken up: it was for a song that is no longer on.
+    pub fn remembering_mode(mut self, file: PathBuf) -> RealPlayer {
+        let kept = std::fs::read_to_string(&file).ok();
+        let kept = kept.and_then(|name| PlayMode::named(&name));
+        if let Some(mode) = kept.filter(|&mode| mode != PlayMode::LoopOne) {
+            self.set_mode(mode);
+        }
+        self.mode_file = Some(file);
+        self
     }
 
     /// Writes every play to `log` from here on.
@@ -186,8 +210,12 @@ impl RealPlayer {
             .unwrap_or(self.state.queue_index);
         let (track, length_ms) = self.queue[at];
         self.state.track = Some(track);
-        self.state.queue_index = at;
-        self.state.queue_len = self.queue.len();
+        self.order = status.order.clone();
+        (self.state.queue_index, self.state.queue_len) = if self.shuffled() {
+            (status.at, self.sent.len())
+        } else {
+            (at, self.queue.len())
+        };
         self.state.playing = status.playing;
         self.state.duration_ms = if status.length_ms > 0 {
             status.length_ms
@@ -211,20 +239,29 @@ impl Player for RealPlayer {
     }
 
     fn queued(&self, index: usize) -> Option<TrackId> {
-        self.queue.get(index).map(|&(track, _)| track)
+        let place = if self.shuffled() {
+            *self.sent.get(*self.order.get(index)?)?
+        } else {
+            index
+        };
+        self.queue.get(place).map(|&(track, _)| track)
     }
 
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
         // Only what has a file goes to the audio thread; the interface's
         // queue keeps every entry, so positions are translated.
         let mut paths = Vec::new();
-        self.sent.clear();
+        let mut sent = Vec::new();
         for (at, (track, _)) in tracks.iter().enumerate() {
             if let Some(path) = self.paths.get(track) {
                 paths.push(path.clone());
-                self.sent.push(at);
+                sent.push(at);
             }
         }
+        if paths.is_empty() {
+            return;
+        }
+        self.sent = sent;
         // Start at the one asked for, or the first after it that has a file.
         let start_sent = self
             .sent
@@ -232,13 +269,16 @@ impl Player for RealPlayer {
             .position(|&at| at >= start)
             .unwrap_or(self.sent.len().saturating_sub(1));
         self.queue = tracks;
-        if paths.is_empty() {
-            return;
-        }
         let at = self.sent[start_sent];
         self.state.track = Some(self.queue[at].0);
-        self.state.queue_index = at;
-        self.state.queue_len = self.queue.len();
+        // Shuffled, what comes after it is not known until the audio thread
+        // has said.
+        self.order = Arc::default();
+        (self.state.queue_index, self.state.queue_len) = if self.shuffled() {
+            (0, self.sent.len())
+        } else {
+            (at, self.queue.len())
+        };
         self.state.position_ms = 0;
         self.state.duration_ms = self.queue[at].1;
         self.state.playing = true;
@@ -278,6 +318,17 @@ impl Player for RealPlayer {
 
     fn volume_by(&mut self, steps: i8) {
         self.service.send(Request::Volume(steps));
+    }
+
+    fn set_mode(&mut self, mode: PlayMode) {
+        self.state.mode = mode;
+        self.service.send(Request::Mode(mode));
+        if let Some(file) = &self.mode_file
+            && let Err(why) = std::fs::write(file, mode.name())
+        {
+            println!("  the play mode cannot be kept ({why})");
+            self.mode_file = None;
+        }
     }
 
     fn tick(&mut self, _elapsed_ms: u32) {
@@ -541,7 +592,6 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     use dacos_ui::Ui;
     use dacos_ui_model::App;
 
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     // So that a log from the player says which DACOS wrote it.
@@ -606,6 +656,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             if let Some(log) = log {
                 player = player.logging_to(log, offset);
             }
+            player = player.remembering_mode(data_folder(options).join("play-mode"));
             let covers = Sources::new(&shown, &index, &options.music);
             let mut app = App::new(shown, Box::new(player));
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
@@ -829,6 +880,60 @@ mod tests {
             assert_eq!(state.track, Some(10));
             assert!(state.position_ms < 2_000);
         }
+    }
+
+    #[test]
+    fn the_mode_decides_what_comes_next_and_is_remembered() {
+        let data = folder("run-mode");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("play-mode");
+        // Track 99 has no file and is in the list all the same.
+        let tracks: Vec<_> = [0, 1, 99, 2, 3, 4].iter().map(|&t| (t, 30_000)).collect();
+        let player = || {
+            let paths = (0..5).map(|t| (t, wav(&format!("mode-{t}.wav"), 30)));
+            let service = Service::spawn(
+                || Ok(Box::new(Quiet) as Box<dyn Output>),
+                Volume::new(20, 40),
+            );
+            RealPlayer::new(service, paths.collect()).remembering_mode(file.clone())
+        };
+        let mut first = player();
+        assert_eq!(first.state().mode, PlayMode::InOrder);
+        first.play_queue(tracks.clone(), 5, PlayedFrom::Library);
+        until(&mut first, "the last song", |s| s.position_ms > 0);
+        first.set_mode(PlayMode::Loop);
+        first.next();
+        until(&mut first, "the first song", |s| {
+            s.track == Some(0) && s.queue_index == 0 && s.queue_len == 6
+        });
+        first.set_mode(PlayMode::Shuffle);
+        drop(first);
+
+        let mut second = player();
+        assert_eq!(second.state().mode, PlayMode::Shuffle, "as it was left");
+        second.play_queue(tracks, 3, PlayedFrom::Library);
+        let mut heard = Vec::new();
+        for at in 0..5 {
+            let now = until(&mut second, "the next song", |s| {
+                s.queue_index == at && s.position_ms > 0
+            });
+            assert_eq!(now.queue_len, 5);
+            assert_eq!(now.track, second.queued(at));
+            heard.push(now.track.unwrap());
+            let next = second.queued(at + 1);
+            second.next();
+            if at < 4 {
+                let now = until(&mut second, "it", |s| s.queue_index == at + 1);
+                assert_eq!(now.track, next, "what it said would come");
+            }
+        }
+        assert_eq!(heard[0], 2, "the one chosen first");
+        heard.sort_unstable();
+        assert_eq!(heard, [0, 1, 2, 3, 4]);
+        second.set_mode(PlayMode::LoopOne);
+        drop(second);
+        assert_eq!(player().state().mode, PlayMode::InOrder);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     #[test]

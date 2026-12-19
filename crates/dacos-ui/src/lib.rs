@@ -27,7 +27,7 @@ use std::time::Duration;
 use dacos_ui_model::bluetooth::Power;
 use dacos_ui_model::catalog::{AlbumId, Tint, TrackId};
 use dacos_ui_model::covers::{Covers, Sides};
-use dacos_ui_model::{App, Button, Command, Effect, Page, Press, Switch, Tone, input};
+use dacos_ui_model::{App, Button, Command, Effect, Page, PlayMode, Press, Switch, Tone, input};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
@@ -134,6 +134,7 @@ enum Request {
     /// the way the finger went.
     SwipeNext,
     SwipePrevious,
+    NextMode,
 }
 
 /// How one screen gives way to the next.
@@ -178,6 +179,15 @@ struct Hold {
 /// Now Playing is shown without it. A cover kept on the card is there, and
 /// the screen made from it, in about half of this on the player.
 const HOLD_MS: u64 = 120;
+
+/// How long the play mode's name stands in the second line once the button
+/// has changed it.
+pub const MODE_NAME_MS: u64 = 1_500;
+
+/// A name too long for its place rests this long at its beginning, and then
+/// takes this long over each pixel until it has come round.
+pub const SCROLL_REST_MS: u64 = 2_500;
+pub const SCROLL_PIXEL_MS: u64 = 50;
 
 struct Transition {
     motion: Motion,
@@ -244,9 +254,17 @@ pub struct Ui {
     /// Cuts right-to-left text to fit its box; see `fit.rs`.
     fitter: fit::Fitter,
     /// The track whose texts the player's two screens were last given.
-    shown_track: Option<[String; 4]>,
+    shown_track: Option<[String; 5]>,
     /// The track the player was last seen on, and its place in the queue.
     shown_at: Option<(TrackId, usize)>,
+    /// How far the titles on the mini player and on Now Playing go to come
+    /// round, in pixels; 0 for one that fits.
+    title_runs: [f32; 2],
+    /// Since when the one on screen rests at its beginning, or has gone on
+    /// from there.
+    scroll_from: u64,
+    /// The second line gives the play mode's name until then.
+    mode_until: Option<u64>,
     /// A swipe is waiting for the track to change.
     skip_slide: Option<SkipSlide>,
     /// When the volume bar goes away again, on the interface's clock, while
@@ -272,6 +290,8 @@ struct Metrics {
     /// The width of a list row's text, by [has art][has chevron].
     row_text_w: [[f32; 2]; 2],
     mini_text_w: f32,
+    now_text_w: f32,
+    scroll_gap: f32,
     page_text_w: f32,
     nav_text_w: f32,
     tile_text_w: f32,
@@ -392,6 +412,7 @@ impl Ui {
         view.on_toggle(push(&requests, Request::Toggle));
         view.on_next(push(&requests, Request::Next));
         view.on_previous(push(&requests, Request::Previous));
+        view.on_next_mode(push(&requests, Request::NextMode));
         {
             let requests = requests.clone();
             view.on_row_tapped(move |row| {
@@ -413,6 +434,8 @@ impl Ui {
             row_text_w: [false, true]
                 .map(|art| [false, true].map(|chevron| theme.invoke_row_text_w(art, chevron))),
             mini_text_w: theme.get_mini_text_w(),
+            now_text_w: theme.get_now_text_w(),
+            scroll_gap: theme.get_scroll_gap(),
             page_text_w: theme.get_page_text_w(),
             nav_text_w: theme.get_nav_text_w(),
             tile_text_w: theme.get_tile_text_w(),
@@ -456,6 +479,9 @@ impl Ui {
             fitter: fit::Fitter::default(),
             shown_track: None,
             shown_at: None,
+            title_runs: [0.0; 2],
+            scroll_from: 0,
+            mode_until: None,
             skip_slide: None,
             volume_until: None,
             shown_volume: None,
@@ -563,7 +589,7 @@ impl Ui {
         let radii = (theme.get_thumb_radius(), theme.get_now_art_radius());
         let layout = art::Layout {
             art: art_place(&theme),
-            blocks: skip_blocks(&theme),
+            blocks: glass_blocks(&theme),
         };
         self.shelf = RefCell::new(art::Shelf::new(covers, radii.0, radii.1, layout));
         self.sync_window(true);
@@ -739,6 +765,10 @@ impl Ui {
                 Request::Previous | Request::SwipePrevious => {
                     self.app.handle(Command::PreviousTrack)
                 }
+                Request::NextMode => {
+                    self.mode_until = Some(self.clock_ms.get() + MODE_NAME_MS);
+                    self.app.handle(Command::NextMode)
+                }
             };
             self.apply(effect);
         }
@@ -858,6 +888,7 @@ impl Ui {
             self.sync_window(true);
         }
         self.sync_player();
+        self.sync_scroll();
         self.sync_volume();
         self.sync_bluetooth();
         if self.hold.is_some() {
@@ -1378,7 +1409,7 @@ impl Ui {
     fn stand_in(&self, tint: Tint) -> slint::Image {
         let theme = self.view.global::<Theme>();
         let mut ground = glass::glow(tint, art_place(&theme));
-        glass::lay(&skip_blocks(&theme), &mut ground);
+        glass::lay(&glass_blocks(&theme), &mut ground);
         glass::picture(&ground)
     }
 
@@ -1435,7 +1466,19 @@ impl Ui {
         };
         // This runs every frame; the texts are only worked out again when
         // they are different ones.
-        let texts = [&np.title, &np.artist, &np.album, &header];
+        let now = self.clock_ms.get();
+        if self.mode_until.is_some_and(|until| now >= until) {
+            self.mode_until = None;
+        }
+        self.view.set_play_mode(match state.mode {
+            PlayMode::InOrder => 0,
+            PlayMode::Shuffle => 1,
+            PlayMode::Loop => 2,
+            PlayMode::LoopOne => 3,
+        });
+        let mode = self.mode_until.map(|_| state.mode.name());
+        let said = mode.unwrap_or_default().to_string();
+        let texts = [&np.title, &np.artist, &np.album, &header, &said];
         let same = self
             .shown_track
             .as_ref()
@@ -1443,21 +1486,37 @@ impl Ui {
         if !same {
             let (mini, page, nav) = (
                 self.metrics.mini_text_w,
-                self.metrics.page_text_w,
+                self.metrics.now_text_w,
                 self.metrics.nav_text_w,
             );
-            let byline = format!("{} — {}", np.artist, np.album);
+            // For a moment after the mode was changed, its name.
+            let artist = mode.unwrap_or(&np.artist);
+            let byline =
+                mode.map_or_else(|| format!("{} — {}", np.artist, np.album), str::to_string);
+            if self.shown_track.as_ref().is_none_or(|s| s[0] != np.title) {
+                // A name that fits stands still, one that does not is given
+                // whole and scrolls.
+                self.title_runs = [(MINI_TITLE, mini), (NOW_TITLE, page)].map(|(style, room)| {
+                    let width = measure(&self.view, &np.title, style).ceil();
+                    if width > room {
+                        width + self.metrics.scroll_gap
+                    } else {
+                        0.0
+                    }
+                });
+                self.view.set_track_title_run(self.title_runs[0]);
+                self.view.set_now_title_run(self.title_runs[1]);
+                self.view.set_track_title(np.title.as_str().into());
+                self.view.set_now_title(np.title.as_str().into());
+                self.scroll_from = now;
+            }
             self.view
-                .set_track_title(self.fit(&np.title, MINI_TITLE, mini));
-            self.view
-                .set_track_artist(self.fit(&np.artist, MINI_ARTIST, mini));
-            self.view
-                .set_now_title(self.fit(&np.title, NOW_TITLE, page));
+                .set_track_artist(self.fit(artist, MINI_ARTIST, mini));
             self.view
                 .set_now_byline(self.fit(&byline, NOW_BYLINE, page));
             self.view.set_queue_text(self.fit(&header, NOW_HEADER, nav));
             self.view.set_track_title_rtl(fit::reads_rtl(&np.title));
-            self.view.set_track_artist_rtl(fit::reads_rtl(&np.artist));
+            self.view.set_track_artist_rtl(fit::reads_rtl(artist));
             self.view.set_now_byline_rtl(fit::reads_rtl(&byline));
             self.shown_track = Some(texts.map(String::clone));
         }
@@ -1473,6 +1532,33 @@ impl Ui {
         let left = state.duration_ms.saturating_sub(state.position_ms);
         self.view
             .set_remaining(format!("-{}", clock_text(left)).into());
+    }
+
+    /// Moves a name that is too long for its place on by a pixel when one is
+    /// due. Nothing is redrawn between two pixels, nor while it rests.
+    fn sync_scroll(&mut self) {
+        let now = self.clock_ms.get();
+        let on_now_playing = self.view.get_screen() == 1;
+        let run = self.title_runs[usize::from(on_now_playing)] as u64;
+        let moving = self.transition.is_some() || self.hold.is_some() || self.pull.is_some();
+        let seen = self.app.screen_on() && self.view.get_screen() != 2;
+        let gone = now - self.scroll_from;
+        let at_rest = gone < SCROLL_REST_MS;
+        let shift = if run == 0 || moving || !seen || (at_rest && !self.view.get_playing()) {
+            // It stays at its beginning, or begins again when all is still.
+            // Paused, it finishes its round first.
+            self.scroll_from = now;
+            0
+        } else {
+            let pixels = gone.saturating_sub(SCROLL_REST_MS) / SCROLL_PIXEL_MS;
+            if pixels >= run {
+                self.scroll_from = now;
+                0
+            } else {
+                pixels
+            }
+        };
+        self.view.set_title_shift(shift as f32);
     }
 
     /// Keeps the volume bar's level right, and takes the bar away when its
@@ -1621,18 +1707,30 @@ fn art_place(theme: &Theme) -> (i32, i32, i32) {
     )
 }
 
-/// The glass under Now Playing's two skip blocks. Whatever picture lies
-/// behind that screen has them painted in, so that they are free of colour
-/// bands (see [`glass::Card`]).
-fn skip_blocks(theme: &Theme) -> [glass::Card; 2] {
+/// Now Playing's blocks of glass: the two that skip and the play mode's.
+/// Whatever picture lies behind that screen has them painted in, so that they
+/// are free of colour bands (see [`glass::Card`]).
+fn glass_blocks(theme: &Theme) -> [glass::Card; 3] {
     let (left, size) = (theme.get_margin(), theme.get_now_block());
-    [left, WIDTH as f32 - left - size].map(|x| glass::Card {
+    let right = WIDTH as f32 - left - size;
+    let block = |x: f32, y: f32, height: f32, radius: f32| glass::Card {
         x: x as usize,
-        y: (theme.get_status_h() + theme.get_now_blocks_y()) as usize,
+        y: (theme.get_status_h() + y) as usize,
         width: size as usize,
-        height: size as usize,
-        radius: theme.get_now_block_radius() as usize,
-    })
+        height: height as usize,
+        radius: radius as usize,
+    };
+    let (y, radius) = (theme.get_now_blocks_y(), theme.get_now_block_radius());
+    [
+        block(left, y, size, radius),
+        block(right, y, size, radius),
+        block(
+            right,
+            theme.get_now_mode_y(),
+            theme.get_now_mode_h(),
+            theme.get_now_mode_radius(),
+        ),
+    ]
 }
 
 /// A switch, as the Slint side takes it; 0 is a row that is not one.

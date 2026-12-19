@@ -641,6 +641,76 @@ fn the_last_track_can_be_played_again_once_it_has_ended() {
     assert_eq!(seen.lock().unwrap().starts, 0);
 }
 
+#[test]
+fn loop_shuffle_and_loop_one_go_on_at_the_end() {
+    use dacos_ui_model::PlayMode;
+    let queue = vec![wav("m1.wav", 0.2), wav("m2.wav", 0.2), wav("m3.wav", 0.2)];
+    for mode in [PlayMode::Loop, PlayMode::Shuffle, PlayMode::LoopOne] {
+        let (service, seen) = service(1, Volume::new(10, 20));
+        service.send(Request::Mode(mode));
+        service.send(Request::Play {
+            queue: queue.clone(),
+            start: 1,
+        });
+        let mut played = Vec::new();
+        wait(&service, "seven plays", |_| {
+            played.extend(service.take_played());
+            played.len() >= 7
+        });
+        assert!(played.iter().all(|p| p.end == End::Finished));
+        assert!(
+            played
+                .iter()
+                .all(|p| p.shuffled == (mode == PlayMode::Shuffle))
+        );
+        let order: Vec<usize> = played.iter().take(6).map(|p| p.index).collect();
+        match mode {
+            PlayMode::Loop => assert_eq!(order, [1, 2, 0, 1, 2, 0]),
+            PlayMode::LoopOne => assert_eq!(order, [1; 6]),
+            _ => {
+                assert_eq!(order[0], 1);
+                for round in [&order[..3], &order[3..]] {
+                    let mut round = round.to_vec();
+                    round.sort_unstable();
+                    assert_eq!(round, [0, 1, 2]);
+                }
+            }
+        }
+        assert_eq!(seen.lock().unwrap().finishes, 0, "it never plays out");
+
+        // Back in order, it stops at the end of the list.
+        service.send(Request::Mode(PlayMode::InOrder));
+        let rests = wait(&service, "the end", |s| !s.loaded);
+        assert_eq!(rests.index, 2);
+    }
+}
+
+#[test]
+fn a_loop_of_files_that_cannot_be_played_ends() {
+    use dacos_ui_model::PlayMode;
+    let queue: Vec<PathBuf> = (0..2)
+        .map(|i| {
+            let path = wav(&format!("bad{i}.wav"), 0.1);
+            std::fs::write(&path, b"not music").unwrap();
+            path
+        })
+        .collect();
+    for mode in [PlayMode::Loop, PlayMode::Shuffle, PlayMode::LoopOne] {
+        let (service, _) = service(0, Volume::new(10, 20));
+        service.send(Request::Mode(mode));
+        service.send(Request::Play {
+            queue: queue.clone(),
+            start: 0,
+        });
+        wait(&service, "it to give up", |s| {
+            s.plays == 1 && !s.loaded && s.error.is_some()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let tries = service.take_played().len();
+        assert!((1..=5).contains(&tries), "{tries} tries");
+    }
+}
+
 /// Takes `starting` to start a track, as Bluetooth headphones that do not
 /// answer do, and then plays like [`Slow`].
 struct SlowToStart(Slow, Duration);

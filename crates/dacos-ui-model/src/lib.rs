@@ -9,6 +9,7 @@
 //!   collection for the simulator.
 //! * [`player`]: playback state, and a [`player::FakePlayer`] that advances a
 //!   clock instead of making sound.
+//! * [`order`]: shuffle and loop: what comes after a track.
 //! * [`bluetooth`]: the radio and its devices, and a
 //!   [`bluetooth::FakeBluetooth`] that finds invented ones.
 //! * [`covers`]: album covers, asked for and collected when ready.
@@ -20,6 +21,7 @@ pub mod catalog;
 pub mod covers;
 pub mod input;
 pub mod nav;
+pub mod order;
 pub mod player;
 
 pub use bluetooth::{Bluetooth, FakeBluetooth, NoBluetooth};
@@ -27,4 +29,5 @@ pub use catalog::Catalog;
 pub use covers::{Cover, Covers};
 pub use input::{Button, Command, Context, Press, PressDetector};
 pub use nav::{App, Effect, ListPage, Page, Row, Switch, Tone};
+pub use order::{Order, PlayMode};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};

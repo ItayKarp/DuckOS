@@ -57,6 +57,9 @@ pub fn event_for(played: &Played, about: &About) -> Event {
     let listened_s = (played.played_ms / 1000).min(u32::from(u16::MAX)) as u16;
     let duration_s = ((length_ms + 500) / 1000).min(u32::from(u16::MAX)) as u16;
     let (context, context_id) = match about.from {
+        // The whole library shuffled: what came up says nothing about what
+        // goes with what (docs/recommendation-engine.md).
+        PlayedFrom::Library if played.shuffled && !about.user_started => (Context::ShuffleAll, 0),
         PlayedFrom::Library => (Context::None, 0),
         PlayedFrom::Album => (Context::Album, 0),
         PlayedFrom::Mix(slot) => (Context::Mix, slot),
@@ -176,6 +179,7 @@ mod tests {
             started: UNIX_EPOCH + Duration::from_secs(u64::from(SATURDAY_NIGHT)),
             played_ms,
             length_ms,
+            shuffled: false,
             end,
         }
     }
@@ -188,6 +192,21 @@ mod tests {
             user_started,
             utc_offset_s: 0,
         }
+    }
+
+    #[test]
+    fn only_what_shuffle_brought_up_from_the_library_is_marked_as_shuffled() {
+        let mut play = played(200_000, 200_000, End::Finished);
+        let context = |play: &Played, from, chosen| event_for(play, &about(from, chosen)).context;
+        assert_eq!(context(&play, PlayedFrom::Library, false), Context::None);
+        play.shuffled = true;
+        assert_eq!(
+            context(&play, PlayedFrom::Library, false),
+            Context::ShuffleAll
+        );
+        assert_eq!(context(&play, PlayedFrom::Library, true), Context::None);
+        assert_eq!(context(&play, PlayedFrom::Album, false), Context::Album);
+        assert_eq!(context(&play, PlayedFrom::Mix(2), false), Context::Mix);
     }
 
     #[test]

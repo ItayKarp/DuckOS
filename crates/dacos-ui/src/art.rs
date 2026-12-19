@@ -44,7 +44,7 @@ pub(crate) struct Setting {
 pub(crate) struct Layout {
     /// The art's left, top and size.
     pub art: (i32, i32, i32),
-    pub blocks: [glass::Card; 2],
+    pub blocks: [glass::Card; 3],
 }
 
 /// A setting on its way. From one to the next is one step.
@@ -344,7 +344,7 @@ mod tests {
         };
         Layout {
             art: (54, 47, 132),
-            blocks: [card(12), card(174)],
+            blocks: [card(12), card(174), card(93)],
         }
     }
 
