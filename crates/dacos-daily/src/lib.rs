@@ -18,10 +18,12 @@
 //! * [`names`]: mix titles from genre tags, subtitles from the artists in the mix.
 //! * [`view`]: the catalogue the interface lists, built from the library index
 //!   and today's mixes, with a short reason for every pick.
+//! * [`covers`]: album covers from the card, made on a thread of their own.
 //! * [`demo`]: an invented library and an invented listener, so the simulator
 //!   can show real recommender output before any real data exists.
 //! * [`date`]: the little calendar arithmetic the above needs.
 
+pub mod covers;
 pub mod date;
 pub mod demo;
 pub mod job;
@@ -29,6 +31,7 @@ pub mod names;
 pub mod today;
 pub mod view;
 
+pub use covers::{CardCovers, Sources};
 pub use job::{Params, RefreshOptions, Refreshed, build, local_day, refresh};
 pub use today::{Cluster, Inputs, Past, SavedMix, SavedPick, Today, Why};
 pub use view::catalog;

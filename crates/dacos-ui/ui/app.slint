@@ -21,6 +21,9 @@ export struct RowData {
     chevron: bool,
     has-art: bool,
     art: color,
+    // The album's cover, over that colour, once it has been read.
+    has-cover: bool,
+    cover: image,
     playing: bool,
     // Said small at the right end ("Headphones"); empty for most rows.
     value: string,
@@ -72,6 +75,9 @@ export global Theme {
     out property <length> now-art: 132px;
     out property <length> now-art-x: (self.screen-w - self.now-art) / 2;
     out property <length> now-art-y: 27px;
+    out property <length> now-art-radius: 14px;
+    // The corners of the small covers.
+    out property <length> thumb-radius: 8px;
     // The controls: three blocks as wide together as the text above them.
     // The skip blocks are square.
     out property <length> now-blocks-y: 235px;
@@ -130,13 +136,24 @@ component Glass inherits Rectangle {
     }
 }
 
-// A cover until there is real art: the album's colour, lit from above.
+// An album's cover. Until the picture has been read, or if there is none,
+// the album's colour, lit from above. The picture comes with its round
+// corners and light rim in it (see `art.rs`).
 component Cover inherits Rectangle {
     in property <color> tint;
-    border-radius: 8px;
-    border-width: 1px;
-    border-color: #ffffff30;
-    background: @linear-gradient(160deg, root.tint.brighter(0.5) 0%, root.tint 45%, root.tint.darker(0.5) 100%);
+    in property <bool> has-picture;
+    in property <image> picture;
+    if !root.has-picture: Rectangle {
+        border-radius: Theme.thumb-radius;
+        border-width: 1px;
+        border-color: #ffffff30;
+        background: @linear-gradient(160deg, root.tint.brighter(0.5) 0%, root.tint 45%, root.tint.darker(0.5) 100%);
+    }
+    if root.has-picture: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.picture;
+    }
 }
 
 component Chevron inherits Path {
@@ -418,6 +435,8 @@ component ListRow inherits Rectangle {
         width: Theme.thumb;
         height: Theme.thumb;
         tint: data.art;
+        has-picture: data.has-cover;
+        picture: data.cover;
     }
 
     Text {
@@ -505,6 +524,8 @@ component MiniPlayer inherits Rectangle {
     in property <bool> title-rtl;
     in property <bool> artist-rtl;
     in property <color> tint;
+    in property <bool> has-cover;
+    in property <image> cover;
     in property <bool> playing;
     callback open();
     callback toggle();
@@ -536,6 +557,8 @@ component MiniPlayer inherits Rectangle {
         width: Theme.thumb;
         height: Theme.thumb;
         tint: root.tint;
+        has-picture: root.has-cover;
+        picture: root.cover;
     }
 
     Text {
@@ -779,6 +802,8 @@ component NowPlayingScreen inherits Rectangle {
     callback previous();
 
     in property <image> glow;
+    in property <bool> has-cover;
+    in property <image> cover;
 
     // A glow in the album's colour, where real artwork will put itself,
     // blurred and darkened. It lies under the status bar too.
@@ -817,12 +842,13 @@ component NowPlayingScreen inherits Rectangle {
         }
     }
 
-    Rectangle {
+    // The cover, or, until there is one, a plain sleeve in its place.
+    if !root.has-cover: Rectangle {
         x: Theme.now-art-x;
         y: Theme.now-art-y;
         width: Theme.now-art;
         height: Theme.now-art;
-        border-radius: 14px;
+        border-radius: Theme.now-art-radius;
         background: @linear-gradient(155deg, root.tint.brighter(0.35) 0%, root.tint.darker(0.5) 100%);
         clip: true;
         // A plain motif so the placeholder art reads as a record sleeve.
@@ -836,10 +862,19 @@ component NowPlayingScreen inherits Rectangle {
         }
         // The light on its edge.
         Rectangle {
-            border-radius: 14px;
+            border-radius: Theme.now-art-radius;
             border-width: 1px;
             border-color: #ffffff40;
         }
+    }
+
+    // It comes with its round corners and light rim in it.
+    if root.has-cover: Image {
+        x: Theme.now-art-x;
+        y: Theme.now-art-y;
+        width: Theme.now-art;
+        height: Theme.now-art;
+        source: root.cover;
     }
 
     Text {
@@ -1197,6 +1232,12 @@ export component AppWindow inherits Window {
     in property <bool> track-artist-rtl;
     in property <bool> now-byline-rtl;
     in property <color> track-tint;
+    // The playing album's cover: small for the mini player, and large for
+    // Now Playing.
+    in property <bool> mini-has-cover;
+    in property <image> mini-cover;
+    in property <bool> now-has-cover;
+    in property <image> now-cover;
     in property <length> progress-px;
     in property <string> elapsed;
     in property <string> remaining;
@@ -1264,6 +1305,8 @@ export component AppWindow inherits Window {
         title-rtl: root.track-title-rtl;
         artist-rtl: root.track-artist-rtl;
         tint: root.track-tint;
+        has-cover: root.mini-has-cover;
+        cover: root.mini-cover;
         playing: root.playing;
         open => {
             root.open-now-playing();
@@ -1284,6 +1327,8 @@ export component AppWindow inherits Window {
         byline-rtl: root.now-byline-rtl;
         tint: root.track-tint;
         glow: root.now-glow;
+        has-cover: root.now-has-cover;
+        cover: root.now-cover;
         playing: root.playing;
         progress-px: root.progress-px;
         elapsed: root.elapsed;

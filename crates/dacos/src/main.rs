@@ -9,6 +9,7 @@
 //! interface on the real panel, driven by a script and timed.
 
 mod bt;
+mod covers;
 mod fbdemo;
 mod fonttest;
 mod keys;
@@ -174,6 +175,28 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("covers") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (music, data) = match args.as_slice() {
+                ["--music", music] => (*music, std::path::Path::new(music).join(".dacos")),
+                ["--music", music, "--data", data] => (*music, data.into()),
+                _ => {
+                    eprintln!("usage: dacos covers --music <folder> [--data <folder>]");
+                    return ExitCode::from(64);
+                }
+            };
+            match covers::run(music.as_ref(), &data) {
+                Ok(text) => {
+                    print!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("dacos covers: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("run") => {
             let usage = || {
                 eprintln!(
@@ -333,6 +356,10 @@ fn main() -> ExitCode {
             );
             eprintln!(
                 "            --library <file>     keep the index here instead of scanning every time"
+            );
+            eprintln!(
+                "  {:<10}make the small album covers for --music <folder> now, timed",
+                "covers"
             );
             eprintln!(
                 "  {:<10}the player's Bluetooth (BlueZ): status; scan [--seconds <n>]; connect <address> [--seconds <n>]. The radio is left as found",

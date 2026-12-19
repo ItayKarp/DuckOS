@@ -19,6 +19,8 @@ pub struct Row {
     pub chevron: bool,
     /// Colour of the art thumbnail, if the row has one.
     pub tint: Option<Tint>,
+    /// The album whose cover the thumbnail is, if it is one's.
+    pub cover: Option<AlbumId>,
     /// The track this row plays, if any; lets the renderer mark the one playing.
     pub track: Option<TrackId>,
     /// Said at the row's right end, small: what a setting is set to, or a
@@ -29,6 +31,13 @@ pub struct Row {
     /// The row is a switch, and how it stands.
     pub switch: Option<Switch>,
     action: Action,
+}
+
+impl Row {
+    fn with_cover(mut self, album: AlbumId) -> Row {
+        self.cover = Some(album);
+        self
+    }
 }
 
 /// What a row's colours say about it.
@@ -179,6 +188,7 @@ pub struct NowPlaying {
     pub title: String,
     pub artist: String,
     pub album: String,
+    pub album_id: AlbumId,
     pub tint: Tint,
     /// Why this track is playing, when it came from a mix ("New to you").
     /// Empty otherwise.
@@ -280,6 +290,7 @@ impl App {
             title: track.title.clone(),
             artist: self.catalog.artist_name(track.artist).to_string(),
             album: album.title.clone(),
+            album_id: album.id,
             tint: album.tint,
             reason: self
                 .queue_mix
@@ -682,14 +693,19 @@ impl App {
             } else {
                 ""
             };
-            row(
+            let row = row(
                 &t.title,
                 subtitle,
                 false,
                 tint,
                 Some(t.id),
                 Action::PlayHere,
-            )
+            );
+            if with_artist {
+                row.with_cover(t.album)
+            } else {
+                row
+            }
         };
         let (title, rows): (String, Vec<Row>) = match target {
             Target::Artists => (
@@ -722,6 +738,7 @@ impl App {
                             None,
                             action,
                         )
+                        .with_cover(a.id)
                     })
                     .collect(),
             ),
@@ -742,6 +759,7 @@ impl App {
                             None,
                             action,
                         )
+                        .with_cover(a.id)
                     })
                     .collect(),
             ),
@@ -792,6 +810,7 @@ fn row(
         subtitle: subtitle.to_string(),
         chevron,
         tint,
+        cover: None,
         track,
         value: String::new(),
         tone: Tone::Normal,

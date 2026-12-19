@@ -9,3 +9,5 @@ publish.workspace = true
 dacos-events.workspace = true
 dacos-rec.workspace = true
 lofty = "0.26"
+jpeg-decoder = { version = "0.3", default-features = false }
+png = "0.18"

@@ -7,10 +7,12 @@
 //! * [`tags`]: reading one file's tags.
 //! * [`normalize`]: making two spellings of a name compare equal.
 //! * [`copies`]: recognising the same song stored twice.
+//! * [`art`]: album covers, scaled to the panel and kept.
 //!
 //! The Mac companion uses this today. The player will use the same code to
 //! index its microSD card.
 
+pub mod art;
 pub mod copies;
 pub mod libindex;
 pub mod normalize;

@@ -431,7 +431,7 @@ Today's mixes are reused until 04:00 tomorrow, or until the library or the event
 | Momentum scrolling with rubber-band overscroll | Slint's built-in flickable list | It scrolls by touch and follows the button focus, but has no iOS-style bounce. Moving the list into the compositor is the planned fix. |
 | Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
 | Swipe-back gesture | A swipe right goes back (also: down leaves Now Playing, up from the mini player opens it; on Now Playing itself left is the next track and right the previous one, so right does not go back there; the two tracks' screens then travel sideways together, `compositor::pan`, starting when the player reports the new track). Recognised in `dacos-ui` (`gesture.rs`) while the finger is down; the slide then plays by itself | Binding the slide to the finger, with release completing or cancelling by velocity, is still to do. It needs the screen underneath drawn before the swipe is committed. |
-| Blurred album-art background, real artwork | A soft glow in the album's placeholder colour, with the art's shadow painted into it (§10.10) | No image pipeline yet. |
+| Blurred album-art background, real artwork | Done for albums with a cover: blurred, darkened and dithered once per track. Without one, a soft glow in the album's placeholder colour, with the art's shadow painted into it (§10.10) | The cover is read and scaled on a thread of its own; the blur is made on the interface's. No cross-fade on a change of track. |
 | Lists of any length | Done in the renderer: 16 rows at a time (48 until 2026-12-19; every row held costs time on every frame, so fewer is faster), each keeping its own slot so that scrolling by a row rewrites one entry (measured: 0.3 ms per focus step on a 20,000-row list on the Mac, against 38 ms with every row instantiated) | The view model still builds every row of a page when it opens. Fine on the Mac; on the player the rows must be paged from the database. |
 | "Why this track?" as its own sheet | The reason replaces the queue position in Now Playing's header for tracks started from a mix | One line, about 24 characters. Enough for v0's reasons. |
 | Mini-player rising into a sheet | Now Playing rises from the bottom edge as a whole screen and falls away again, however it is opened or closed | The mini player does not grow into it; square corners; nothing dims behind; it does not follow the finger. |
@@ -488,7 +488,7 @@ The look is iOS's: surfaces that seem to be glass, over something soft. The play
 - **Frosted glass** (the pull-down panel): the screen is averaged down to 60 by 80 points, box-blurred three times (close to a Gaussian of 18 px), its colours deepened and darkened, and enlarged smoothly to the panel's size. About 25 times less work than blurring the screen itself.
 - **Dither:** every one of these pictures is worked out in 12 bits a colour and dithered (4 by 4) to the panel's 16 bits. Without it dark, slow gradients show as steps.
 - **Cards** (the tile and the device list) are painted into the same picture, with round corners, light from above and a bright rim. Drawn by the toolkit instead, a see-through gradient is rounded twice in 16 bits and shows as green and grey bands.
-- **The glow** behind Now Playing is made the same way from the album's colour, one colour sinking to near black, with the art's shadow in it. The glass of the two skip blocks is laid on it last (`glass::lay`), whatever the picture was made from. When there is real artwork, its own blurred picture takes this place.
+- **The glow** behind Now Playing is made the same way from the album's colour, one colour sinking to near black, with the art's shadow in it. The glass of the two skip blocks is laid on it last (`glass::lay`), whatever the picture was made from. An album with a cover has its own blurred picture there instead (`art.rs`).
 - **Slint gets each picture as an image** and draws text and icons on it, so only what changes is redrawn. They exist only while they are needed: about 0.6 MB while the panel is down, 0.2 MB while Now Playing is open.
 - **Everything else** (focus bar, pressed rows, mini player, covers) is drawn by Slint: an opaque or nearly opaque gradient from light to dark and a one-pixel rim.
 - **Rules:** lists stay on plain black, where glass would have nothing behind it. White text must stay readable on the glass over a fully white screen (a test holds its brightness down). Whole-number arithmetic only, so the player and the Mac draw the same pixels.
@@ -560,6 +560,27 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 - **Updates:** an unsigned `v1.upt` on the card, applied by the stock recovery OS. No A/B slots of our own; the stock recovery pair is the rescue slot. There is no verified boot and DACOS cannot add one without touching the bootloader.
 - **Boot time:** unmeasured. On the sibling R1 with a mainline kernel, userspace is reachable 7–11 s after reset.
 
+### 13.1 How the card is laid out
+
+```text
+Artists/
+  <album artist>/
+    <album>/
+      01 - <title>.flac       the only copy of the song
+      cover.jpg               the album's picture: a baseline JPEG
+.dacos/                       DACOS's own; hidden, and never holds music
+  library.tsv                 every song: its id, its tags, and where its file is
+  events.log                  what was played (the one file here that cannot be made again)
+  today.tsv                   today's mixes: lists of song ids
+  covers/                     small copies of the covers, made by DACOS
+```
+
+- **One song, one file.** A mix is a list of ids. An id leads through `library.tsv` to the one file, so a mix takes a few bytes, the same song can be in several, and a file that is renamed or moved keeps its id, its history and its place in the mixes. Nothing ever copies music into a folder for a mix or a playlist. Playlists, when they come (FR-LIB-7), are lists too.
+- **Folders follow the album artist,** not each song's artists, so an album with guests or by several artists stays in one piece.
+- **What is shown comes from the tags,** not from the names of files and folders. Music laid out in any other way works too; this is the layout to aim for. A picture in a folder that holds several albums is not used.
+- **Everything in `.dacos/` except `events.log` and the ids in `library.tsv` can be deleted** and is made again. Without `library.tsv` the songs get new ids, and the log no longer says what was played.
+- Names leave out the characters exFAT does not allow (`" * / : < > ? \ |`), with `-` in their place.
+
 ---
 
 ## 14. Workspace layout
@@ -602,7 +623,7 @@ DACOS/
 | Database + search | `rusqlite` (bundled SQLite, FTS5) | Text and browsing only. **Numeric recommender tables are flat files**, not SQLite rows |
 | UI | `slint` (software renderer) | Fallback: LVGL 9 via FFI |
 | Fonts outside Slint | `fontdue` | Glyph cache for non-Latin rows |
-| Images | `image` (decode) + our own scale / blur / dither | |
+| Images | `jpeg-decoder` and `png` + our own scale / blur / dither | `jpeg-decoder` decodes at a fraction of the size; `image` would hold a whole picture in memory |
 | Input | raw evdev (`evdev` crate or direct reads) | |
 | IPC / config encoding | `serde`, `postcard`, `toml` | |
 | Atomics | `portable-atomic` | No 64-bit atomics on MIPS32 |

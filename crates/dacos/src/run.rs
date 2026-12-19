@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dacos_audio::{Request, Service, Volume};
-use dacos_daily::{Params, RefreshOptions, Today, build, catalog, refresh};
+use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, Today, build, catalog, refresh};
 use dacos_events::Event;
 use dacos_library::{LibIndex, ScanOptions, scan};
 use dacos_ui_model::catalog::TrackId;
@@ -375,16 +375,21 @@ pub struct Start {
     pub utc_offset_s: i32,
 }
 
+/// The folder DACOS keeps its own files in.
+fn data_folder(options: &Options) -> PathBuf {
+    options
+        .data
+        .clone()
+        .unwrap_or_else(|| options.music.join(".dacos"))
+}
+
 /// Reads and brings up to date everything kept in the data folder.
 ///
 /// Nothing here stops the music: a folder that cannot be written (a card
 /// mounted read-only) or a log that cannot be read is said, and DACOS goes
 /// on without it.
 pub fn start(options: &Options, now: u32, utc_offset_s: i32) -> Result<Start, String> {
-    let data = options
-        .data
-        .clone()
-        .unwrap_or_else(|| options.music.join(".dacos"));
+    let data = data_folder(options);
     let library = options
         .library
         .clone()
@@ -573,6 +578,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             if let Some(log) = log {
                 player = player.logging_to(log, offset);
             }
+            let covers = Sources::new(&shown, &index, &options.music);
             let mut app = App::new(shown, Box::new(player));
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.
@@ -593,6 +599,17 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 Err(why) => println!("bluetooth not available: {why}"),
             }
             let mut ui = Ui::new(app).map_err(|e| format!("the interface did not start: {e:?}"))?;
+            ui.set_covers(Box::new(CardCovers::start(
+                covers,
+                ui.cover_sides(),
+                Some(data_folder(options).join("covers")),
+                // Behind the music and the screen: on Linux this is for the
+                // calling thread alone.
+                // SAFETY: plain numbers go in, and failing does no harm.
+                || unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+                },
+            )));
             ui.set_status("", battery_percent().unwrap_or(0));
             Ok::<Ui, String>(ui)
         })();

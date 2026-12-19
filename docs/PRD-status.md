@@ -5,9 +5,9 @@
 | **What this is** | The living record of what is built, what is not, and what is planned. The [PRD](PRD.md) says what DACOS should be; this file says where it actually stands. |
 | **Last updated** | 2026-12-19 |
 | **Version** | 0.1.0 <!-- x-release-please-version --> (the last release; what the numbers mean is in [versioning.md](versioning.md)) |
-| **Code state described** | commit `81bf165` on `main` (the commit rules in the README and AGENTS.md), plus the change this update is committed with (glass, a panel that follows the finger, and Now Playing's controls as blocks, on the Mac only; before it: versions and a release workflow, commit `0b059c3`, and its first run on GitHub; before it: a panel pulled down from the top edge, with Bluetooth on it against a stand-in radio; undated plays no longer change the day's mixes; a seven-minute run on the player in which a song played to its end; the film's strokes drawn thinner, on the Mac only; the panel's Bluetooth driven by the player's own BlueZ through a new crate, `dacos-bt`: power and a search tried on the player, no sound over it; a first try with the owner's AirPods from the panel, in which the stock sound helper crashed and BlueZ fell silent; the radio code made to survive that; then the same AirPods connected and held for 34 s from `dacos bt connect`, with the stock player running; from the panel they connected too, and BlueZ then fell silent again, which was traced to the vendor's BlueZ waiting on the frozen stock player; a run with a workaround for that, in which every track failed and the player restarted by itself, cause not known; playing made to stop at sound that will not start instead of failing the whole queue; a plain run after it, with no restart and no failed track; then a second run with the workaround in which the AirPods stayed connected from the panel for 57 s while songs played, with no restart; sound to a connected Bluetooth device, built and tested on the Mac against a stand-in for the player's BlueALSA, then tried on the player with a test tone: the player's BlueALSA took 5 s of sound for the owner's AirPods in 5.5 s, as AAC at 48 kHz, with their volume set from DACOS, and the owner heard it; then two minutes of `dacos run` in which songs chosen on the panel went to the AirPods' line for as long as it ran, with a stall at every skip; the first fix for that was tried in a second run and left the owner without sound after a swipe back until the headphones were connected again; skips now say nothing to the player's sound service, and a five-tone check on the player was heard through such a skip but not after a second's gap in the sound; silence is now sent wherever there is no music so that there is no gap, and with that the owner heard all five tones of the check and, in a third run from the interface, found that "skips and pauses work now, sound stays"; the battery's figure drawn inside the battery, on the Mac only; on Now Playing a swipe left is the next track and a swipe right the previous one, the screen sliding the way the finger went, on the Mac only; the devices moved off the panel to a Bluetooth page of their own, with behind it the devices the radio remembers, a page for each and a way to forget it; a three-minute run on the player in which the radio was switched on and the AirPods connected from the new page; then one Bluetooth page for Settings and the panel both, and the devices back on the panel for quick use, drawn by the same list as every page, which the owner then used on the player; a held volume key that speeds up much sooner, tried by the owner on the player) |
-| **Tests** | 400 passing, 2 ignored (timing runs), 0 failing |
-| **Runs on the player?** | **Yes, as one program, from the RAM disk (2026-12-19); nothing is installed.** `dacos run` scanned the owner's card on the player, built the mixes, showed them on the panel and played what the owner chose, by touch and by the buttons, for five minutes: 119 touches, 15 key presses, songs played through the DAC, a press answered on screen in 23 ms on average. It ran beside the stock player, which was paused. Since then, on the player: Hebrew titles, swipes, the volume bar, and plays written to the card (a song played to its end and was logged, 2026-12-19). Not there yet: album art, seeking, the backlight, smooth skipping over Bluetooth (2026-12-19: a test tone was heard by the owner in their AirPods, and in a two-minute run songs chosen on the panel went to the AirPods' line, with a stall at every skip in the first run and no sound after a swipe back in the second; since then silence fills every gap, and in a third run the owner found skips and pauses working with the sound kept, §2.11). The player runs stock firmware 1.1 with one start-up script renamed for ADB; all seven flash partitions are backed up. |
+| **Code state described** | commit `776bb97` on `main` (glass, a panel that follows the finger, and Now Playing's controls as blocks), plus the change this update is committed with (album covers, made and seen on the player; before it: versions and a release workflow, commit `0b059c3`, and its first run on GitHub; before it: a panel pulled down from the top edge, with Bluetooth on it against a stand-in radio; undated plays no longer change the day's mixes; a seven-minute run on the player in which a song played to its end; the film's strokes drawn thinner, on the Mac only; the panel's Bluetooth driven by the player's own BlueZ through a new crate, `dacos-bt`: power and a search tried on the player, no sound over it; a first try with the owner's AirPods from the panel, in which the stock sound helper crashed and BlueZ fell silent; the radio code made to survive that; then the same AirPods connected and held for 34 s from `dacos bt connect`, with the stock player running; from the panel they connected too, and BlueZ then fell silent again, which was traced to the vendor's BlueZ waiting on the frozen stock player; a run with a workaround for that, in which every track failed and the player restarted by itself, cause not known; playing made to stop at sound that will not start instead of failing the whole queue; a plain run after it, with no restart and no failed track; then a second run with the workaround in which the AirPods stayed connected from the panel for 57 s while songs played, with no restart; sound to a connected Bluetooth device, built and tested on the Mac against a stand-in for the player's BlueALSA, then tried on the player with a test tone: the player's BlueALSA took 5 s of sound for the owner's AirPods in 5.5 s, as AAC at 48 kHz, with their volume set from DACOS, and the owner heard it; then two minutes of `dacos run` in which songs chosen on the panel went to the AirPods' line for as long as it ran, with a stall at every skip; the first fix for that was tried in a second run and left the owner without sound after a swipe back until the headphones were connected again; skips now say nothing to the player's sound service, and a five-tone check on the player was heard through such a skip but not after a second's gap in the sound; silence is now sent wherever there is no music so that there is no gap, and with that the owner heard all five tones of the check and, in a third run from the interface, found that "skips and pauses work now, sound stays"; the battery's figure drawn inside the battery, on the Mac only; on Now Playing a swipe left is the next track and a swipe right the previous one, the screen sliding the way the finger went, on the Mac only; the devices moved off the panel to a Bluetooth page of their own, with behind it the devices the radio remembers, a page for each and a way to forget it; a three-minute run on the player in which the radio was switched on and the AirPods connected from the new page; then one Bluetooth page for Settings and the panel both, and the devices back on the panel for quick use, drawn by the same list as every page, which the owner then used on the player; a held volume key that speeds up much sooner, tried by the owner on the player) |
+| **Tests** | 417 passing, 2 ignored (timing runs), 0 failing |
+| **Runs on the player?** | **Yes, as one program, from the RAM disk (2026-12-19); nothing is installed.** `dacos run` scanned the owner's card on the player, built the mixes, showed them on the panel and played what the owner chose, by touch and by the buttons, for five minutes: 119 touches, 15 key presses, songs played through the DAC, a press answered on screen in 23 ms on average. It ran beside the stock player, which was paused. Since then, on the player: Hebrew titles, swipes, the volume bar, and plays written to the card (a song played to its end and was logged, 2026-12-19). Album covers too, the same day. Not there yet: seeking, the backlight, smooth skipping over Bluetooth (2026-12-19: a test tone was heard by the owner in their AirPods, and in a two-minute run songs chosen on the panel went to the AirPods' line, with a stall at every skip in the first run and no sound after a swipe back in the second; since then silence fills every gap, and in a third run the owner found skips and pauses working with the sound kept, §2.11). The player runs stock firmware 1.1 with one start-up script renamed for ADB; all seven flash partitions are backed up. |
 
 ---
 
@@ -45,7 +45,7 @@ This file is only useful if it is true. The rules:
 | Versions and releases | Working as far as the release pull request; no release made | What the three numbers mean for DACOS is in [versioning.md](versioning.md). release-please settings and a workflow are in the repository; `dacos version` prints the number and `dacos run` logs it. **On GitHub (2026-12-19): the workflow's first run, as the owner's release app, opened pull request 1, "chore(main): release 0.2.0"**, which writes 0.2.0 into `Cargo.toml`, all eleven crate entries of `Cargo.lock`, the manifest and this file's header, and starts `CHANGELOG.md`. **Not merged, so no tag and no release yet;** what a merge does has not been seen. |
 | Recommender v0 (tags + history) | Done on synthetic data | Scores, similarity from tags and from what is played together, album clustering, three-pool mixes. Never run on real listening. |
 | Daily job, mix names, saved mixes | Done on synthetic data | Builds the day's named mixes from a library index and an event log, keeps them until tomorrow, carries clusters and recent mixes forward. `dacos run` runs it at each start, with the listening log, and keeps the result on the card (tested on the Mac; run once on the player 2026-12-19, where the card's first `today.tsv` was written). Nothing schedules it at 04:00. |
-| Library scanner and index | Done; run once on real music | Stable ids across rescans, moves and missing files. First real run 2026-12-18: the owner's card, 199 files, every one read. A song stored twice is recognised and listed once. |
+| Library scanner and index | Done; run once on real music | Stable ids across rescans, moves and missing files. First real run 2026-12-18: the owner's card, 199 files, every one read. A song stored twice is recognised and listed once. Album covers since 2026-12-19. |
 | History import (4 sources) | Done on synthetic exports | Spotify, ListenBrainz, Last.fm, Music.app. Never run on a real export. |
 | Replay harness and report | Done on synthetic data | Compares mixes with four baselines; checks valuation; reports mix structure. |
 | UI screens and simulator | Partial | Home, lists, Now Playing, mini player, status bar, slide transitions. Shows the recommender's real mixes, over an invented library or your own, with the reason for each pick on Now Playing. Lists of any length. No Queue or Discover screen. |
@@ -117,8 +117,8 @@ This file is only useful if it is true. The rules:
 | | |
 |---|---|
 | **Status** | Done on generated files |
-| **Tests** | 22 unit, 9 scan tests |
-| **Size** | 1,965 lines; depends on `lofty` for tags |
+| **Tests** | 30 unit, 9 scan tests |
+| **Size** | 2,615 lines; depends on `lofty` for tags, `jpeg-decoder` and `png` for covers |
 
 **Built**
 - **Library index** (`libindex.rs`): a tab-separated file, one line per track: id, artist, album artist, album, title, disc, track, duration, year, genres, ISRC, MusicBrainz recording id, path, size, mtime, missing flag. A `next_id` line so ids are never reused. Written atomically. Converts to the recommender's library (two spellings of an artist or genre become one; missing tracks are hidden), and gives the genre names and each track's album identity (album artist + title) to whatever needs to show or name them.
@@ -128,7 +128,9 @@ This file is only useful if it is true. The rules:
 - **Genre families** (`libindex.rs`): a genre of several words belongs to the family named by its last word ("Vocal Jazz" to "Jazz", "Nu Metal" and "Progressive Metal" to "Metal") when that word is a genre of the library or ends another of its genres; "Music" never is. The recommender gets the family as a further tag, so related genres are partly alike instead of unrelated.
 - **Copies** (`copies.rs`): the same song stored twice (the same file in two folders, or one album track in two formats) is recognised: same artist, title, album, disc and track number, and either the same length to within two seconds or the same size to the byte. The copy with the lowest id whose file is present is kept and stands for the others. The recommender gets each song once, a play of either file counts for it, and the lists show it once. Both files keep their lines and ids in the index. The same song on another album, a cut of another length and a cover are kept apart.
 
+- **Covers** (`art.rs`, 2026-12-19): an album's picture is `cover`, `folder`, `front` or `album` (`.jpg`, `.jpeg`, `.png`) in its folder, or else the one inside a track; a folder that holds several albums lends its picture to none of them. Baseline and progressive JPEG and PNG are read, whatever the file is called. The middle square is scaled to the two sizes the screens use, dithered to RGB565, and kept in `.dacos/covers/`, one file an album, until the picture changes. Little memory is used: a JPEG is decoded at a fraction of its size, a PNG row by row, and a picture that would take over 8 MB to decode is refused (a progressive JPEG above about 1180 pixels square). `dacos-daily`'s `covers.rs` does this on a thread of its own, the last one asked for first, and deletes the kept covers of albums that are gone.
 
+**Evidence for covers:** eight unit tests in `art.rs`, three in `covers.rs`. **On the player 2026-12-19** (`dacos covers`, the owner's card): 62 of 62 albums have a cover; made the first time in 138 ms each (middle; slowest 275), read back in 3 ms (slowest 9); free memory fell by 3.5 MB at the most, to 14.4 MB. On a card with 256 KB clusters, such as this one, each takes 256 KB of it.
 
 **Evidence:** scan tests cover first scan, unchanged rescan, retagging, moving, missing and returning files, forgotten ids, untagged and broken files, duplicate recordings, empty and absent folders. Copies: six unit tests (two folders, two formats, different recordings kept apart, unknown lengths, a missing file, plays of a copy), two end-to-end tests in `dacos-daily`, and the owner's card (41 copies recognised, 100 picks, 100 distinct songs).
 
@@ -136,7 +138,6 @@ This file is only useful if it is true. The rules:
 - Run once on a real collection (2026-12-18): the card in the owner's player, read over USB. 199 files (105 FLAC, 94 MP3) in 7.5 s, none failed; artist, title, album and year on 100%, genre on 99%, ISRC and MusicBrainz id on none. One small collection tagged by one program, so other tagging habits are still untested.
 - Recognising the same song across albums (an album track and the same recording on a compilation or single still count as two).
 - Splitting an artist field that names several artists ("Stan Getz, João Gilberto" is its own artist).
-- Album art (embedded or folder), and scaling it to the panel.
 - A browsable database with search (SQLite was planned for the player).
 - Running on the player against the microSD.
 
@@ -173,7 +174,7 @@ This file is only useful if it is true. The rules:
 |---|---|
 | **Status** | Done for what the simulator shows |
 | **Tests** | 45 unit |
-| **Size** | 3,349 lines, no dependencies |
+| **Size** | 3,411 lines, no dependencies |
 
 **Built**
 - **Buttons** (`input.rs`): the six keys, the default mapping per context (list, Now Playing, screen off), and a press detector for short, long and repeat presses with the timing supplied by the caller.
@@ -194,8 +195,8 @@ This file is only useful if it is true. The rules:
 | | |
 |---|---|
 | **Status** | Partial |
-| **Tests** | 54 unit, 1 golden test with 35 images, 1 test of Now Playing's blocks, 1 Hebrew test with 1 image, 1 swipe test, 1 test of the skip slide with a player that answers late, 1 volume bar test, 1 back-area test, 1 panel test, 1 start-up film test with 7 images |
-| **Size** | 5,789 lines of Rust with tests, 1,357 lines of Slint; Slint 1.19 under its GPLv3 option |
+| **Tests** | 58 unit, 1 golden test with 35 images, 1 test of the covers with 4 images, 1 test of Now Playing's blocks, 1 Hebrew test with 1 image, 1 swipe test, 1 test of the skip slide with a player that answers late, 1 volume bar test, 1 back-area test, 1 panel test, 1 start-up film test with 7 images |
+| **Size** | 6,284 lines of Rust with tests, 1,402 lines of Slint; Slint 1.19 under its GPLv3 option |
 
 **Built**
 - Slint screens on the design scale: status bar (clock, play mark, battery with its figure inside), large-title Home, navigation bar with back chevron, list rows (one or two lines, art thumbnail, chevron, focus bar, pressed state, playing mark), mini player, Now Playing (art, title, artist and album, scrubber, times, transport).
@@ -230,7 +231,7 @@ This file is only useful if it is true. The rules:
 - Scrolling uses Slint's flickable: no iOS-style bounce.
 - Pressed state in lists appears about 100 ms after touch-down.
 - Swipes are recognised and acted on, but the screen does not follow the finger: the slide (or the sheet) plays by itself once the swipe has gone 40 pixels, and cannot be dragged back. The sheet has square corners and nothing dims behind it. No collapsing large title. Swiping left on a list does nothing. Skipping tracks by swipe on Now Playing slides the screens once the swipe is recognised and the track has changed; the slide does not follow the finger, cannot be dragged back, and there is no golden image of it. The keys and buttons change the track without a slide. The volume bar cannot be dragged. The panel does follow the finger (2026-12-19) but has only Bluetooth on it and cannot be opened with a button.
-- Album art is a coloured placeholder; Now Playing has a glow in its colour, not blurred art. The blur exists (`glass.rs`) and can take real art when there is some.
+- A cover for a mix on Home: it shows its slot's colour.
 - Icons are six simple shapes drawn in the Slint file, not an icon set.
 - Glyphs are rasterised at run time, not pre-rendered. The pre-rendered fallback does not build as things stand: Slint in that mode has no vector paths, and the six icons are paths.
 - Arabic and CJK are untested and have no font (none is in the owner's library).
@@ -242,7 +243,7 @@ This file is only useful if it is true. The rules:
 |---|---|
 | **Status** | Done |
 | **Tests** | 1 end-to-end test (the real mixes through the rendered screens, and a long list); 1 ignored timing run |
-| **Size** | 853 lines with tests; depends on `minifb`, `png`, `libc` |
+| **Size** | 872 lines with tests; depends on `minifb`, `png`, `libc` |
 
 A window showing the panel's exact pixels (`--scale true|1|2|4`); keyboard as the six buttons; mouse as touch; screenshots with S; local time in the status bar. A drag down from the top edge opens the pull-down panel, where Bluetooth is the stand-in radio with its invented devices (2026-12-19). It starts with the start-up film (§2.6) at its shortest, 2.9 s, during which keys and the mouse do nothing; `--no-boot` goes straight to Home (2026-12-19; run once to its end with `--exit-after-ms`, the window not looked at by anyone).
 
@@ -268,8 +269,8 @@ A window showing the panel's exact pixels (`--scale true|1|2|4`); keyboard as th
 | | |
 |---|---|
 | **Status** | The four applets are stubs; `selftest`, `fbdemo`, `play`, `run` and `fonttest` are done and have run on the player |
-| **Tests** | 24 unit |
-| **Size** | 4,534 lines; `libc` for the framebuffer and input calls and the local time zone |
+| **Tests** | 25 unit |
+| **Size** | 4,659 lines; `libc` for the framebuffer and input calls and the local time zone |
 
 Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). None is implemented.
 
@@ -314,8 +315,8 @@ Prints usage for the four planned applets (`audiod`, `shell`, `rec`, `init`). No
 | | |
 |---|---|
 | **Status** | Done on synthetic data |
-| **Tests** | 24 unit, 13 end-to-end |
-| **Size** | 3,012 lines with tests; depends only on the other DACOS crates |
+| **Tests** | 27 unit, 13 end-to-end |
+| **Size** | 3,280 lines with tests; depends only on the other DACOS crates |
 
 The part around the recommender that every host needs: the simulator and the companion use it now, and the player's `rec` applet will be a thin wrapper around it.
 
@@ -491,7 +492,7 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 |---|---|---|---|---|
 | FR-LIB-1 | Index the microSD; incremental rescans; stable ids | P0 | Partial | Scanner with stable ids and incremental rescans is done on the Mac and has read the owner's card over USB (199 files). Not run on the player. A song stored twice keeps both ids and is listed once. **On the player 2026-12-19:** the card was scanned by `dacos run` on the player itself: 199 files in 7.0 s, none unreadable. The index was kept on the RAM disk for the test, not on the card. **Kept on the card since 2026-12-19:** `dacos run` wrote the index to `.dacos/library.tsv` on the card (199 tracks); a second start there, which should open no file again, has not been run. |
 | FR-LIB-2 | Browse by artist, album, genre, folder; diacritics-blind prefix search | P0 | Partial | The UI browses artists, albums and songs of a real library index (or the invented one), with a compilation listed under each guest artist too. No genre or folder browsing, no search. Diacritics folding exists in `normalize`. |
-| FR-LIB-3 | Tags incl. MusicBrainz ids; art, pre-scaled | P0 | Partial | Tags, ISRC and MusicBrainz recording id are read. No album art at all. |
+| FR-LIB-3 | Tags incl. MusicBrainz ids; art, pre-scaled | P0 | Done, on the device | Tags, ISRC and MusicBrainz recording id are read. Covers from the folder or the track, scaled once to the panel's two sizes and kept on the card (§2.3, 2026-12-19). Made and timed on the player for all 62 albums of the owner's card. |
 | FR-LIB-4 | Favourites; hide a track or artist | P0 | Partial | The recommender obeys like and hide records. No UI action creates them. |
 | FR-LIB-5 | Non-Latin tags displayed correctly | P1 | Done, on the device, for the scripts in the owner's library | The library has Hebrew (66 of 199 tracks) and a little Cyrillic (2). Hebrew letters come from a font DACOS carries, are drawn right to left and right-aligned (the owner's choice), and a title too long for its row is cut at its end in reading order, also when it mixes Hebrew and Latin. **The owner looked at their own library on the player's panel on 2026-12-19: "Hebrew looks right."** The test picture on the player, which has no system fonts, is identical to the Mac's. Cyrillic is in the main font and is in that test picture; the owner has not looked at it on the panel. No font for Arabic or CJK: none is in the library, and a library that had them would show blanks. |
 | FR-LIB-6 | USB mass-storage transfer | P0 | Not started | Device work. |
@@ -507,7 +508,7 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 | FR-UI-4 | Drill-down with remembered positions; Now Playing reachable from everywhere | P0 | Partial | Each level remembers its focused row and its scroll position (tested 300 rows down a 1,400-row list). By buttons, Now Playing is reachable from Home only; by touch, from the mini player on any list. |
 | FR-UI-5 | Finger-tracked scrolling with momentum and bounce | P1 | Partial | Lists scroll by touch through Slint's flickable. No bounce. **On the player 2026-12-19:** lists scroll under a finger (62 drags in the owner's run), and the owner said touch felt right: taps hit what was aimed at. |
 | FR-UI-6 | Push/pop with swipe-back; mini player as a sheet | P1 | Partial | Push and pop slides are done. Swipe right goes back, swipe down leaves Now Playing, swipe up from the mini player opens it (2026-12-19; used by the owner on the player). Now Playing rises from the bottom as a sheet and falls away again (2026-12-19; on the panel in the owner's run, not asked about). Neither motion follows the finger (the pull-down panel's does, 2026-12-19). On Now Playing a swipe left or right is the next or the previous track, the two screens sliding the way the finger went, and right no longer goes back there (2026-12-19; `swipe.rs`, `skip_slide.rs`; Mac only). The pull-down panel has its own row, FR-UI-11. |
-| FR-UI-7 | Now Playing: rounded art over blurred art | P1 | Partial | Layout done with placeholder art, over a soft glow in the album's colour with a shadow around the art (2026-12-19, Mac only). No real art, so none to blur. |
+| FR-UI-7 | Now Playing: rounded art over blurred art | P1 | Done, on the device | The album's cover, rounded, over the same cover blurred and darkened (2026-12-19; `art.rs` in `dacos-ui`). The ground is kept dark enough for the small text to stand out by 4.5 to 1 on a white cover (test `the_glow_is_dark_enough_for_white_text`). Seen on the player in a copy of the panel's own frame buffer. An album without a picture keeps the glow in its colour. |
 | FR-UI-8 | Design scale; dark; one accent | P0 | Done (simulator) | Implemented in `app.slint`. Needs a finger test on the device. |
 | FR-UI-9 | Compact rows; large text | P2 | Not started | |
 | FR-UI-10 | macOS simulator at 240×320 | P0 | Done | `dacos-sim`, showing real mixes. |
@@ -580,10 +581,10 @@ IDs and priorities are from [PRD §5](PRD.md#5-functional-requirements). **None 
 
 | Priority | Done | Partial or model only | Not started | Total |
 |---|---|---|---|---|
-| P0 | 14 | 15 | 8 | 37 |
-| P1 | 4 | 7 | 13 | 24 |
+| P0 | 15 | 14 | 8 | 37 |
+| P1 | 5 | 6 | 13 | 24 |
 | P2 | 0 | 0 | 7 | 7 |
-| **All** | **18** | **22** | **28** | **68** |
+| **All** | **20** | **20** | **28** | **68** |
 
 "Done" here includes FR-SAFE-4 (holds trivially) and rows done on synthetic data or in the simulator only. The three companion commands added outside the PRD list are not counted. Recount this table from the rows above whenever a status changes.
 
@@ -799,15 +800,15 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Home with large title and mixes | Done | The day's real mixes, by name. |
 | Drill-down lists | Done | |
 | Focus bar for buttons, hidden on touch | Done | |
-| Now Playing | Partial | Placeholder art over a glow in its colour; a large solid play block between two smaller glass skip blocks, a thicker progress bar with the times beside it (2026-12-19, Mac). |
+| Now Playing | Partial | The cover over itself, blurred (a glow in the album's colour if there is none); a large solid play block between two smaller glass skip blocks, a thicker progress bar with the times beside it (2026-12-19, Mac). |
 | Mini player | Done | A capsule of glass in the album's colour. Opens Now Playing as a sheet, by a tap or a swipe up. |
 | Push / pop slide with parallax, status bar fixed | Done | |
 | Instant feedback on key-down | Done | |
 | Instant feedback on touch-down | Partial | About 100 ms inside lists. |
 | Momentum and rubber-band scrolling | Not started | |
 | Swipe-back | Partial | A swipe right goes back, recognised under the finger after 40 pixels; on Now Playing it is the previous track instead, and left the next, with a slide of its own (Mac only), and down is the way back. The slide then plays by itself; it is not bound to the finger and cannot be cancelled by dragging back. Used by the owner on the player 2026-12-19. |
-| Rounded art with a cached shadow | Partial | Rounded; on Now Playing the shadow is painted once into the glow behind it (2026-12-19). Placeholder art only. |
-| Blurred, darkened art background | Partial | The blur, the dither and the place for it exist (`glass.rs`, 2026-12-19, Mac); with no real art it shows a glow in the album's colour. |
+| Rounded art with a cached shadow | Partial | Rounded; on Now Playing the shadow is painted once into the glow behind it (2026-12-19). Real covers come rounded, with a light rim; over a blurred cover there is no shadow. |
+| Blurred, darkened art background | Done, on the device | On Now Playing the album's own cover, blurred, darkened and dithered (2026-12-19, see FR-UI-7). An album without one has a glow in its colour. |
 | Mini player rising into a sheet | Partial | Now Playing rises from the bottom over the list and falls away (2026-12-19, on the Mac). It is the whole screen moving: the mini player does not grow into it, the corners are square, nothing dims behind, and it does not follow the finger. |
 | Collapsing large title | Not started | |
 | Scrubber that thickens when grabbed; seeking by touch | Not started | The scrubber only displays. |
@@ -818,7 +819,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Like / hide / not-for-this-mix actions | Not started | |
 | "Why this track?" | Done | In Now Playing's header, for tracks started from a mix. |
 | Search | Not started | |
-| Real album art pipeline | Not started | |
+| Real album art pipeline | Done, on the device | 2026-12-19. Lists, mixes, mini player and Now Playing; a colour stands in until the cover has been read. A mix on Home still has its slot's colour. |
 | Windowed lists for large libraries | Done | The renderer holds 16 rows and is given one new row per scroll step. The view model still builds a whole page in memory. |
 | Scroll position remembered per level | Done | |
 | Non-Latin text | Not started | |
@@ -843,7 +844,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Replay and report | Synthetic data | Real history |
 | Daily job, mix names, saved mixes | An invented library and listener; ten days carried through the saved file; a changed library | Real listening; a real library; the player |
 | Co-play similarity | Invented listeners whose sittings keep to a taste, with and without tags; a before-and-after replay on the synthetic tagged library (unchanged) | Real listening, where sittings are messier; a library of real size |
-| UI frames | 43 golden images, pixel for pixel (fourteen of the pull-down panel and the Bluetooth pages, seven of the start-up film), one of them a list of Hebrew titles with three too long for the row; real mixes checked through the rendered interface and looked at by eye; the owner's library, Hebrew titles included, looked at by eye on the Mac; the Hebrew list drawn on the player identical to the Mac's; the owner's own Hebrew titles seen by the owner on the panel (2026-12-19): they look right | Search Again and forgetting a device on the player; Arabic and CJK (no font, none in the library); Cyrillic on the panel itself |
+| UI frames | 47 golden images, pixel for pixel (fourteen of the pull-down panel and the Bluetooth pages, seven of the start-up film, four with album covers), one of them a list of Hebrew titles with three too long for the row; real mixes checked through the rendered interface and looked at by eye; the owner's library, Hebrew titles included, looked at by eye on the Mac; the Hebrew list drawn on the player identical to the Mac's; the owner's own Hebrew titles seen by the owner on the panel (2026-12-19): they look right | Search Again and forgetting a device on the player; Arabic and CJK (no font, none in the library); Cyrillic on the panel itself |
 | Simulator window | Opens and exits cleanly in every mode (invented data, own files, another date, no history); captured and measured for scaling (no smoothing; true-pixel mode is one to one) | Driven by hand |
 | Device facts in [hardware.md](hardware.md) | Read from other people's repositories | The owner's own unit |
 | Build for the player | Compiles, generates code and links on the Mac; the executable's header, libraries and glibc versions were read; **runs on the owner's unit: three checksums and one whole frame equal to the Mac's** | Anything that touches hardware |
@@ -859,7 +860,7 @@ Each is written into [recommendation-engine.md](recommendation-engine.md).
 | Request the listening-history exports and put them in `data/` (Spotify can take up to 30 days) | Unblocks spike S7 and the Stage 1 exit. |
 | Have the player in hand, charged, with its firmware version noted | Unblocks Stage 0. After the backup, the first DACOS code to try is `dacos selftest` (it touches no hardware); its checksums are compared with the Mac's. |
 | Point `scan` at real music files when there are some | Done 2026-12-18 for the card in the player (199 files, index in `data/library.tsv`). A larger collection would be a harder test. |
-| Say what the folders under `Playlists/` on the card are for | Their 44 files are copies of songs under `Artists/` (41 of them exact). DACOS now lists each such song once. Still to decide: whether those folders should show up as playlists (FR-LIB-7). |
+| Say what the folders under `Playlists/` on the card are for | **Answered 2026-12-19:** the owner had them removed. 41 files were exact copies and were deleted; 3 were the only copy of their song and were moved under `Artists/`. How music and mixes are stored is now in [software-architecture.md](software-architecture.md#131-how-the-card-is-laid-out). |
 | Try the simulator by hand (`cargo run --release -p dacos-sim`) | The window has not been driven by a person, and it now shows real mixes to judge. |
 | Once history is imported, look at your own mixes: `dacos-sim --library data/library.tsv --events data/history.log` | The first look at the recommender on real listening, and the first real test of grouping by what is played together (a stand-in library has no tags). |
 | Decide whether mixes that are about 45% unheard are acceptable for a narrow listener | Governs the artist cap. |
@@ -918,7 +919,8 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 |---|---|---|---|
 | `slint`, `slint-build` 1.19 | `dacos-ui` | GPLv3 (the free option chosen) | Only binds if DACOS is distributed. |
 | `minifb` 0.29 | `dacos-sim` | MIT or Apache-2.0 | Mac only. |
-| `png` 0.18 | `dacos-sim`, `dacos-ui` tests | MIT or Apache-2.0 | |
+| `png` 0.18 | `dacos-library`, `dacos-sim`, `dacos-ui` tests | MIT or Apache-2.0 | |
+| `jpeg-decoder` 0.3 | `dacos-library` | MIT or Apache-2.0 | Pure Rust. Chosen because it can decode at an eighth, a quarter or half the size, which saves time and memory on the player. |
 | `libc` | `dacos-sim` | MIT or Apache-2.0 | Local time and the UTC offset. |
 | `fontique` 0.12 (already a Slint dependency; named directly for one feature) | `dacos-ui`, Linux targets only | MIT or Apache-2.0 | Loads the system font library at run time instead of linking it. |
 | Rust `nightly-2026-12-17` with `rust-src` | MIPS builds only | MIT or Apache-2.0 | Pinned. Mac builds and tests stay on stable. |
@@ -1011,3 +1013,4 @@ From [PRD §9](PRD.md#9-risks). None has been retired yet.
 | 2026-12-19 | (this change) | **The commit rules in two more places.** The owner: "put in the readme the rules for commits so release please is running correctly, secondly put an explanation i agents.md too for that, so its never missed in any place". A `README.md`, which there was none of, and an `AGENTS.md` for any coding agent; both agree with `CLAUDE.md` and `docs/versioning.md`. |
 | 2026-12-19 | (this change) | **Glass, and a panel that follows the finger.** The owner: "is there a way to make the ui glossy like ios ? and make the swipe down page like the iphones today work?" The panel is now frosted glass over the screen it covers, stays with the finger and springs open or shut; the focus bar, the mini player, covers and Now Playing got the same look. New in `dacos-ui`: `glass.rs` (the blur, the cards, the glow) and `pull.rs` (the hand and the spring); `compositor::curtain` became `glass_panel`; `dacos selftest` times the panel and prints a fourth checksum, and its home and mix checksums change with the look. Tests 386 → 398, three new golden images and nearly all others made again; clippy clean; compile-checked for the player. **Not on the player yet:** neither the look nor the speed has been seen there. Tally unchanged. |
 | 2026-12-19 | (this change) | **Now Playing's controls as rounded blocks.** The owner found the skip and play buttons old-looking and asked for rounded squares, a larger one for play, after real modern designs. The controls, the icons, the progress line and the ground of the screen are redrawn (§2.6). Two new tests (the blocks by touch; glass laid on a finished picture). The demo tour's test expected more than 60 drawn frames and now more than 45: the progress bar is shorter, so it moves less often. Tally unchanged. |
+| 2026-12-19 | (this change) | **Album covers, and a tidy card.** The owner: "fix the file structure in the sd card, so that images of albums actually display, also if there are playlists there then remove them ... the daily mixes need to simply redirect to the real file rather than copy it". The covers had been on the card all along; DACOS had nothing that read them. New: `art.rs` in `dacos-library` and in `dacos-ui`, `covers.rs` in `dacos-daily` and `dacos-ui-model`, the applet `dacos covers`, `--music` for the simulator. Mixes needed no change: `today.tsv` holds track ids only. **On the card** (checked against the Mac's backup by checksum first): `Playlists/` removed (41 exact copies deleted, the 3 songs found only there moved to `Artists/`), 102 files with scrambled names renamed to track and title, 13 covers that were PNG or progressive made baseline JPEG and 2 added; 158 songs, 62 albums, 62 covers, 0.7 GB freed. No track changed its id. **On the player** with the stock player paused: all covers made and timed (§2.3); 76 picks, all different, none to a missing file; the owner browsed during the run. At the end of it DACOS was slow to exit and was ended by hand, so whether it would have ended by itself is not known: AirPods had been connected while the stock player was frozen without its socket moved aside, and the sound thread was waiting on BlueALSA, apparently trying again after each time-out. Tests 398 → 417 with the change above. Tally: 20 / 20 / 28. |

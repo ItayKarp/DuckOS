@@ -11,6 +11,7 @@
 //!
 //! One `Ui` per process: Slint's platform can be installed once.
 
+mod art;
 pub mod boot;
 mod compositor;
 
@@ -24,7 +25,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use dacos_ui_model::bluetooth::Power;
-use dacos_ui_model::catalog::{Tint, TrackId};
+use dacos_ui_model::catalog::{AlbumId, Tint, TrackId};
+use dacos_ui_model::covers::{Covers, Sides};
 use dacos_ui_model::{App, Button, Command, Effect, Page, Press, Switch, Tone, input};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -206,8 +208,11 @@ pub struct Ui {
     /// The panel is on its way down or up, or held by a finger.
     pull: Option<pull::Pull>,
     backdrop: Option<Backdrop>,
-    /// The colour Now Playing's glow was last made in, while it is open.
-    shown_glow: Option<Tint>,
+    /// The album Now Playing's glow was last made for, while it is open, and
+    /// whether from its cover (if not, from its colour).
+    shown_glow: Option<(AlbumId, bool)>,
+    /// The album covers at hand. Lists ask for more while they are read.
+    shelf: RefCell<art::Shelf>,
     /// The button focus bar is visible. It hides when the screen is touched.
     show_focus: bool,
     /// Sizes read once from the Slint theme, so they are defined in one place.
@@ -415,6 +420,7 @@ impl Ui {
             pull: None,
             backdrop: None,
             shown_glow: None,
+            shelf: RefCell::default(),
             show_focus: true,
             metrics,
             fitter: fit::Fitter::default(),
@@ -475,6 +481,25 @@ impl Ui {
             from: frame.to_vec(),
             start_ms: self.clock_ms.get(),
         });
+    }
+
+    /// How large covers are to be, in panel pixels.
+    pub fn cover_sides(&self) -> Sides {
+        let theme = self.view.global::<Theme>();
+        Sides {
+            thumb: theme.get_thumb() as usize,
+            full: theme.get_now_art() as usize,
+        }
+    }
+
+    /// Shows album covers from `covers`, which must give them at
+    /// [`cover_sides`](Self::cover_sides). Without this, and until a cover
+    /// has come, its place shows a colour.
+    pub fn set_covers(&mut self, covers: Box<dyn Covers>) {
+        let theme = self.view.global::<Theme>();
+        let radii = (theme.get_thumb_radius(), theme.get_now_art_radius());
+        self.shelf = RefCell::new(art::Shelf::new(covers, radii.0, radii.1));
+        self.sync_window(true);
     }
 
     /// Sets the status bar's clock text and battery percentage.
@@ -753,6 +778,9 @@ impl Ui {
         if self.app.tick(elapsed_ms) {
             self.mark_playing_rows();
         }
+        if self.shelf.get_mut().collect() {
+            self.sync_window(true);
+        }
         self.sync_player();
         self.sync_volume();
         self.sync_bluetooth();
@@ -1028,10 +1056,12 @@ impl Ui {
             0.0
         };
         let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
+        let shelf = &self.shelf;
         let entry = |r: usize| {
             let index = list.pinned + r;
             let row = &list.rows[index];
             let has_art = row.tint.is_some();
+            let cover = row.cover.and_then(|album| shelf.borrow_mut().thumb(album));
             let playing = row.track.is_some() && row.track == playing;
             let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)] - pad;
             let cut = |text: &str, style, width| {
@@ -1070,6 +1100,8 @@ impl Ui {
                 chevron: row.chevron,
                 has_art,
                 art: color(row.tint.unwrap_or([0, 0, 0])),
+                has_cover: cover.is_some(),
+                cover: cover.map(|c| c.image).unwrap_or_default(),
                 playing,
                 value,
                 tone: match row.tone {
@@ -1205,22 +1237,38 @@ impl Ui {
         }
         self.view.set_has_track(true);
         self.view.set_playing(state.playing);
-        self.view.set_track_tint(color(np.tint));
+        let shelf = self.shelf.get_mut();
+        let thumb = shelf.thumb(np.album_id);
+        let full = shelf.full(np.album_id);
+        // With a cover, the mini player's glass takes its colour.
+        self.view
+            .set_track_tint(color(thumb.as_ref().map_or(np.tint, |t| t.tint)));
+        self.view.set_mini_has_cover(thumb.is_some());
+        self.view
+            .set_mini_cover(thumb.map(|t| t.image).unwrap_or_default());
+        self.view.set_now_has_cover(full.is_some());
+        self.view
+            .set_now_cover(full.map(|f| f.image.clone()).unwrap_or_default());
         // Now Playing's glow is made when it is needed and let go when the
         // screen is left, like the panel's glass.
-        let glow = (self.view.get_screen() == 1).then_some(np.tint);
+        let glow = (self.view.get_screen() == 1).then_some((np.album_id, full.is_some()));
         if glow != self.shown_glow {
             self.shown_glow = glow;
-            let picture = glow.map(|tint| {
+            let picture = glow.map(|_| {
+                if let Some(full) = full {
+                    return full.glow();
+                }
                 let theme = self.view.global::<Theme>();
                 let art = (
                     theme.get_now_art_x() as i32,
                     (theme.get_status_h() + theme.get_now_art_y()) as i32,
                     theme.get_now_art() as i32,
                 );
-                // The glass of the two skip blocks is laid on it last.
-                let mut picture = glass::glow(tint, art);
-                glass::lay(&skip_blocks(&theme), &mut picture);
+                glass::glow(np.tint, art)
+            });
+            // Either way the glass of the two skip blocks is laid on it.
+            let picture = picture.map(|mut picture| {
+                glass::lay(&skip_blocks(&self.view.global::<Theme>()), &mut picture);
                 glass::picture(&picture)
             });
             self.view.set_now_glow(picture.unwrap_or_default());

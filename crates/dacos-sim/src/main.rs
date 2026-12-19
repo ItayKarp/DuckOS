@@ -35,7 +35,7 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dacos_daily::date::{DAY, format_day, parse_date};
-use dacos_daily::{Params, RefreshOptions, demo, local_day, refresh};
+use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, demo, local_day, refresh};
 use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
 use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
@@ -63,6 +63,8 @@ struct Options {
     exit_after_ms: Option<u64>,
     /// A library index to show instead of the invented one.
     library: Option<PathBuf>,
+    /// The folder the library's files are in, to show their covers.
+    music: Option<PathBuf>,
     /// Event logs to build the mixes from.
     events: Vec<PathBuf>,
     /// Where today's mixes are kept. Defaults to `today.tsv` beside the library.
@@ -81,6 +83,7 @@ fn parse_args() -> Result<Options, String> {
         true_pixels: false,
         exit_after_ms: None,
         library: None,
+        music: None,
         events: Vec::new(),
         state: None,
         date: None,
@@ -113,6 +116,9 @@ fn parse_args() -> Result<Options, String> {
             "--library" => {
                 options.library = Some(args.next().ok_or("--library needs a file")?.into());
             }
+            "--music" => {
+                options.music = Some(args.next().ok_or("--music needs a folder")?.into());
+            }
             "--events" => {
                 options
                     .events
@@ -135,6 +141,7 @@ fn parse_args() -> Result<Options, String> {
                 println!("  With no --library, an invented library and listener are shown.\n");
                 println!("  --library FILE  A library index made by dacos-sync (scan or");
                 println!("                  library-from-history).");
+                println!("  --music FOLDER  Where the library's files are, to show album covers.");
                 println!(
                     "  --events FILE   An event log made by dacos-sync import. May be repeated."
                 );
@@ -171,8 +178,10 @@ fn parse_args() -> Result<Options, String> {
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    if options.library.is_none() && (!options.events.is_empty() || options.state.is_some()) {
-        return Err("--events and --state need --library".to_string());
+    if options.library.is_none()
+        && (!options.events.is_empty() || options.state.is_some() || options.music.is_some())
+    {
+        return Err("--events, --state and --music need --library".to_string());
     }
     Ok(options)
 }
@@ -192,7 +201,7 @@ fn utc_offset_s(unix_seconds: u32) -> i32 {
 }
 
 /// The music and mixes to show, and a few lines saying where they came from.
-fn load(options: &Options) -> Result<Catalog, String> {
+fn load(options: &Options) -> Result<(Catalog, Option<Sources>), String> {
     let mut now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as u32);
@@ -269,7 +278,12 @@ fn load(options: &Options) -> Result<Catalog, String> {
     for mix in &got.today.mixes {
         println!("  {:<28} {} tracks", mix.title, mix.picks.len());
     }
-    Ok(dacos_daily::catalog(&index, Some(&got.today), now, offset))
+    let catalog = dacos_daily::catalog(&index, Some(&got.today), now, offset);
+    let covers = options
+        .music
+        .as_ref()
+        .map(|music| Sources::new(&catalog, &index, music));
+    Ok((catalog, covers))
 }
 
 /// Local wall-clock time as `H:MM`.
@@ -317,9 +331,14 @@ fn to_window(pixels: &mut [u32], frame: &[u16]) {
 
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // The radio is invented too: it finds a few made-up devices.
-    let app = App::new(load(&options)?, Box::new(FakePlayer::new()))
+    let (catalog, covers) = load(&options)?;
+    let app = App::new(catalog, Box::new(FakePlayer::new()))
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
+    if let Some(covers) = covers {
+        let sides = ui.cover_sides();
+        ui.set_covers(Box::new(CardCovers::start(covers, sides, None, || ())));
+    }
     ui.set_status(&local_clock(), 82);
 
     // In true-pixel mode the window is half the panel's size in points. On a
