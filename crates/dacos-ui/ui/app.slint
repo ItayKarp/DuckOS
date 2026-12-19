@@ -119,14 +119,15 @@ export global Theme {
     // `glass.rs` paints both, so that they are free of colour bands.
     out property <length> card-x: 6px;
     out property <length> card-radius: 18px;
-    // Its top: a card with four round buttons, two by two, with room beside it
+    // Its top: a card with four buttons, two by two, with room beside it
     // for a second one. Under it two bars as wide as the panel, for the
     // brightness and the volume.
     out property <length> quick-y: 8px;
     out property <length> quick-h: 128px;
     out property <length> quick-w: 128px;
-    // The round buttons: across, from the card's edge, and to the next one.
+    // The buttons, squares with round corners: across, from the card's edge, and to the next one.
     out property <length> bubble: 48px;
+    out property <length> bubble-radius: 14px;
     out property <length> bubble-in: 12px;
     out property <length> bubble-step: 56px;
     out property <length> bar-x: self.card-x;
@@ -1215,7 +1216,7 @@ component NowPlayingScreen inherits Rectangle {
     }
 }
 
-// A round button on the panel: a piece of glass (in the picture, like the
+// A button on the panel, a square with round corners: a piece of glass (in the picture, like the
 // cards) with an icon on it, or filled with a colour while what it stands
 // for is on.
 component Bubble inherits Rectangle {
@@ -1227,7 +1228,7 @@ component Bubble inherits Rectangle {
     height: Theme.bubble;
 
     Rectangle {
-        border-radius: Theme.bubble / 2;
+        border-radius: Theme.bubble-radius;
         background: root.on ? @linear-gradient(180deg, root.fill.brighter(0.3) 0%, root.fill 55%, root.fill.darker(0.12) 100%) : area.pressed ? @linear-gradient(180deg, #ffffff33 0%, #ffffff33 100%) : @linear-gradient(180deg, transparent 0%, transparent 100%);
         border-width: root.focused ? 2px : 0px;
         border-color: Theme.label;
@@ -1272,7 +1273,7 @@ component LevelBar inherits Rectangle {
     }
 }
 
-// The panel pulled down from the top of any screen: round buttons with
+// The panel pulled down from the top of any screen: buttons with
 // icons, and two bars under them. It is a page of rows like any other: its
 // five rows are the buttons and the brightness bar.
 component ControlsScreen inherits Rectangle {

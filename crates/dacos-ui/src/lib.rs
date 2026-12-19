@@ -477,6 +477,7 @@ struct Metrics {
     bar_min: f32,
     bar_radius: f32,
     bubble: f32,
+    bubble_radius: f32,
     bubble_in: f32,
     bubble_step: f32,
     bright_y: f32,
@@ -625,6 +626,7 @@ impl Ui {
             bar_min: theme.get_bar_min(),
             bar_radius: theme.get_bar_radius(),
             bubble: theme.get_bubble(),
+            bubble_radius: theme.get_bubble_radius(),
             bubble_in: theme.get_bubble_in(),
             bubble_step: theme.get_bubble_step(),
             bright_y: theme.get_bright_y(),
@@ -1043,7 +1045,7 @@ impl Ui {
         })
     }
 
-    /// The round button at a place on the panel, counted as its rows are.
+    /// The button at a place on the panel, counted as its rows are.
     fn button_at(&self, x: f32, y: f32) -> Option<usize> {
         let m = &self.metrics;
         let around = (m.bubble_step - m.bubble) / 2.0;
@@ -1515,12 +1517,12 @@ impl Ui {
             bar(m.bright_y),
             bar(m.volume_y),
         ];
-        // The round buttons lie on the first card.
+        // The buttons lie on the first card.
         for (column, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
             let x = m.card_x + m.bubble_in + column * m.bubble_step;
             let y = m.quick_y + m.bubble_in + row * m.bubble_step;
             cards.push(glass::Card {
-                radius: m.bubble as usize / 2,
+                radius: m.bubble_radius as usize,
                 ..card(x, m.bubble, y, m.bubble)
             });
         }
