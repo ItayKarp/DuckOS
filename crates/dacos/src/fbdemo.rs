@@ -36,6 +36,9 @@ const NOW: u32 = 20_805 * DAY + 12 * 3600;
 const FRAME: Duration = Duration::from_millis(33);
 /// How often the keys are looked at in live mode.
 const KEY_POLL: Duration = Duration::from_millis(5);
+/// The same while the screen is off, when only the keys and the music need
+/// looking after: a quarter of the wake-ups.
+const KEY_POLL_OFF: Duration = Duration::from_millis(20);
 
 /// One pass through the interface: when (ms from its start) and what is pressed.
 const TOUR: &[(u32, Button, Press)] = &[
@@ -238,6 +241,12 @@ pub trait Screen {
     fn sending(&self) -> Duration {
         Duration::ZERO
     }
+    /// Turns the whole screen off, light and all, or on again. While it is
+    /// off it is shown nothing; on again, the light comes with the next
+    /// `present`.
+    fn power(&mut self, _on: bool) -> Result<(), String> {
+        Ok(())
+    }
     fn describe(&self) -> String;
 }
 
@@ -404,6 +413,7 @@ pub fn live(
     let mut slow: Vec<Slow> = Vec::new();
     let (mut moves, mut moved_at): (Vec<f64>, Option<f64>) = (Vec::new(), None);
     let mut began = false;
+    let mut lit = true;
     loop {
         let tick_start = now_ms();
         let before = cost::so_far();
@@ -470,7 +480,18 @@ pub fn live(
             step = step.min(BEAT_MS);
         }
         last = tick_start;
-        let changed = ui.advance(step.max(1)) || must_draw;
+        let on = ui.app().screen_on();
+        if on != lit {
+            lit = on;
+            must_draw |= on;
+            log(if on { "screen on" } else { "screen off" });
+            if let Err(why) = screen.power(on) {
+                log(&format!("the screen's power: {why}"));
+            }
+        }
+        // While it is off time still passes (the music, the volume), but
+        // there is nothing to show a picture on.
+        let changed = (ui.advance(step.max(1)) || must_draw) && on;
         began = changed && ui.motion_began();
         let rendered = now_ms();
         let spent = cost::so_far().since(before);
@@ -507,14 +528,14 @@ pub fn live(
                     cost: spent,
                 });
             }
-        } else if !ui.is_animating() {
+        } else if !on || !ui.is_animating() {
             // A press that changed nothing on screen has no frame to wait for.
             answering = None;
         }
         // Keys are looked at more often than frames are due, so a press
         // waits at most a few milliseconds before it is acted on.
         let used = Duration::from_secs_f64((now_ms() - tick_start).max(0.0) / 1000.0);
-        wait(KEY_POLL.saturating_sub(used));
+        wait(if on { KEY_POLL } else { KEY_POLL_OFF }.saturating_sub(used));
     }
     moves.sort_by(f64::total_cmp);
     Ok(Report {
@@ -562,6 +583,7 @@ mod panel {
     use dacos_ui::{HEIGHT, WIDTH};
 
     use super::Screen;
+    use crate::light::Light;
 
     const FBIOGET_VSCREENINFO: u32 = 0x4600;
     const FBIOGET_FSCREENINFO: u32 = 0x4602;
@@ -634,6 +656,11 @@ mod panel {
     /// What the panel takes for one page.
     const SENDING: Duration = Duration::from_micros(16_800);
 
+    /// How many more times a panel that has just been woken is sent its
+    /// first picture before the light comes on. The light after one sending
+    /// still showed the dots it wakes up with.
+    const AGAIN: usize = 3;
+
     pub struct Panel {
         /// The thread that flips: where each flip is asked for, by the row
         /// its page starts at, and where it says how it went.
@@ -651,6 +678,7 @@ mod panel {
         /// What the screen held, and which page it showed, to put back.
         before: Vec<u8>,
         before_yoffset: u32,
+        light: Light,
     }
 
     fn ioctl<T>(file: &File, request: u32, arg: &mut T, what: &str) -> Result<(), String> {
@@ -737,6 +765,10 @@ mod panel {
             let name = String::from_utf8_lossy(&fix.id)
                 .trim_end_matches('\0')
                 .to_string();
+            let mut light = Light::new();
+            if let Err(why) = light.take_over() {
+                println!("waking the panel: {why}");
+            }
             let (flips, asked) = channel::<u32>();
             let (tell, flipped) = channel();
             let thread = std::thread::Builder::new()
@@ -767,6 +799,7 @@ mod panel {
                 showing: (var.yoffset as usize / HEIGHT).min(pages - 1),
                 before,
                 before_yoffset: var.yoffset,
+                light,
             })
         }
 
@@ -789,6 +822,30 @@ mod panel {
                 sent = Some(self.flipped.recv().map_err(|_| Self::gone())??);
             }
             Ok(sent)
+        }
+
+        /// Gives a panel that was just woken its light, once the page at row
+        /// `yoffset`, which is on its way, is surely there to be seen. What
+        /// each sending took goes to the log: it tells whether the panel was
+        /// taking pictures yet.
+        fn light_up(&mut self, yoffset: u32) -> Result<(), String> {
+            self.settle(0)?;
+            let mut took = Vec::new();
+            for _ in 0..AGAIN {
+                let start = Instant::now();
+                self.flip_to(yoffset)?;
+                self.settle(0)?;
+                took.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            println!(
+                "  light on after {AGAIN} more sendings, in ms: {took:.1?}; it was at {:?}",
+                self.light.strength()
+            );
+            // A light that does not come on is no reason to stop the music.
+            if let Err(why) = self.light.shine() {
+                println!("  the light: {why}");
+            }
+            Ok(())
         }
 
         fn gone() -> String {
@@ -836,11 +893,30 @@ mod panel {
             if let Some(sent) = self.settle(1)? {
                 waited += sent.saturating_duration_since(handed);
             }
+            if self.light.is_due() {
+                self.light_up((page * HEIGHT) as u32)?;
+            }
             Ok((handed - start, waited))
         }
 
         fn sending(&self) -> Duration {
             SENDING
+        }
+
+        fn power(&mut self, on: bool) -> Result<(), String> {
+            if on {
+                let start = Instant::now();
+                let woken = self.light.wake();
+                println!(
+                    "  panel woken in {:.1} ms; the light is at {:?}",
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    self.light.strength()
+                );
+                return woken;
+            }
+            // A panel that sleeps refuses a page still on its way.
+            self.settle(0)?;
+            self.light.off()
         }
 
         fn describe(&self) -> String {
@@ -853,13 +929,20 @@ mod panel {
 
     impl Drop for Panel {
         fn drop(&mut self) {
-            // Put back what was there, once nothing is being sent.
+            // Put back what was there, once nothing is being sent, and with
+            // the screen on, however it was left.
             let _ = self.settle(0);
+            let _ = self.light.wake();
             // SAFETY: as in `present`.
             let memory = unsafe { std::slice::from_raw_parts_mut(self.memory, self.length) };
             memory.copy_from_slice(&self.before);
             let _ = self.flip_to(self.before_yoffset);
             let _ = self.settle(0);
+            if self.light.is_due() {
+                let _ = self.light_up(self.before_yoffset);
+                // Even if it could not be sent.
+                let _ = self.light.shine();
+            }
             self.flips = None;
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -1181,6 +1264,84 @@ mod tests {
         assert_eq!(report.press_samples, 4, "{report:?}");
         assert!(report.press_to_shown.slowest < 40.0, "{report:?}");
         assert!(report.to_text().contains("press to picture"));
+    }
+
+    /// Writes down what it is told, in order.
+    #[derive(Default)]
+    struct Switched(Vec<&'static str>);
+
+    impl Screen for Switched {
+        fn present(&mut self, _frame: &[u16]) -> Result<(Duration, Duration), String> {
+            if self.0.last() != Some(&"picture") {
+                self.0.push("picture");
+            }
+            Ok((Duration::ZERO, Duration::ZERO))
+        }
+
+        fn power(&mut self, on: bool) -> Result<(), String> {
+            self.0.push(if on { "on" } else { "off" });
+            Ok(())
+        }
+
+        fn describe(&self) -> String {
+            "a switch".into()
+        }
+    }
+
+    #[test]
+    fn power_turns_the_whole_screen_off_and_the_music_goes_on() {
+        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
+
+        let mut ui = interface().unwrap();
+        let mut screen = Switched::default();
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        // Into a mix and play; the screen off, two steps of volume in the
+        // dark, on again; off once more, and the end while it is off.
+        let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
+        let mut keys = Script(
+            [
+                press(300.0, KEY_PLAYPAUSE),
+                press(1_000.0, KEY_PLAYPAUSE),
+                press(2_000.0, KEY_POWER),
+                press(4_000.0, KEY_VOLUMEUP),
+                press(4_300.0, KEY_VOLUMEUP),
+                press(9_000.0, KEY_POWER),
+                press(10_000.0, KEY_POWER),
+                [
+                    (11_000.0, KEY_VOLUMEUP, true),
+                    (11_010.0, KEY_VOLUMEDOWN, true),
+                ],
+            ]
+            .concat(),
+            clock.clone(),
+        );
+        let volume = ui.app().player_state().volume;
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        let report = live(
+            &mut ui,
+            &mut screen,
+            &mut keys,
+            &mut crate::touch::NoTouch,
+            60,
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |_| {},
+            "test",
+        )
+        .unwrap();
+
+        assert_eq!(
+            screen.0,
+            ["picture", "off", "on", "picture", "off"],
+            "nothing is shown to a screen that is off, and it is woken first"
+        );
+        let state = ui.app().player_state();
+        assert!(state.playing);
+        assert!(state.position_ms > 9_000, "{} ms", state.position_ms);
+        assert!(state.volume > volume, "the volume keys work in the dark");
+        // Awake for about five seconds and a half of the eleven.
+        assert!(report.ticks < 1_700, "{} ticks", report.ticks);
     }
 
     struct Taps(Vec<crate::touch::Contact>, std::rc::Rc<Cell<f64>>);

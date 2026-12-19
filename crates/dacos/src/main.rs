@@ -15,6 +15,7 @@ mod fbdemo;
 mod fonttest;
 mod keys;
 mod kinds;
+mod light;
 mod play;
 mod playlog;
 mod run;
