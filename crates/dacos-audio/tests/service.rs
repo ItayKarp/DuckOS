@@ -189,7 +189,10 @@ fn pause_next_previous_and_volume() {
     wait(&service, "quieter", |s| s.volume_step == 16);
 
     service.send(Request::Next);
-    let second = wait(&service, "the second track", |s| s.index == 1 && s.playing);
+    // Its length is known once it is open, which is after it is shown.
+    let second = wait(&service, "the second track", |s| {
+        s.index == 1 && s.playing && s.length_ms > 0
+    });
     assert_eq!(second.length_ms, 30_000);
     // Next on the last track ends playing.
     // Previous early in a track goes back one; later in, it restarts.
@@ -526,4 +529,183 @@ fn volume_steps_that_wait_are_taken_together_and_in_order() {
         s.volume_step == 90
     });
     assert!(status.loaded && !status.playing);
+}
+
+/// Takes `starting` to start a track, as Bluetooth headphones that do not
+/// answer do, and then plays like [`Slow`].
+struct SlowToStart(Slow, Duration);
+
+impl Output for SlowToStart {
+    fn start(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
+        self.0.start(rate, channels, wide)?;
+        std::thread::sleep(self.1);
+        Ok(())
+    }
+
+    fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {
+        self.0.write(samples)
+    }
+
+    fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String> {
+        self.0.set_attenuation(attenuation)
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        self.0.pause()
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        self.0.resume()
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.0.finish()
+    }
+}
+
+fn slow_to_start(starting_ms: u64) -> (Service, Arc<Mutex<Seen>>) {
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let for_output = seen.clone();
+    let service = Service::spawn(
+        move || {
+            Ok(Box::new(SlowToStart(
+                Slow(for_output.clone(), Duration::from_millis(5)),
+                Duration::from_millis(starting_ms),
+            )) as Box<dyn Output>)
+        },
+        Volume::new(5, 10),
+    );
+    (service, seen)
+}
+
+/// Asks for a queue of eight from its start, and returns once the output is
+/// busy starting the first.
+fn starting(service: &Service, seen: &Arc<Mutex<Seen>>) {
+    let queue: Vec<PathBuf> = (0..8)
+        .map(|n| wav(&format!("slow-{n}.wav"), 30.0))
+        .collect();
+    service.send(Request::Play { queue, start: 0 });
+    let asked = Instant::now();
+    while seen.lock().unwrap().starts == 0 {
+        assert!(asked.elapsed() < Duration::from_secs(5), "never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn quitting_does_not_wait_for_what_was_asked_before_it() {
+    // On the player, 2026-12-19, Bluetooth that did not answer held every
+    // skip for ten seconds, and the end of the program behind them all.
+    let (mut service, seen) = slow_to_start(250);
+    starting(&service, &seen);
+    for _ in 0..5 {
+        service.send(Request::Next);
+    }
+    let asked = Instant::now();
+    service.stop();
+    let took = asked.elapsed();
+    assert!(
+        took < Duration::from_millis(600),
+        "one start at most: {took:?}"
+    );
+    assert_eq!(seen.lock().unwrap().starts, 1);
+}
+
+#[test]
+fn skips_that_wait_are_one_jump() {
+    let (service, seen) = slow_to_start(150);
+    starting(&service, &seen);
+    for _ in 0..4 {
+        service.send(Request::Next);
+    }
+    service.send(Request::Previous);
+    // What is shown meanwhile is never a queue that has come to its end.
+    let status = wait(&service, "the fourth track", |s| {
+        assert!(s.loaded || s.plays == 0, "{s:?}");
+        s.index == 3 && s.position_ms > 0
+    });
+    assert!(status.playing);
+    assert_eq!(seen.lock().unwrap().starts, 2, "the first and the last");
+    // Only what was begun is reported.
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!((played[0].index, played[0].end.clone()), (0, End::Skipped));
+
+    // A pause asked for after a skip is a pause of the track skipped to.
+    service.send(Request::Next);
+    service.send(Request::Toggle);
+    let status = wait(&service, "the pause", |s| {
+        s.index == 4 && s.loaded && !s.playing
+    });
+    assert!(status.position_ms < 1_000);
+    // Past the end there is nothing left to play.
+    for _ in 0..9 {
+        service.send(Request::Next);
+    }
+    let status = wait(&service, "the end", |s| !s.loaded);
+    assert_eq!(status.index, 7);
+}
+
+#[test]
+fn an_output_that_does_not_answer_is_left_behind_and_the_play_still_counts() {
+    /// Plays a little, and then takes a block and never returns, as far as
+    /// the test is concerned.
+    struct Sticks(Slow, u32);
+
+    impl Output for Sticks {
+        fn start(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
+            self.0.start(rate, channels, wide)
+        }
+        fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {
+            if self.1 == 0 {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            self.1 -= 1;
+            self.0.write(samples)
+        }
+        fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String> {
+            self.0.set_attenuation(attenuation)
+        }
+        fn pause(&mut self) -> Result<(), String> {
+            self.0.pause()
+        }
+        fn resume(&mut self) -> Result<(), String> {
+            self.0.resume()
+        }
+        fn finish(&mut self) -> Result<(), String> {
+            self.0.finish()
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut service = Service::spawn(
+        move || {
+            let slow = Slow(seen.clone(), Duration::from_millis(1));
+            Ok(Box::new(Sticks(slow, 10)) as Box<dyn Output>)
+        },
+        Volume::new(5, 10),
+    );
+    let song = wav("sticks.wav", 30.0);
+    service.send(Request::Play {
+        queue: vec![song.clone()],
+        start: 0,
+    });
+    let mut heard = 0;
+    wait(&service, "it to stick", |s| {
+        let stuck = s.position_ms > 0 && s.position_ms == heard;
+        heard = s.position_ms;
+        std::thread::sleep(Duration::from_millis(50));
+        stuck
+    });
+    let asked = Instant::now();
+    service.stop();
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!(played[0].path, song);
+    assert_eq!(
+        (played[0].played_ms, played[0].end.clone()),
+        (heard, End::Stopped)
+    );
 }

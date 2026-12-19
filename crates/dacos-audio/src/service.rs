@@ -10,10 +10,11 @@
 //! socket.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::decode::Decoder;
 use crate::engine::{End, Output};
@@ -24,6 +25,10 @@ const RESTART_AFTER_MS: u32 = 3_000;
 /// Files in a row that may be passed over because they cannot be read,
 /// before playing stops instead of going on down the queue.
 const PASSED_OVER: u32 = 5;
+/// How long stopping waits for the thread. Nearly always it ends at once;
+/// Bluetooth headphones that do not answer can hold it for ten seconds, and
+/// the end of the program is not to wait for them.
+const GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -61,12 +66,14 @@ pub struct Played {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Status {
-    /// Something is loaded (playing or paused).
+    /// Something is loaded (playing or paused), or about to be: a track
+    /// skipped to shows here at once, however long it takes to start.
     pub loaded: bool,
     pub playing: bool,
     pub index: usize,
     pub queue_len: usize,
     pub position_ms: u32,
+    /// 0 until the track has been opened.
     pub length_ms: u32,
     pub volume_step: u8,
     pub volume_ceiling: u8,
@@ -81,6 +88,8 @@ pub struct Status {
 
 struct Shared {
     status: Status,
+    /// The track being played, as it would be reported if it stopped now.
+    current: Option<Played>,
     played: Vec<Played>,
 }
 
@@ -88,6 +97,8 @@ struct Shared {
 pub struct Service {
     requests: Sender<Request>,
     shared: Arc<Mutex<Shared>>,
+    /// Set to have the thread end before anything else it was asked for.
+    quitting: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -107,16 +118,19 @@ impl Service {
                 volume_ceiling: volume.ceiling(),
                 ..Status::default()
             },
+            current: None,
             played: Vec::new(),
         }));
-        let for_thread = shared.clone();
+        let quitting = Arc::new(AtomicBool::new(false));
+        let (for_thread, told) = (shared.clone(), quitting.clone());
         let thread = std::thread::Builder::new()
             .name("dacos-audio".into())
-            .spawn(move || Worker::new(inbox, for_thread, volume).run(make_output))
+            .spawn(move || Worker::new(inbox, for_thread, told, volume).run(make_output))
             .ok();
         Service {
             requests,
             shared,
+            quitting,
             thread,
         }
     }
@@ -126,13 +140,34 @@ impl Service {
         let _ = self.requests.send(request);
     }
 
-    /// Stops playing and waits for the thread to end. What was playing is
-    /// then in [`Service::take_played`], ended as [`End::Stopped`].
+    /// Stops playing, ahead of everything asked for and not begun, and waits
+    /// for the thread to end. What was playing is then in
+    /// [`Service::take_played`], ended as [`End::Stopped`].
+    ///
+    /// A thread that is held up by its output is left behind after
+    /// [`GRACE`]: it ends by itself once the output answers, or with the
+    /// program.
     pub fn stop(&mut self) {
+        self.quitting.store(true, Ordering::Relaxed);
+        // Wakes it if it sleeps.
         self.send(Request::Quit);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        let deadline = Instant::now() + GRACE;
+        while !thread.is_finished() {
+            if Instant::now() >= deadline {
+                eprintln!("sound: the output does not answer; stopping without it");
+                if let Ok(mut shared) = self.shared.lock()
+                    && let Some(current) = shared.current.take()
+                {
+                    shared.played.push(current);
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let _ = thread.join();
     }
 
     pub fn status(&self) -> Status {
@@ -161,11 +196,15 @@ struct Worker {
     /// Taken from the inbox while looking for more of the one before it.
     waiting: Option<Request>,
     shared: Arc<Mutex<Shared>>,
+    quitting: Arc<AtomicBool>,
     volume: Volume,
     output: Option<Box<dyn Output>>,
     queue: Vec<PathBuf>,
     index: usize,
     decoder: Option<Decoder>,
+    /// The track at `index` is to be opened, once nothing else is waiting:
+    /// of several skips in a row only the last one's track is.
+    to_open: bool,
     paused: bool,
     /// Frames of the current track sent to the card.
     frames: u64,
@@ -183,16 +222,23 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(inbox: Receiver<Request>, shared: Arc<Mutex<Shared>>, volume: Volume) -> Worker {
+    fn new(
+        inbox: Receiver<Request>,
+        shared: Arc<Mutex<Shared>>,
+        quitting: Arc<AtomicBool>,
+        volume: Volume,
+    ) -> Worker {
         Worker {
             inbox,
             waiting: None,
             shared,
+            quitting,
             volume,
             output: None,
             queue: Vec::new(),
             index: 0,
             decoder: None,
+            to_open: false,
             paused: false,
             frames: 0,
             started: SystemTime::UNIX_EPOCH,
@@ -214,11 +260,24 @@ impl Worker {
         }
     }
 
+    /// A track is loaded, or about to be.
+    fn loaded(&self) -> bool {
+        self.decoder.is_some() || self.to_open
+    }
+
+    /// How much of the current track has been heard, every time through.
+    fn heard_ms(&self) -> u32 {
+        self.heard_before_ms.saturating_add(self.position_ms())
+    }
+
     fn publish(&self) {
         if let Ok(mut shared) = self.shared.lock() {
+            if let Some(current) = shared.current.as_mut() {
+                current.played_ms = self.heard_ms();
+            }
             shared.status = Status {
-                loaded: self.decoder.is_some(),
-                playing: self.decoder.is_some() && !self.paused,
+                loaded: self.loaded(),
+                playing: self.loaded() && !self.paused,
                 index: self.index,
                 queue_len: self.queue.len(),
                 position_ms: self.position_ms(),
@@ -232,20 +291,45 @@ impl Worker {
         }
     }
 
-    /// Notes how the current track ended, if one is loaded.
+    /// Leaves the current track, and notes how it ended if it was begun.
     fn close(&mut self, end: End) {
-        if self.decoder.take().is_some()
-            && let Ok(mut shared) = self.shared.lock()
+        self.decoder = None;
+        self.to_open = false;
+        let played_ms = self.heard_ms();
+        if let Ok(mut shared) = self.shared.lock()
+            && let Some(current) = shared.current.take()
         {
             shared.played.push(Played {
-                play: self.plays,
-                index: self.index,
-                path: self.queue[self.index].clone(),
-                started: self.started,
-                played_ms: self.heard_before_ms.saturating_add(self.position_ms()),
-                length_ms: self.length_ms,
+                played_ms,
                 end,
+                ..current
             });
+        }
+    }
+
+    /// Makes the track at `index` the one to play next.
+    fn go_to(&mut self, index: usize) {
+        self.index = index;
+        self.decoder = None;
+        self.to_open = true;
+        self.paused = false;
+        self.frames = 0;
+        self.length_ms = 0;
+        self.heard_before_ms = 0;
+    }
+
+    /// Starts the current track again from its beginning. That is not
+    /// leaving it: it stays one playing, with what was heard so far kept.
+    fn restart(&mut self) {
+        let heard = self.heard_ms();
+        self.go_to(self.index);
+        self.heard_before_ms = heard;
+    }
+
+    /// Goes on to the track after this one, if there is one.
+    fn go_on(&mut self) {
+        if self.index + 1 < self.queue.len() {
+            self.go_to(self.index + 1);
         }
     }
 
@@ -274,17 +358,20 @@ impl Worker {
     /// sound device that would not open once failed 153 tracks in a minute,
     /// each of them into the listening log.
     fn open(&mut self) {
-        self.frames = 0;
-        self.paused = false;
-        self.heard_before_ms = 0;
+        self.to_open = false;
+        // Started again with Previous, it is still the one it was.
+        let mut again = self.shared.lock().is_ok_and(|s| s.current.is_some());
         let mut passed_over = 0;
         while self.index < self.queue.len() {
-            self.started = SystemTime::now();
+            if !again {
+                self.started = SystemTime::now();
+            }
             let path = self.queue[self.index].clone();
             let decoder = match Decoder::open(&path) {
                 Ok(decoder) => decoder,
                 Err(why) => {
                     self.failed(path, why);
+                    self.give_up_on(&mut again);
                     passed_over += 1;
                     if passed_over == PASSED_OVER || self.index + 1 == self.queue.len() {
                         return;
@@ -306,38 +393,41 @@ impl Worker {
             };
             if let Err(why) = started {
                 self.failed(path, why);
+                self.give_up_on(&mut again);
                 return;
             }
             self.rate = format.rate;
             self.channels = format.channels;
             self.length_ms = format.seconds().map_or(0, |s| (s * 1000.0) as u32);
             self.decoder = Some(decoder);
+            if !again && let Ok(mut shared) = self.shared.lock() {
+                shared.current = Some(Played {
+                    play: self.plays,
+                    index: self.index,
+                    path,
+                    started: self.started,
+                    played_ms: 0,
+                    length_ms: self.length_ms,
+                    end: End::Stopped,
+                });
+            }
             return;
         }
     }
 
-    /// Starts the current track again from its beginning. That is not
-    /// leaving it: it stays one playing, with what was heard so far kept.
-    fn restart(&mut self) {
-        let (index, started, length_ms) = (self.index, self.started, self.length_ms);
-        let heard = self.heard_before_ms.saturating_add(self.position_ms());
-        self.decoder = None;
-        self.open();
-        if self.decoder.is_some() && self.index == index {
-            self.started = started;
-            self.heard_before_ms = heard;
-        } else if let Ok(mut shared) = self.shared.lock() {
-            // It would not open a second time (`open` has noted that): what
-            // was heard of it the first time still counts.
-            shared.played.push(Played {
-                play: self.plays,
-                index,
-                path: self.queue[index].clone(),
-                started,
-                played_ms: heard,
-                length_ms,
-                end: End::Stopped,
-            });
+    /// A track that would not open a second time (which has been noted):
+    /// what was heard of it the first time still counts.
+    fn give_up_on(&mut self, again: &mut bool) {
+        if std::mem::take(again) {
+            self.close(End::Stopped);
+            self.heard_before_ms = 0;
+        }
+    }
+
+    /// Silences what is playing.
+    fn silence(&mut self) {
+        if let Some(output) = self.output.as_mut() {
+            let _ = output.pause();
         }
     }
 
@@ -345,29 +435,32 @@ impl Worker {
     fn obey(&mut self, request: Request) -> bool {
         match request {
             Request::Quit => {
-                if let Some(output) = self.output.as_mut() {
-                    let _ = output.pause();
-                }
+                // Noted first: an output that does not answer may take
+                // longer to silence than anyone waits for.
                 self.close(End::Stopped);
+                self.silence();
                 return false;
             }
             Request::Play { queue, start } => {
-                if let Some(output) = self.output.as_mut() {
-                    let _ = output.pause();
-                }
+                self.silence();
                 // Before the count goes up: it belongs to the old queue.
                 self.close(End::Replaced);
-                self.index = start.min(queue.len().saturating_sub(1));
                 self.queue = queue;
                 self.error = None;
                 self.plays += 1;
-                self.open();
+                self.index = start.min(self.queue.len().saturating_sub(1));
+                if !self.queue.is_empty() {
+                    self.go_to(self.index);
+                }
             }
             Request::Toggle => {
+                if self.loaded() {
+                    self.paused = !self.paused;
+                }
+                // One still to be opened has nothing to silence.
                 if self.decoder.is_some()
                     && let Some(output) = self.output.as_mut()
                 {
-                    self.paused = !self.paused;
                     let _ = if self.paused {
                         output.pause()
                     } else {
@@ -376,29 +469,20 @@ impl Worker {
                 }
             }
             Request::Next => {
-                if self.decoder.is_some() {
-                    if let Some(output) = self.output.as_mut() {
-                        let _ = output.pause();
-                    }
+                if self.loaded() {
+                    self.silence();
                     self.close(End::Skipped);
-                    if self.index + 1 < self.queue.len() {
-                        self.index += 1;
-                        self.open();
-                    }
+                    self.go_on();
                 }
             }
             Request::Previous => {
-                if self.decoder.is_some() {
-                    if let Some(output) = self.output.as_mut() {
-                        let _ = output.pause();
-                    }
-                    let restart = self.position_ms() > RESTART_AFTER_MS || self.index == 0;
-                    if restart {
+                if self.loaded() {
+                    self.silence();
+                    if self.position_ms() > RESTART_AFTER_MS || self.index == 0 {
                         self.restart();
                     } else {
                         self.close(End::Skipped);
-                        self.index -= 1;
-                        self.open();
+                        self.go_to(self.index - 1);
                     }
                 }
             }
@@ -442,15 +526,18 @@ impl Worker {
     {
         let mut make_output = make_output;
         loop {
-            // With nothing to play, sleep until asked for something.
-            let idle = self.decoder.is_none() || self.paused;
-            let request = if self.waiting.is_some() {
+            // With nothing to play, sleep until asked for something. A track
+            // paused before it was opened waits for the pause to end.
+            let idle = !self.loaded() || self.paused;
+            let request = if self.quitting.load(Ordering::Relaxed) {
+                Some(Request::Quit)
+            } else if self.waiting.is_some() {
                 self.waiting.take()
             } else if idle {
                 match self.inbox.recv_timeout(Duration::from_millis(200)) {
                     Ok(request) => Some(request),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(Request::Quit),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => Some(Request::Quit),
                 }
             } else {
                 match self.inbox.try_recv() {
@@ -463,9 +550,23 @@ impl Worker {
                 if let Request::Volume(steps) = &mut request {
                     *steps = self.gathered(*steps);
                 }
+                let carry_on = self.obey(request);
+                self.publish();
+                if !carry_on {
+                    return;
+                }
+                continue;
+            }
+            if idle {
+                if let Some(output) = self.output.as_mut() {
+                    output.idle();
+                }
+                continue;
+            }
+            if self.to_open {
                 // The card is opened the first time something is to be
                 // played, and tried again each time until it has opened.
-                if matches!(request, Request::Play { .. }) && self.output.is_none() {
+                if self.output.is_none() {
                     match make_output() {
                         Ok(output) => {
                             self.output = Some(output);
@@ -477,14 +578,8 @@ impl Worker {
                         }
                     }
                 }
-                let carry_on = self.obey(request);
+                self.open();
                 self.publish();
-                if !carry_on {
-                    return;
-                }
-                continue;
-            }
-            if idle {
                 continue;
             }
 
@@ -515,10 +610,7 @@ impl Worker {
                         let _ = output.finish();
                     }
                     self.close(End::Finished);
-                    if !last {
-                        self.index += 1;
-                        self.open();
-                    }
+                    self.go_on();
                 }
                 Err((outputs, why)) => {
                     self.error = Some(why.clone());
@@ -526,9 +618,8 @@ impl Worker {
                     // A file that breaks off is passed over. Sound that
                     // stops being taken (headphones gone) is not the
                     // file's fault: playing stops there.
-                    if !outputs && self.index + 1 < self.queue.len() {
-                        self.index += 1;
-                        self.open();
+                    if !outputs {
+                        self.go_on();
                     }
                 }
             }

@@ -41,6 +41,9 @@ pub trait Output {
     fn resume(&mut self) -> Result<(), String>;
     /// Lets what has been written play out.
     fn finish(&mut self) -> Result<(), String>;
+    /// Called now and then while nothing is playing, for an output that has
+    /// something to keep an eye on. Must not wait for anything.
+    fn idle(&mut self) {}
     /// Times the output ran dry while playing.
     fn dropouts(&self) -> u32 {
         0

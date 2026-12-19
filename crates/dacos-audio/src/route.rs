@@ -6,7 +6,10 @@
 //!
 //! - **Set when a track starts:** the track goes to the other output. If
 //!   that will not start, the track plays through the main one and the other
-//!   is tried again every couple of seconds, a few times.
+//!   is tried again every couple of seconds, a few times. A try that took
+//!   long to fail is not repeated like that, because no music plays while it
+//!   lasts: the main output is left to play for a while, through the next
+//!   tracks too. Headphones connected afresh are tried at once all the same.
 //! - **Set in the middle of a track:** the main output is silenced and the
 //!   track carries on through the other.
 //! - **Cleared in the middle of a track** (the headphones went away), or the
@@ -19,6 +22,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::engine::{Output, Samples};
 
@@ -27,6 +31,11 @@ use crate::engine::{Output, Samples};
 const TRIES: u32 = 5;
 /// Seconds of music between those tries.
 const TRY_EVERY_S: u64 = 2;
+/// A try that fails after longer than this is one the listener has noticed:
+/// the Bluetooth service does not answer, and is waited for ten seconds.
+const LONG: Duration = Duration::from_secs(1);
+/// How long the other output is left alone after such a try.
+const REST: Duration = Duration::from_secs(60);
 
 pub struct Routed {
     main: Box<dyn Output>,
@@ -38,6 +47,10 @@ pub struct Routed {
     tries: u32,
     /// Frames still to be written to the main output before the next try.
     next_try: u64,
+    /// The other output is not tried before this.
+    resting: Option<Instant>,
+    long: Duration,
+    rest: Duration,
 }
 
 impl Routed {
@@ -50,7 +63,23 @@ impl Routed {
             format: None,
             tries: 0,
             next_try: 0,
+            resting: None,
+            long: LONG,
+            rest: REST,
         }
+    }
+
+    /// Whether the other output is to be left alone for now.
+    fn rests(&self) -> bool {
+        self.resting.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Nothing is connected, so the next connection gets its tries afresh,
+    /// and at once.
+    fn forget_tries(&mut self) {
+        self.tries = 0;
+        self.next_try = 0;
+        self.resting = None;
     }
 
     /// Starts the other output for the current track. Says why not, if not.
@@ -60,7 +89,14 @@ impl Routed {
         };
         self.tries += 1;
         self.next_try = u64::from(rate) * TRY_EVERY_S;
-        self.other.start(rate, channels, wide)?;
+        let asked = Instant::now();
+        if let Err(why) = self.other.start(rate, channels, wide) {
+            if asked.elapsed() >= self.long {
+                self.resting = Some(Instant::now() + self.rest);
+            }
+            return Err(why);
+        }
+        self.resting = None;
         // Whatever the main output still held is not to be heard as well.
         let _ = self.main.pause();
         self.on_other = true;
@@ -74,7 +110,9 @@ impl Output for Routed {
         self.on_other = false;
         self.tries = 0;
         self.next_try = 0;
-        if self.wanted.load(Ordering::Relaxed) {
+        if !self.wanted.load(Ordering::Relaxed) {
+            self.forget_tries();
+        } else if !self.rests() {
             match self.take_over() {
                 Ok(()) => return Ok(()),
                 Err(why) => eprintln!(
@@ -100,10 +138,12 @@ impl Output for Routed {
             return wrote;
         }
         if !wanted {
-            // The next connection gets its tries afresh, and at once.
-            self.tries = 0;
-            self.next_try = 0;
-        } else if self.tries < TRIES && self.next_try == 0 && self.take_over().is_ok() {
+            self.forget_tries();
+        } else if self.resting.is_none()
+            && self.tries < TRIES
+            && self.next_try == 0
+            && self.take_over().is_ok()
+        {
             return self.other.write(samples);
         }
         self.main.write(samples)?;
@@ -145,6 +185,14 @@ impl Output for Routed {
         }
     }
 
+    fn idle(&mut self) {
+        if !self.wanted.load(Ordering::Relaxed) {
+            self.forget_tries();
+        }
+        self.main.idle();
+        self.other.idle();
+    }
+
     fn dropouts(&self) -> u32 {
         self.main.dropouts()
     }
@@ -164,6 +212,8 @@ mod tests {
         log: Log,
         /// `start` fails this many times before it works.
         refuses: u32,
+        /// How long it takes to.
+        dawdles: Duration,
         /// `write` fails.
         broken: Arc<AtomicBool>,
     }
@@ -181,6 +231,7 @@ mod tests {
         fn start(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
             if self.refuses > 0 {
                 self.refuses -= 1;
+                std::thread::sleep(self.dawdles);
                 self.note("refuses".into());
                 return Err("not ready".into());
             }
@@ -226,6 +277,11 @@ mod tests {
 
     impl Rig {
         fn new(other_refuses: u32) -> Rig {
+            Rig::slow(other_refuses, Duration::ZERO)
+        }
+
+        /// The other output takes `other_dawdles` to refuse.
+        fn slow(other_refuses: u32, other_dawdles: Duration) -> Rig {
             let log = Log::default();
             let wanted = Arc::new(AtomicBool::new(false));
             let other_broken = Arc::new(AtomicBool::new(false));
@@ -233,12 +289,14 @@ mod tests {
                 name: "dac",
                 log: log.clone(),
                 refuses: 0,
+                dawdles: Duration::ZERO,
                 broken: Arc::default(),
             };
             let other = Noting {
                 name: "bt",
                 log: log.clone(),
                 refuses: other_refuses,
+                dawdles: other_dawdles,
                 broken: other_broken.clone(),
             };
             Rig {
@@ -417,5 +475,42 @@ mod tests {
         }
         let tries = rig.seen().iter().filter(|l| *l == "bt refuses").count();
         assert_eq!(tries, TRIES as usize);
+    }
+
+    /// Starts a track, plays three seconds of it, and says what was asked of
+    /// the outputs other than the writing.
+    fn a_track(rig: &mut Rig) -> Vec<String> {
+        rig.routed.start(8, 2, false).unwrap();
+        for _ in 0..6 {
+            rig.routed.write(Samples::S16(&BLOCK)).unwrap();
+        }
+        let mut seen = rig.seen();
+        seen.retain(|what| !what.contains("write"));
+        seen
+    }
+
+    #[test]
+    fn headphones_that_do_not_answer_are_waited_for_once_and_not_for_every_track() {
+        let mut rig = Rig::slow(2, Duration::from_millis(30));
+        rig.routed.long = Duration::from_millis(20);
+        rig.connect(true);
+        assert_eq!(a_track(&mut rig), ["bt refuses", "dac start 8 2 false"]);
+        // Left alone, in this track and through the next ones.
+        assert_eq!(a_track(&mut rig), ["dac start 8 2 false"]);
+        assert_eq!(a_track(&mut rig), ["dac start 8 2 false"]);
+
+        // Switched off and on again with nothing playing: tried at once.
+        rig.connect(false);
+        rig.routed.idle();
+        rig.connect(true);
+        assert_eq!(a_track(&mut rig), ["bt refuses", "dac start 8 2 false"]);
+
+        // And once they have been left alone for long enough, at the start
+        // of a track and not in the middle of one.
+        rig.routed.resting = Some(Instant::now());
+        rig.routed.write(Samples::S16(&BLOCK)).unwrap();
+        assert_eq!(rig.seen(), ["dac write 8"]);
+        assert_eq!(a_track(&mut rig), ["bt start 8 2 false", "dac pause"]);
+        assert!(rig.routed.resting.is_none());
     }
 }
