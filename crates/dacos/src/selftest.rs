@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
+use dacos_audio::{Converter, Samples};
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, build, catalog, demo};
 use dacos_ui::{HEIGHT, TRANSITION_MS, Touch, Ui, WIDTH};
@@ -52,6 +53,11 @@ pub struct Report {
     /// Every frame after that, as a finger pulls it down: (mean, slowest).
     pub panel_frame_ms: (f64, f64),
     pub panel_checksum: u64,
+    /// Each thing a finger does, with covers.
+    pub kinds: Vec<crate::kinds::Kind>,
+    /// CD sound made ready for Bluetooth: the share of the processor, and
+    /// the time before each track in ms.
+    pub sound: (f64, f64),
     /// Peak resident memory of this process, where the system reports it.
     pub peak_memory_kb: Option<u64>,
 }
@@ -81,6 +87,28 @@ pub(crate) fn peak_memory_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Brings two seconds of CD sound to what Bluetooth headphones usually take
+/// (48 kHz), in the blocks a decoder gives. Returns the share of the
+/// processor that takes while playing, and the time to get ready for a track.
+fn sound_for_bluetooth() -> (f64, f64) {
+    const RATE: u32 = 44_100;
+    let block: Vec<i16> = (0..2 * 4096).map(|n| (n * 7919 % 20_000) as i16).collect();
+    let start = Instant::now();
+    let mut converter = std::hint::black_box(Converter::new(RATE, 2, 48_000, 2));
+    let ready_ms = ms_since(start);
+    converter.set_gain(0.3);
+    let mut out = Vec::new();
+    let start = Instant::now();
+    let blocks = 2 * RATE as usize / 4096;
+    for _ in 0..blocks {
+        out.clear();
+        converter.convert(Samples::S16(&block), &mut out);
+        std::hint::black_box(&out);
+    }
+    let played_ms = blocks as f64 * 4096.0 / f64::from(RATE) * 1e3;
+    (ms_since(start) / played_ms, ready_ms)
 }
 
 /// Runs the self-test. `raw` is where to write the home screen, if anywhere:
@@ -164,6 +192,8 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
         return Err("the panel did not come to rest".to_string());
     }
     let panel_checksum = checksum(ui.frame().iter().copied());
+    let kinds = crate::kinds::run(ui)?;
+    let sound = sound_for_bluetooth();
 
     Ok(Report {
         target: format!(
@@ -191,6 +221,8 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
         panel_first_ms,
         panel_frame_ms: mean_and_max(&pulled),
         panel_checksum,
+        kinds,
+        sound,
         peak_memory_kb: peak_memory_kb(),
     })
 }
@@ -252,6 +284,13 @@ impl Report {
             self.panel_checksum
         );
         let _ = writeln!(out);
+        let _ = writeln!(out, "{}", crate::kinds::to_text(&self.kinds));
+        let (share, ready) = self.sound;
+        let _ = writeln!(
+            out,
+            "Sound for Bluetooth, 44.1 to 48 kHz: {:.1}% of the processor, {ready:.1} ms before a track\n",
+            share * 100.0
+        );
         match self.peak_memory_kb {
             Some(kb) => {
                 let _ = writeln!(
@@ -311,6 +350,7 @@ mod tests {
             "home frame checksum",
             "list step",
             "panel, per frame",
+            "skip with a swipe",
             "Peak memory",
         ] {
             assert!(text.contains(needle), "{needle}");

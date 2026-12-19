@@ -4,7 +4,8 @@
 //! runs the interface on the invented library and presses buttons on a
 //! timetable (down the home list, into a mix, down its list, play a track,
 //! skip, back out), drawing every changed frame to the panel and timing each
-//! part: rendering, copying into the screen's memory, and the page flip.
+//! part: rendering, copying into the screen's memory, and waiting for the
+//! panel.
 //!
 //! It reads no keys and no touch, and it does not stop whatever else draws
 //! to the screen: pause the stock player first, or the two will draw over
@@ -20,6 +21,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::cost::{self, Cost};
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, build, catalog, demo};
 use dacos_ui::{Boot, Ui};
@@ -64,6 +66,11 @@ const TOUR: &[(u32, Button, Press)] = &[
     (10_000, Button::Play, Press::Long),
     (11_000, Button::Play, Press::Long),
 ];
+/// The panel's beat, in whole milliseconds.
+const BEAT_MS: u32 = 17;
+/// The panel takes 16.8 ms for a picture. A frame that took longer than that,
+/// and a little for the clock, left the picture before it on show too long.
+pub const ON_TIME_MS: f64 = 18.0;
 /// The tour starts again after this long.
 const TOUR_MS: u32 = 12_000;
 
@@ -84,6 +91,23 @@ fn spread(samples: &[f64]) -> Spread {
     }
 }
 
+/// The frames that belonged to one thing the interface does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Kind {
+    pub name: &'static str,
+    pub frames: usize,
+    pub late: usize,
+    pub slowest: f64,
+}
+
+impl Kind {
+    fn count(&mut self, took: f64, late: bool) {
+        self.frames += 1;
+        self.late += usize::from(late);
+        self.slowest = self.slowest.max(took);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     pub device: String,
@@ -96,17 +120,39 @@ pub struct Report {
     pub render: Spread,
     /// Copying it into the screen's memory.
     pub copy: Spread,
-    /// The page flip that shows it.
+    /// Waiting for the panel to have taken in the picture before it.
     pub flip: Spread,
     /// All three together.
     pub total: Spread,
-    /// Frames whose total was longer than one 30 fps period.
+    /// Frames that came later than the panel could have shown them
+    /// ([`ON_TIME_MS`]).
     pub late: usize,
     pub presses: usize,
     /// Live mode: from the kernel seeing a key go down to the frame that
     /// answers it being on the panel. Empty in the scripted tour.
     pub press_to_shown: Spread,
     pub press_samples: usize,
+    /// Live mode: how often the touch panel reports a moving finger, as the
+    /// middle one of the times between two reports. Zero if none moved.
+    pub touch_every: f64,
+    /// Live mode: the frames by what they belonged to.
+    pub kinds: Vec<Kind>,
+    /// Live mode: the frames over [`SLOW_MS`], the first hundred of them.
+    pub slow: Vec<Slow>,
+}
+
+/// A frame this long is seen as a catch, and is told of by itself.
+const SLOW_MS: f64 = 50.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Slow {
+    /// Since the interface started.
+    pub at_s: f64,
+    pub name: &'static str,
+    pub took: f64,
+    pub render: f64,
+    /// Of the rendering: the processor's time, and waits for the card.
+    pub cost: Cost,
 }
 
 impl Report {
@@ -131,7 +177,7 @@ impl Report {
         for (name, s) in [
             ("render", self.render),
             ("copy to the screen", self.copy),
-            ("page flip", self.flip),
+            ("wait for the panel", self.flip),
             ("all of a frame", self.total),
         ] {
             let _ = writeln!(
@@ -147,9 +193,16 @@ impl Report {
                 self.press_to_shown.mean, self.press_samples, self.press_to_shown.slowest
             );
         }
+        if self.touch_every > 0.0 {
+            let _ = writeln!(
+                out,
+                "  a moving finger        {:>6.1} ms  between two reports of it",
+                self.touch_every
+            );
+        }
         let _ = writeln!(
             out,
-            "  frames over 33 ms      {:>6}    ({:.1}%)",
+            "  frames shown late      {:>6}    ({:.1}%)",
             self.late,
             if self.frames == 0 {
                 0.0
@@ -157,6 +210,20 @@ impl Report {
                 self.late as f64 * 100.0 / self.frames as f64
             }
         );
+        for kind in &self.kinds {
+            let _ = writeln!(
+                out,
+                "    {:<24} {:>4} of {:>5}, slowest {:.1} ms",
+                kind.name, kind.late, kind.frames, kind.slowest
+            );
+        }
+        for slow in &self.slow {
+            let _ = writeln!(
+                out,
+                "  at {:>6.1} s {:>6.0} ms, {}: made in {:.0}, processor {:.0}, {} reads",
+                slow.at_s, slow.took, slow.name, slow.render, slow.cost.cpu_ms, slow.cost.reads
+            );
+        }
         out
     }
 }
@@ -164,8 +231,13 @@ impl Report {
 /// Where frames go. The panel on the player; a counter in tests.
 pub trait Screen {
     /// Shows `frame` (240×320, RGB 5-6-5, row by row). Returns how long the
-    /// copy and the flip took.
+    /// copy took, and the wait for the picture before it to be out of the
+    /// way.
     fn present(&mut self, frame: &[u16]) -> Result<(Duration, Duration), String>;
+    /// How long after `present` returns the picture is all on the panel.
+    fn sending(&self) -> Duration {
+        Duration::ZERO
+    }
     fn describe(&self) -> String;
 }
 
@@ -269,14 +341,12 @@ pub fn tour(
         if changed {
             must_draw = false;
             let (copied, flipped) = screen.present(ui.frame())?;
-            let done = now_ms();
+            let took = rendered - tick_start + (copied + flipped).as_secs_f64() * 1000.0;
             render.push(rendered - tick_start);
             copy.push(copied.as_secs_f64() * 1000.0);
             flip.push(flipped.as_secs_f64() * 1000.0);
-            total.push(done - tick_start);
-            if done - tick_start > FRAME.as_secs_f64() * 1000.0 {
-                late += 1;
-            }
+            total.push(took);
+            late += usize::from(took > ON_TIME_MS);
         }
         let used = Duration::from_secs_f64((now_ms() - tick_start).max(0.0) / 1000.0);
         wait(FRAME.saturating_sub(used));
@@ -295,6 +365,9 @@ pub fn tour(
         presses,
         press_to_shown: Spread::default(),
         press_samples: 0,
+        touch_every: 0.0,
+        kinds: Vec::new(),
+        slow: Vec::new(),
     })
 }
 
@@ -327,8 +400,13 @@ pub fn live(
     let start = now_ms();
     let mut last = start;
     let mut must_draw = true;
+    let mut kinds: Vec<Kind> = Vec::new();
+    let mut slow: Vec<Slow> = Vec::new();
+    let (mut moves, mut moved_at): (Vec<f64>, Option<f64>) = (Vec::new(), None);
+    let mut began = false;
     loop {
         let tick_start = now_ms();
+        let before = cost::so_far();
         if tick_start - start >= f64::from(seconds) * 1000.0 {
             log("time is up");
             break;
@@ -363,7 +441,12 @@ pub fn live(
             break;
         }
         for contact in touches.contacts() {
-            if contact.kind != dacos_ui::Touch::Move {
+            if contact.kind == dacos_ui::Touch::Move {
+                if let Some(before) = moved_at.replace(contact.at_ms) {
+                    moves.push(contact.at_ms - before);
+                }
+            } else {
+                moved_at = None;
                 log(&format!(
                     "touch {:?} at {:.0},{:.0}",
                     contact.kind, contact.x, contact.y
@@ -379,26 +462,52 @@ pub fn live(
             ui.button(button, press);
         }
 
-        let step = (tick_start - last).round().max(0.0) as u32;
+        let mut step = (tick_start - last).round().max(0.0) as u32;
+        if began {
+            // A motion's first frame draws a whole new screen. Whatever that
+            // took beyond a frame's time is not counted, or the motion would
+            // jump ahead on its second.
+            step = step.min(BEAT_MS);
+        }
         last = tick_start;
         let changed = ui.advance(step.max(1)) || must_draw;
+        began = changed && ui.motion_began();
         let rendered = now_ms();
+        let spent = cost::so_far().since(before);
         ticks += 1;
         if changed {
             must_draw = false;
             let (copied, flipped) = screen.present(ui.frame())?;
-            let done = now_ms();
+            let took = rendered - tick_start + (copied + flipped).as_secs_f64() * 1000.0;
             if let Some(pressed_at) = answering.take() {
-                latency.push(wall_ms() - pressed_at);
+                latency.push(wall_ms() - pressed_at + screen.sending().as_secs_f64() * 1000.0);
             }
             render.push(rendered - tick_start);
             copy.push(copied.as_secs_f64() * 1000.0);
             flip.push(flipped.as_secs_f64() * 1000.0);
-            total.push(done - tick_start);
-            if done - tick_start > FRAME.as_secs_f64() * 1000.0 {
-                late += 1;
+            total.push(took);
+            let was_late = took > ON_TIME_MS;
+            late += usize::from(was_late);
+            let name = ui.doing();
+            let at = kinds.iter().position(|k| k.name == name);
+            let at = at.unwrap_or_else(|| {
+                kinds.push(Kind {
+                    name,
+                    ..Kind::default()
+                });
+                kinds.len() - 1
+            });
+            kinds[at].count(took, was_late);
+            if took > SLOW_MS && slow.len() < 100 {
+                slow.push(Slow {
+                    at_s: (tick_start - start) / 1000.0,
+                    name,
+                    took,
+                    render: rendered - tick_start,
+                    cost: spent,
+                });
             }
-        } else {
+        } else if !ui.is_animating() {
             // A press that changed nothing on screen has no frame to wait for.
             answering = None;
         }
@@ -407,6 +516,7 @@ pub fn live(
         let used = Duration::from_secs_f64((now_ms() - tick_start).max(0.0) / 1000.0);
         wait(KEY_POLL.saturating_sub(used));
     }
+    moves.sort_by(f64::total_cmp);
     Ok(Report {
         device: device.to_string(),
         panel: screen.describe(),
@@ -421,15 +531,32 @@ pub fn live(
         presses,
         press_to_shown: spread(&latency),
         press_samples: latency.len(),
+        touch_every: moves.get(moves.len() / 2).copied().unwrap_or(0.0),
+        kinds,
+        slow,
     })
 }
 
 #[cfg(target_os = "linux")]
 mod panel {
     //! The Linux framebuffer (`/dev/fb0`): two pages, drawn to in turn.
+    //!
+    //! The panel has a memory of its own, and a page flip sends it a page.
+    //! That takes 16.8 ms whenever it is asked for (there is no beat it
+    //! waits for; measured 2026-12-19), and the kernel holds the caller for
+    //! all of it while the processor has nothing to do. So the flips are
+    //! made by a thread of their own, and the next frame is drawn meanwhile:
+    //! a frame made in less than 16.8 ms then follows the last one without
+    //! a gap, 60 a second, where drawing and sending in turn gave 40.
+    //!
+    //! That thread goes before all others, or the music would hold it up by
+    //! some milliseconds at every other frame. It asks for little: 0.4 ms of
+    //! the processor a frame.
 
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use dacos_ui::{HEIGHT, WIDTH};
@@ -504,9 +631,17 @@ mod panel {
         reserved: [u16; 2],
     }
 
+    /// What the panel takes for one page.
+    const SENDING: Duration = Duration::from_micros(16_800);
+
     pub struct Panel {
-        file: File,
-        var: Var,
+        /// The thread that flips: where each flip is asked for, by the row
+        /// its page starts at, and where it says how it went.
+        flips: Option<Sender<u32>>,
+        flipped: Receiver<Result<Instant, String>>,
+        thread: Option<JoinHandle<()>>,
+        /// Flips asked for and not heard of since.
+        sending: usize,
         name: String,
         memory: *mut u8,
         length: usize,
@@ -602,9 +737,28 @@ mod panel {
             let name = String::from_utf8_lossy(&fix.id)
                 .trim_end_matches('\0')
                 .to_string();
+            let (flips, asked) = channel::<u32>();
+            let (tell, flipped) = channel();
+            let thread = std::thread::Builder::new()
+                .name("panel".into())
+                .spawn(move || {
+                    crate::run::at_once();
+                    for yoffset in asked {
+                        let mut var = var;
+                        var.xoffset = 0;
+                        var.yoffset = yoffset;
+                        let went = ioctl(&file, FBIOPAN_DISPLAY, &mut var, "flipping the page");
+                        if tell.send(went.map(|()| Instant::now())).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("starting the panel's thread: {e}"))?;
             Ok(Panel {
-                file,
-                var,
+                flips: Some(flips),
+                flipped,
+                thread: Some(thread),
+                sending: 0,
                 name,
                 memory,
                 length,
@@ -616,11 +770,29 @@ mod panel {
             })
         }
 
+        /// Asks for the page that starts at row `yoffset` to be sent, after
+        /// whatever is being sent now.
         fn flip_to(&mut self, yoffset: u32) -> Result<(), String> {
-            let mut var = self.var;
-            var.xoffset = 0;
-            var.yoffset = yoffset;
-            ioctl(&self.file, FBIOPAN_DISPLAY, &mut var, "flipping the page")
+            if !self.flips.as_ref().is_some_and(|f| f.send(yoffset).is_ok()) {
+                return Err(Self::gone());
+            }
+            self.sending += 1;
+            Ok(())
+        }
+
+        /// Waits until no more than `left` pages are still to be sent.
+        /// Returns when the last one it waited for was, if any.
+        fn settle(&mut self, left: usize) -> Result<Option<Instant>, String> {
+            let mut sent = None;
+            while self.sending > left {
+                self.sending -= 1;
+                sent = Some(self.flipped.recv().map_err(|_| Self::gone())??);
+            }
+            Ok(sent)
+        }
+
+        fn gone() -> String {
+            "the panel's thread is gone".into()
         }
     }
 
@@ -636,7 +808,13 @@ mod panel {
             if frame.len() != WIDTH * HEIGHT {
                 return Err(format!("a frame of {} pixels", frame.len()));
             }
-            // Draw to the page that is not on show, then flip to it.
+            let mut waited = Duration::ZERO;
+            if self.pages == 1 {
+                let start = Instant::now();
+                self.settle(0)?;
+                waited = start.elapsed();
+            }
+            // Draw to the page that is not being sent.
             let page = (self.showing + 1) % self.pages;
             let start = Instant::now();
             // SAFETY: the mapping is `length` bytes long and nothing else in
@@ -649,10 +827,20 @@ mod panel {
                     bytes.copy_from_slice(&pixel.to_le_bytes());
                 }
             }
-            let copied = start.elapsed();
+            // It is handed over before waiting for the one ahead of it, so
+            // that the panel's thread goes from one to the next by itself,
+            // however late this one wakes up.
             self.flip_to((page * HEIGHT) as u32)?;
             self.showing = page;
-            Ok((copied, start.elapsed() - copied))
+            let handed = Instant::now();
+            if let Some(sent) = self.settle(1)? {
+                waited += sent.saturating_duration_since(handed);
+            }
+            Ok((handed - start, waited))
+        }
+
+        fn sending(&self) -> Duration {
+            SENDING
         }
 
         fn describe(&self) -> String {
@@ -665,11 +853,17 @@ mod panel {
 
     impl Drop for Panel {
         fn drop(&mut self) {
-            // Put back what was there.
+            // Put back what was there, once nothing is being sent.
+            let _ = self.settle(0);
             // SAFETY: as in `present`.
             let memory = unsafe { std::slice::from_raw_parts_mut(self.memory, self.length) };
             memory.copy_from_slice(&self.before);
             let _ = self.flip_to(self.before_yoffset);
+            let _ = self.settle(0);
+            self.flips = None;
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
             // SAFETY: `memory` came from `mmap` with this length and is not
             // used after this.
             unsafe { libc::munmap(self.memory.cast(), self.length) };
@@ -719,6 +913,14 @@ pub fn run_live_with(
 #[cfg(target_os = "linux")]
 pub fn open_panel(device: &std::path::Path) -> Result<panel::Panel, String> {
     panel::Panel::open(device)
+}
+
+/// The panel as a screen that can be handed about.
+pub fn open_screen(device: &std::path::Path) -> Result<Box<dyn Screen>, String> {
+    #[cfg(target_os = "linux")]
+    return Ok(Box::new(panel::Panel::open(device)?));
+    #[cfg(not(target_os = "linux"))]
+    Err(format!("no panel at {} on this system", device.display()))
 }
 
 /// The same on a panel already open (`dacos run`, which has shown the

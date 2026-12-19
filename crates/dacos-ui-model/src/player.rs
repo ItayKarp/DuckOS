@@ -32,6 +32,11 @@ pub enum PlayedFrom {
 
 pub trait Player {
     fn state(&self) -> PlayerState;
+    /// The track at `index` in the queue, if there is one and the player
+    /// knows.
+    fn queued(&self, _index: usize) -> Option<TrackId> {
+        None
+    }
     /// Replaces the queue and starts playing at `start`, which is the track
     /// the listener chose.
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom);
@@ -90,6 +95,10 @@ impl Player for FakePlayer {
             queue_index: self.index,
             queue_len: self.queue.len(),
         }
+    }
+
+    fn queued(&self, index: usize) -> Option<TrackId> {
+        self.queue.get(index).map(|&(track, _)| track)
     }
 
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, _from: PlayedFrom) {

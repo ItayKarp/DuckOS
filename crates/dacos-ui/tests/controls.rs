@@ -130,6 +130,9 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert!(ui.advance(16));
     let a_little = ui.frame().to_vec();
     assert!(a_little != home);
+    // (The panel itself is drawn on the second frame, unseen as yet.)
+    ui.advance(16);
+    assert!(same(ui.frame(), &a_little));
     // It is where the finger is: still while that rests, further when it
     // goes on, and back to the same place when it comes back.
     assert!(!ui.advance(16), "a finger at rest needs no new frame");

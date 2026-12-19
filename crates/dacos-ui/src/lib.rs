@@ -167,6 +167,18 @@ struct SkipSlide {
     until_ms: u64,
 }
 
+/// Nothing is drawn until what Now Playing is to show is ready.
+#[derive(Debug, Clone, Copy)]
+struct Hold {
+    since_ms: u64,
+    until_ms: u64,
+}
+
+/// How long a song that was chosen, or skipped to, waits for its cover before
+/// Now Playing is shown without it. A cover kept on the card is there, and
+/// the screen made from it, in about half of this on the player.
+const HOLD_MS: u64 = 120;
+
 struct Transition {
     motion: Motion,
     /// The frame that was on screen when the transition began.
@@ -208,9 +220,21 @@ pub struct Ui {
     /// The panel is on its way down or up, or held by a finger.
     pull: Option<pull::Pull>,
     backdrop: Option<Backdrop>,
-    /// The album Now Playing's glow was last made for, while it is open, and
-    /// whether from its cover (if not, from its colour).
-    shown_glow: Option<(AlbumId, bool)>,
+    /// The glass made when a finger came down at the top edge, in case it
+    /// goes on to pull the panel.
+    frosted: Option<glass::Frost>,
+    /// It is to be made from the next frame.
+    frost_wanted: bool,
+    /// The panel has just been taken hold of and not been drawn yet.
+    panel_undrawn: bool,
+    /// The album Now Playing last had its cover and its ground set for, and
+    /// whether they are the ones made from its cover (if not, they stand in).
+    shown_setting: Option<(AlbumId, bool)>,
+    hold: Option<Hold>,
+    /// A motion has been asked for and its first frame not been made yet.
+    begins: bool,
+    /// The last frame was a motion's first.
+    began: bool,
     /// The album covers at hand. Lists ask for more while they are read.
     shelf: RefCell<art::Shelf>,
     /// The button focus bar is visible. It hides when the screen is touched.
@@ -419,7 +443,13 @@ impl Ui {
             transition: None,
             pull: None,
             backdrop: None,
-            shown_glow: None,
+            frosted: None,
+            frost_wanted: false,
+            panel_undrawn: false,
+            shown_setting: None,
+            hold: None,
+            begins: false,
+            began: false,
             shelf: RefCell::default(),
             show_focus: true,
             metrics,
@@ -452,7 +482,12 @@ impl Ui {
 
     /// The current frame: `WIDTH × HEIGHT` RGB565 pixels, row by row.
     pub fn frame(&self) -> &[u16] {
-        if self.transition.is_some() || self.pull.is_some() {
+        if let (Some(hold), Some(t)) = (&self.hold, &self.transition)
+            && t.start_ms >= hold.since_ms
+        {
+            // The motion waits for its screen: it has no frame yet.
+            &t.from
+        } else if self.transition.is_some() || self.pull.is_some() {
             &self.out
         } else {
             bytemuck::cast_slice(&self.scene)
@@ -463,8 +498,36 @@ impl Ui {
     /// host should keep calling [`advance`](Self::advance) at frame rate.
     pub fn is_animating(&self) -> bool {
         self.transition.is_some()
+            || self.hold.is_some()
             || self.pull.as_ref().is_some_and(|pull| !pull.is_held())
             || self.view.window().has_active_animations()
+    }
+
+    /// True if the last frame was the first of a motion. It is the one that
+    /// draws a whole new screen and may take longer than a frame should. A
+    /// host that keeps real time should then not count that time in the next
+    /// step, so that the motion begins at its beginning and does not jump.
+    pub fn motion_began(&self) -> bool {
+        self.began
+    }
+
+    /// What the last frame belonged to, for timing frames by kind.
+    pub fn doing(&self) -> &'static str {
+        if self.began {
+            return "the first of a motion";
+        }
+        if self.pull.is_some() {
+            return "the panel moving";
+        }
+        match (&self.transition, self.app.page()) {
+            (Some(t), _) => match t.motion {
+                Motion::NextTrack | Motion::PreviousTrack => "sliding to a track",
+                _ => "sliding to a screen",
+            },
+            (None, Page::List(_)) => "on a list",
+            (None, Page::NowPlaying) => "on Now Playing",
+            (None, Page::Controls(_)) => "on the panel",
+        }
     }
 
     /// Starts the interface from `frame`, which is what the panel shows now
@@ -498,7 +561,11 @@ impl Ui {
     pub fn set_covers(&mut self, covers: Box<dyn Covers>) {
         let theme = self.view.global::<Theme>();
         let radii = (theme.get_thumb_radius(), theme.get_now_art_radius());
-        self.shelf = RefCell::new(art::Shelf::new(covers, radii.0, radii.1));
+        let layout = art::Layout {
+            art: art_place(&theme),
+            blocks: skip_blocks(&theme),
+        };
+        self.shelf = RefCell::new(art::Shelf::new(covers, radii.0, radii.1, layout));
         self.sync_window(true);
     }
 
@@ -587,6 +654,8 @@ impl Ui {
             Touch::Down => {
                 self.gesture.down(x, y);
                 self.swallow_touch = false;
+                let still = self.transition.is_none() && self.pull.is_none();
+                self.frost_wanted = y < PULL_BAND && still && !self.app.controls_open();
                 if self.show_focus {
                     self.show_focus = false;
                     self.view.set_list_focus(-1);
@@ -633,6 +702,8 @@ impl Ui {
             }
             Touch::Up => {
                 self.gesture.up();
+                self.frost_wanted = false;
+                self.frosted = None;
                 self.let_go();
                 if std::mem::take(&mut self.swallow_touch) {
                     return;
@@ -680,6 +751,10 @@ impl Ui {
         let Some((x0, y0)) = self.gesture.start() else {
             return false;
         };
+        if self.hold.is_some() {
+            // There is no screen to pull it over yet; in a moment there is.
+            return false;
+        }
         let (dx, dy) = (x - x0, y - y0);
         if dy.abs() < pull::SLOP || dy.abs() < gesture::STRAIGHTNESS * dx.abs() {
             return false;
@@ -706,6 +781,7 @@ impl Ui {
         if !closing {
             let effect = self.app.open_controls();
             self.apply(effect);
+            self.panel_undrawn = true;
         }
         let shown = self.pull.as_ref().map_or(1.0, pull::Pull::shown);
         let mut pull = pull::Pull::held(shown, y0, self.clock_ms.get());
@@ -784,14 +860,25 @@ impl Ui {
         self.sync_player();
         self.sync_volume();
         self.sync_bluetooth();
+        if self.hold.is_some() {
+            self.began = false;
+            self.shelf.get_mut().step();
+            return false;
+        }
+        self.began = std::mem::take(&mut self.begins);
 
         slint::platform::update_timers_and_animations();
         // A flick may have scrolled the list since the last frame.
         self.sync_window(false);
         let scene = &mut self.scene;
-        let drew = self.window.draw_if_needed(|renderer| {
-            renderer.render(scene.as_mut_slice(), WIDTH);
-        });
+        // The panel is not seen on the first frame of its way down, only the
+        // screen under it frosting over. It is drawn on the next.
+        let unseen = std::mem::take(&mut self.panel_undrawn)
+            && self.pull.as_ref().is_some_and(|pull| pull.shown() < 0.3);
+        let drew = !unseen
+            && self.window.draw_if_needed(|renderer| {
+                renderer.render(scene.as_mut_slice(), WIDTH);
+            });
 
         let now = self.clock_ms.get();
         let changed = match &self.transition {
@@ -844,8 +931,21 @@ impl Ui {
             self.backdrop = None;
             self.view.set_panel_glass(slint::Image::default());
         }
+        if std::mem::take(&mut self.frost_wanted) && self.pull.is_none() {
+            // A finger at the top edge may be about to pull the panel. Made
+            // now, while nothing moves, the glass holds nothing up then.
+            self.frosted = Some(glass::frost(bytemuck::cast_slice(&self.scene)));
+        }
         if self.view.window().has_active_animations() {
             self.view.window().request_redraw();
+        } else if !changed
+            && self.transition.is_none()
+            && self.pull.is_none()
+            && self.gesture.start().is_none()
+        {
+            // Nothing moves and nobody touches: time to make ready what a
+            // skip would show.
+            self.shelf.get_mut().step();
         }
         changed
     }
@@ -888,8 +988,9 @@ impl Ui {
     /// The panel begins to come down over the screen that is showing.
     fn lower_panel(&mut self) {
         let under: Vec<u16> = bytemuck::cast_slice(&self.scene).to_vec();
+        let frosted = self.frosted.take();
         self.backdrop = Some(Backdrop {
-            frost: glass::frost(&under),
+            frost: frosted.unwrap_or_else(|| glass::frost(&under)),
             under,
             // Painted by `lay_cards`, when the panel's rows are known.
             cards: Vec::new(),
@@ -939,6 +1040,7 @@ impl Ui {
             panel,
             self.clock_ms.get(),
         ));
+        self.begins = true;
     }
 
     fn apply(&mut self, effect: Effect) {
@@ -1010,6 +1112,7 @@ impl Ui {
                     self.pull = None;
                 }
                 let slides = self.app.screen_on() && self.pull.is_none();
+                self.begins |= slides;
                 self.transition = slides.then(|| Transition {
                     motion,
                     from,
@@ -1204,6 +1307,81 @@ impl Ui {
         self.sync_window(true);
     }
 
+    /// Gives Now Playing its cover and its ground, and sees to it that the
+    /// ones it may need next are on their way.
+    ///
+    /// They are twice a frame's work for the player, so they are never made
+    /// while the screen moves. Usually they are ready. If not, everything is
+    /// held as it is, for [`HOLD_MS`] at the most, until they are; after that
+    /// the album's colour stands in, and gives way when the screen is still.
+    fn sync_setting(&mut self, album: AlbumId, tint: Tint) {
+        let open = self.view.get_screen() == 1;
+        let now = self.clock_ms.get();
+        let shelf = self.shelf.get_mut();
+        if !shelf.has_source() {
+            let wanted = open.then_some((album, false));
+            if wanted != self.shown_setting {
+                self.shown_setting = wanted;
+                let ground = open.then(|| self.stand_in(tint));
+                self.view.set_now_glow(ground.unwrap_or_default());
+            }
+            return;
+        }
+        // The neighbours only once this one is ready and looked at.
+        let ahead = shelf.setting(album).is_some() && (open || self.app.controls_open());
+        let next = if ahead {
+            self.app.neighbours()
+        } else {
+            [None, None]
+        };
+        shelf.expect(std::iter::once((album, tint)).chain(next.into_iter().flatten()));
+
+        let shown = self.shown_setting;
+        if let Some(setting) = shelf.setting(album) {
+            if shown != Some((album, true)) {
+                self.view.set_now_has_cover(setting.cover.is_some());
+                self.view
+                    .set_now_cover(setting.cover.clone().unwrap_or_default());
+                self.view.set_now_glow(setting.ground.clone());
+                self.shown_setting = Some((album, true));
+            }
+        } else if open && shown.is_none_or(|(of, _)| of != album) {
+            let may_wait = self.app.screen_on() && self.pull.is_none();
+            let hold = self.hold.unwrap_or(Hold {
+                since_ms: now,
+                until_ms: now + HOLD_MS,
+            });
+            if may_wait && now < hold.until_ms {
+                self.hold = Some(hold);
+                return;
+            }
+            let ground = self.stand_in(tint);
+            self.view.set_now_has_cover(false);
+            self.view.set_now_cover(slint::Image::default());
+            self.view.set_now_glow(ground);
+            self.shown_setting = Some((album, false));
+        }
+        if let Some(hold) = self.hold.take()
+            && let Some(t) = &mut self.transition
+        {
+            // The motion that waited begins now, and one that was under way
+            // goes on from where it was.
+            t.start_ms = if t.start_ms >= hold.since_ms {
+                now
+            } else {
+                t.start_ms + (now - hold.since_ms)
+            };
+        }
+    }
+
+    /// Now Playing's ground in the album's colour, all made at once.
+    fn stand_in(&self, tint: Tint) -> slint::Image {
+        let theme = self.view.global::<Theme>();
+        let mut ground = glass::glow(tint, art_place(&theme));
+        glass::lay(&skip_blocks(&theme), &mut ground);
+        glass::picture(&ground)
+    }
+
     /// Pushes playback state into the Slint properties. Values are rounded to
     /// what is visible (whole seconds, whole pixels) so nothing is redrawn
     /// more often than it changes on screen.
@@ -1212,6 +1390,7 @@ impl Ui {
             self.view.set_has_track(false);
             self.view.set_playing(false);
             self.shown_at = None;
+            self.hold = None;
             return;
         };
         let state = &np.state;
@@ -1232,6 +1411,7 @@ impl Ui {
                     from: self.frame().to_vec(),
                     start_ms: now,
                 });
+                self.begins = true;
             }
             self.shown_at = at;
         }
@@ -1239,40 +1419,13 @@ impl Ui {
         self.view.set_playing(state.playing);
         let shelf = self.shelf.get_mut();
         let thumb = shelf.thumb(np.album_id);
-        let full = shelf.full(np.album_id);
         // With a cover, the mini player's glass takes its colour.
         self.view
             .set_track_tint(color(thumb.as_ref().map_or(np.tint, |t| t.tint)));
         self.view.set_mini_has_cover(thumb.is_some());
         self.view
             .set_mini_cover(thumb.map(|t| t.image).unwrap_or_default());
-        self.view.set_now_has_cover(full.is_some());
-        self.view
-            .set_now_cover(full.map(|f| f.image.clone()).unwrap_or_default());
-        // Now Playing's glow is made when it is needed and let go when the
-        // screen is left, like the panel's glass.
-        let glow = (self.view.get_screen() == 1).then_some((np.album_id, full.is_some()));
-        if glow != self.shown_glow {
-            self.shown_glow = glow;
-            let picture = glow.map(|_| {
-                if let Some(full) = full {
-                    return full.glow();
-                }
-                let theme = self.view.global::<Theme>();
-                let art = (
-                    theme.get_now_art_x() as i32,
-                    (theme.get_status_h() + theme.get_now_art_y()) as i32,
-                    theme.get_now_art() as i32,
-                );
-                glass::glow(np.tint, art)
-            });
-            // Either way the glass of the two skip blocks is laid on it.
-            let picture = picture.map(|mut picture| {
-                glass::lay(&skip_blocks(&self.view.global::<Theme>()), &mut picture);
-                glass::picture(&picture)
-            });
-            self.view.set_now_glow(picture.unwrap_or_default());
-        }
+        self.sync_setting(np.album_id, np.tint);
         // From a mix, the header says why the track is there; otherwise where
         // it is in the queue.
         let header = if np.reason.is_empty() {
@@ -1456,6 +1609,16 @@ impl Ui {
         self.view
             .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
     }
+}
+
+/// Where the art lies on Now Playing: its left, its top on the panel and its
+/// size.
+fn art_place(theme: &Theme) -> (i32, i32, i32) {
+    (
+        theme.get_now_art_x() as i32,
+        (theme.get_status_h() + theme.get_now_art_y()) as i32,
+        theme.get_now_art() as i32,
+    )
 }
 
 /// The glass under Now Playing's two skip blocks. Whatever picture lies

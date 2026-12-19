@@ -9,10 +9,12 @@
 //! interface on the real panel, driven by a script and timed.
 
 mod bt;
+mod cost;
 mod covers;
 mod fbdemo;
 mod fonttest;
 mod keys;
+mod kinds;
 mod play;
 mod playlog;
 mod run;
@@ -46,8 +48,30 @@ fn main() -> ExitCode {
             let save = match raw.as_slice() {
                 [] => None,
                 [flag, path] if flag == "--raw" => Some(std::path::PathBuf::from(path)),
+                [flag, music, rest @ ..]
+                    if flag == "--music" && (rest.is_empty() || rest == ["--show"]) =>
+                {
+                    let music = std::path::Path::new(music);
+                    let screen = if rest.is_empty() {
+                        Ok(None)
+                    } else {
+                        fbdemo::open_screen(std::path::Path::new("/dev/fb0")).map(Some)
+                    };
+                    let timed = screen
+                        .and_then(|screen| kinds::run_on(music, &music.join(".dacos"), screen));
+                    return match timed {
+                        Ok(kinds) => {
+                            print!("{}", kinds::to_text(&kinds));
+                            ExitCode::SUCCESS
+                        }
+                        Err(message) => {
+                            eprintln!("dacos selftest: {message}");
+                            ExitCode::FAILURE
+                        }
+                    };
+                }
                 _ => {
-                    eprintln!("usage: dacos selftest [--raw <file>]");
+                    eprintln!("usage: dacos selftest [--raw <file> | --music <folder> [--show]]");
                     return ExitCode::from(64);
                 }
             };
@@ -328,6 +352,12 @@ fn main() -> ExitCode {
                 "selftest"
             );
             eprintln!("            --raw <file>  also write the home screen as 240×320 RGB565");
+            eprintln!(
+                "            --music <folder>  time the frames on music that DACOS has run on before"
+            );
+            eprintln!(
+                "            --show        with --music: on the panel, with the stock player paused"
+            );
             eprintln!(
                 "  {:<10}the interface on the real panel (/dev/fb0), scripted and timed",
                 "fbdemo"

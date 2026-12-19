@@ -26,7 +26,7 @@ pub mod service;
 pub mod volume;
 pub mod wav;
 
-pub use convert::Converter;
+pub use convert::{Converter, PIECE};
 pub use decode::{Decoder, Format};
 pub use engine::{Action, End, Output, Samples, TrackReport, play};
 pub use route::Routed;

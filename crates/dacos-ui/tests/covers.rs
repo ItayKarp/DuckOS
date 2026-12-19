@@ -113,7 +113,11 @@ fn check(ui: &Ui, name: &str) {
 
 fn press(ui: &mut Ui, button: Button) {
     ui.button(button, Press::Short);
-    ui.advance(TRANSITION_MS as u32 + 50);
+    ui.advance(16);
+    // Now Playing waits a moment for its cover, then moves.
+    while ui.is_animating() {
+        ui.advance(16);
+    }
     ui.advance(16);
 }
 

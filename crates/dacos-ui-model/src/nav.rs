@@ -420,6 +420,17 @@ impl App {
         Effect::Pushed
     }
 
+    /// The albums of the next track in the queue and of the one before, with
+    /// their colours: what a skip would show.
+    pub fn neighbours(&self) -> [Option<(AlbumId, Tint)>; 2] {
+        let at = self.player.state().queue_index;
+        [at.checked_add(1), at.checked_sub(1)].map(|at| {
+            let track = self.catalog.track(self.player.queued(at?)?)?;
+            let album = self.catalog.album(track.album)?;
+            Some((album.id, album.tint))
+        })
+    }
+
     /// The panel is down: on screen, or under a page that was opened from it.
     pub fn controls_open(&self) -> bool {
         self.stack.iter().any(|p| matches!(p, Page::Controls(_)))

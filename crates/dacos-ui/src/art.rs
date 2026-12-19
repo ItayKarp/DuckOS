@@ -3,7 +3,12 @@
 //! The renderer cannot clip a picture to a round-cornered shape, so the
 //! corners, and the thin light rim, are put into the picture when it
 //! arrives. Pictures are kept as long as they are likely to be wanted: the
-//! thumbnails of the last few screenfuls, and the one large cover.
+//! thumbnails of the last few screenfuls, and what Now Playing shows for the
+//! track that plays and the ones either side of it in the queue.
+//!
+//! What Now Playing shows takes the player about 30 ms to make, twice what a
+//! frame may take. So it is made ahead, in steps that each fit in a frame
+//! ([`Shelf::step`]), while nothing moves.
 
 use std::collections::HashMap;
 
@@ -26,9 +31,38 @@ pub(crate) struct Thumb {
     pub tint: Tint,
 }
 
-pub(crate) struct Full {
-    pub image: Image,
-    cover: Cover,
+/// What Now Playing shows of an album: its cover, if it has one, and what
+/// the screen lies on, with the glass of the skip blocks on it.
+#[derive(Clone)]
+pub(crate) struct Setting {
+    pub cover: Option<Image>,
+    pub ground: Image,
+}
+
+/// Where things are on Now Playing.
+#[derive(Clone)]
+pub(crate) struct Layout {
+    /// The art's left, top and size.
+    pub art: (i32, i32, i32),
+    pub blocks: [glass::Card; 2],
+}
+
+/// A setting on its way. From one to the next is one step.
+enum Making {
+    /// The cover has been asked for.
+    Asked,
+    NoCover,
+    Come(Cover),
+    Framed(Image, Cover),
+    Dimmed(Image, Vec<u16>),
+    Ground(Option<Image>, Vec<u16>),
+    Ready(Setting),
+}
+
+struct Slot {
+    album: AlbumId,
+    tint: Tint,
+    making: Making,
 }
 
 /// The covers at hand, and where the others come from.
@@ -41,15 +75,23 @@ pub(crate) struct Shelf {
     /// Every album asked for; `None` until there is an answer, and after it
     /// if the album has no picture.
     thumbs: HashMap<AlbumId, Option<Thumb>>,
-    full: Option<(AlbumId, Option<Full>)>,
+    /// The album that plays comes first.
+    settings: Vec<Slot>,
+    layout: Option<Layout>,
 }
 
 impl Shelf {
-    pub fn new(source: Box<dyn Covers>, thumb_radius: f32, full_radius: f32) -> Shelf {
+    pub fn new(
+        source: Box<dyn Covers>,
+        thumb_radius: f32,
+        full_radius: f32,
+        layout: Layout,
+    ) -> Shelf {
         Shelf {
             source: Some(source),
             thumb_radius,
             full_radius,
+            layout: Some(layout),
             ..Shelf::default()
         }
     }
@@ -68,14 +110,73 @@ impl Shelf {
         None
     }
 
-    /// The album's large cover, in the same way. One is kept.
-    pub fn full(&mut self, album: AlbumId) -> Option<&Full> {
-        let source = self.source.as_mut()?;
-        if self.full.as_ref().is_none_or(|(of, _)| *of != album) {
-            self.full = Some((album, None));
-            source.ask(album, Size::Full);
+    /// Says which albums Now Playing may have to show, the likeliest first.
+    /// What was made for any other is let go.
+    pub fn expect(&mut self, albums: impl IntoIterator<Item = (AlbumId, Tint)>) {
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
+        let mut before = std::mem::take(&mut self.settings);
+        for (album, tint) in albums {
+            if self.settings.iter().any(|slot| slot.album == album) {
+                continue;
+            }
+            let kept = before.iter().position(|slot| slot.album == album);
+            self.settings.push(match kept {
+                Some(at) => before.swap_remove(at),
+                None => {
+                    source.ask(album, Size::Full);
+                    Slot {
+                        album,
+                        tint,
+                        making: Making::Asked,
+                    }
+                }
+            });
         }
-        self.full.as_ref()?.1.as_ref()
+    }
+
+    /// What Now Playing shows of `album`, if it is ready.
+    pub fn setting(&self, album: AlbumId) -> Option<&Setting> {
+        let slot = self.settings.iter().find(|slot| slot.album == album)?;
+        match &slot.making {
+            Making::Ready(setting) => Some(setting),
+            _ => None,
+        }
+    }
+
+    /// There are covers to be had, so a setting is worth waiting for.
+    pub fn has_source(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// Takes the first setting that can go on one step further. Returns
+    /// false if there is nothing to do.
+    pub fn step(&mut self) -> bool {
+        let Some(layout) = &self.layout else {
+            return false;
+        };
+        let can = |slot: &&mut Slot| !matches!(slot.making, Making::Asked | Making::Ready(_));
+        let Some(slot) = self.settings.iter_mut().find(can) else {
+            return false;
+        };
+        slot.making = match std::mem::replace(&mut slot.making, Making::NoCover) {
+            Making::Come(cover) => Making::Framed(framed(&cover, self.full_radius), cover),
+            Making::Framed(image, cover) => Making::Dimmed(image, dimmed(&cover)),
+            Making::Dimmed(image, screen) => {
+                Making::Ground(Some(image), glass::frost(&screen).bare)
+            }
+            Making::NoCover => Making::Ground(None, glass::glow(slot.tint, layout.art)),
+            Making::Ground(cover, mut ground) => {
+                glass::lay(&layout.blocks, &mut ground);
+                Making::Ready(Setting {
+                    cover,
+                    ground: glass::picture(&ground),
+                })
+            }
+            done @ (Making::Asked | Making::Ready(_)) => done,
+        };
+        true
     }
 
     /// Takes in the covers that have become ready. Returns true if there is
@@ -83,11 +184,11 @@ impl Shelf {
     pub fn collect(&mut self) -> bool {
         let mut new_thumb = false;
         while let Some((album, size, cover)) = self.source.as_mut().and_then(|s| s.take()) {
-            let Some(cover) = cover else {
-                continue;
-            };
             match size {
                 Size::Thumb => {
+                    let Some(cover) = cover else {
+                        continue;
+                    };
                     let thumb = Thumb {
                         image: framed(&cover, self.thumb_radius),
                         tint: colour_of(&cover),
@@ -97,13 +198,11 @@ impl Shelf {
                 }
                 Size::Full => {
                     // One for a track that has been skipped past is dropped.
-                    if let Some((of, full)) = &mut self.full
-                        && *of == album
-                    {
-                        *full = Some(Full {
-                            image: framed(&cover, self.full_radius),
-                            cover,
-                        });
+                    let asked = |slot: &&mut Slot| {
+                        slot.album == album && matches!(slot.making, Making::Asked)
+                    };
+                    if let Some(slot) = self.settings.iter_mut().find(asked) {
+                        slot.making = cover.map_or(Making::NoCover, Making::Come);
                     }
                 }
             }
@@ -112,33 +211,28 @@ impl Shelf {
     }
 }
 
-impl Full {
-    /// The cover filling the screen, out of focus and darkened.
-    pub fn glow(&self) -> Vec<u16> {
-        let side = side_of(&self.cover);
-        // The middle of it, in the screen's shape.
-        let width = side * WIDTH / HEIGHT;
-        let left = (side - width) / 2;
-        let screen: Vec<u16> = (0..WIDTH * HEIGHT)
-            .map(|at| {
-                let (x, y) = (at % WIDTH, at / WIDTH);
-                let pixel = self.cover.pixels[y * side / HEIGHT * side + left + x * width / WIDTH];
-                dimmed(pixel, y)
-            })
-            .collect();
-        glass::frost(&screen).bare
-    }
-}
-
-/// A pixel of the glow's picture on line `y`, held back so that the grey text
-/// and the times can be read on a white cover's glow: more towards the
-/// bottom, where the controls are.
-fn dimmed(pixel: u16, y: usize) -> u16 {
+/// The cover filling the screen and darkened, to be put out of focus: held
+/// back so that the grey text and the times can be read on a white cover's
+/// glow, more towards the bottom, where the controls are.
+fn dimmed(cover: &Cover) -> Vec<u16> {
     const TOP: usize = 130;
     const BOTTOM: usize = 70;
-    let keep = (TOP - (TOP - BOTTOM) * y / HEIGHT) as u16;
-    let part = |c: u16| (c * keep + 128) / 256;
-    part(pixel >> 11) << 11 | part(pixel >> 5 & 0x3f) << 5 | part(pixel & 0x1f)
+    let side = side_of(cover);
+    // The middle of it, in the screen's shape.
+    let width = side * WIDTH / HEIGHT;
+    let left = (side - width) / 2;
+    let columns: Vec<usize> = (0..WIDTH).map(|x| left + x * width / WIDTH).collect();
+    let mut screen = Vec::with_capacity(WIDTH * HEIGHT);
+    for y in 0..HEIGHT {
+        let line = &cover.pixels[y * side / HEIGHT * side..][..side];
+        let keep = (TOP - (TOP - BOTTOM) * y / HEIGHT) as u16;
+        let part = |c: u16| (c * keep + 128) / 256;
+        screen.extend(columns.iter().map(|&x| {
+            let pixel = line[x];
+            part(pixel >> 11) << 11 | part(pixel >> 5 & 0x3f) << 5 | part(pixel & 0x1f)
+        }));
+    }
+    screen
 }
 
 fn side_of(cover: &Cover) -> usize {
@@ -223,7 +317,7 @@ mod tests {
     #[test]
     fn a_cover_is_asked_for_once_and_shown_when_it_comes() {
         let fake = Fake::default();
-        let mut shelf = Shelf::new(Box::new(fake.clone()), 4.0, 6.0);
+        let mut shelf = Shelf::new(Box::new(fake.clone()), 4.0, 6.0, layout());
         assert!(shelf.thumb(7).is_none());
         assert!(shelf.thumb(7).is_none());
         assert!(!shelf.collect());
@@ -240,20 +334,52 @@ mod tests {
         assert_eq!(fake.asked.borrow().len(), 2);
     }
 
+    fn layout() -> Layout {
+        let card = |x| glass::Card {
+            x,
+            y: 255,
+            width: 54,
+            height: 54,
+            radius: 17,
+        };
+        Layout {
+            art: (54, 47, 132),
+            blocks: [card(12), card(174)],
+        }
+    }
+
     #[test]
-    fn a_large_cover_that_comes_too_late_is_dropped() {
+    fn settings_are_made_in_steps_for_the_albums_expected_and_no_others() {
         let fake = Fake::default();
-        let mut shelf = Shelf::new(Box::new(fake.clone()), 4.0, 6.0);
-        shelf.full(1);
-        shelf.full(2);
-        let cover = Some(plain(148, 0xf800));
-        fake.ready.borrow_mut().push_back((1, Size::Full, cover));
+        let mut shelf = Shelf::new(Box::new(fake.clone()), 4.0, 6.0, layout());
+        let tint = [40, 80, 160];
+        shelf.expect([(1, tint)]);
+        shelf.expect([(2, tint), (3, tint), (2, tint)]);
+        assert_eq!(fake.asked.borrow().len(), 3, "each is asked for once");
+        assert!(!shelf.step(), "nothing has come");
+        let cover = |pixel| Some(plain(132, pixel));
+        fake.ready.borrow_mut().extend([
+            (1, Size::Full, cover(0xf800)),
+            (3, Size::Full, None),
+            (2, Size::Full, cover(0x001f)),
+        ]);
         shelf.collect();
-        assert!(shelf.full(2).is_none());
-        let cover = Some(plain(148, 0x001f));
-        fake.ready.borrow_mut().push_back((2, Size::Full, cover));
-        shelf.collect();
-        assert!(shelf.full(2).is_some());
+        // The likeliest first, whatever came first.
+        let mut steps = 0;
+        while shelf.setting(2).is_none() {
+            assert!(shelf.step());
+            steps += 1;
+        }
+        assert_eq!(steps, 4);
+        assert!(shelf.setting(2).unwrap().cover.is_some());
+        assert!(shelf.setting(3).is_none());
+        while shelf.step() {}
+        assert!(shelf.setting(3).unwrap().cover.is_none(), "its colour only");
+        assert!(shelf.setting(1).is_none(), "skipped past: dropped");
+        // On to the next track: what is ready is kept, not asked for again.
+        shelf.expect([(3, tint), (2, tint)]);
+        assert!(shelf.setting(3).is_some() && shelf.setting(2).is_some());
+        assert_eq!(fake.asked.borrow().len(), 3);
     }
 
     #[test]
@@ -270,15 +396,11 @@ mod tests {
 
     #[test]
     fn the_glow_is_dark_enough_for_white_text() {
-        let full = Full {
-            image: Image::default(),
-            cover: plain(148, 0xffff),
-        };
         // The second line and the times are white at 60%: on the brightest
         // glow there is, they must stand out from it by 4.5 to 1, the usual
         // measure for small text. They are below the art, from line 200.
         let light = |c: f32| ((c / 255.0 + 0.055) / 1.055).powf(2.4);
-        let glow = full.glow();
+        let glow = glass::frost(&dimmed(&plain(132, 0xffff))).bare;
         let brightest = glow[200 * WIDTH..]
             .iter()
             .map(|&p| f32::from(rgb565_to_rgb888(p)[1]))

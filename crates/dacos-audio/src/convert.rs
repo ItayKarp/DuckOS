@@ -16,6 +16,8 @@
 //! A 16-bit file at the output's own rate, played at full level, goes
 //! through untouched, sample for sample.
 
+use std::sync::OnceLock;
+
 use crate::engine::Samples;
 
 /// Zero crossings of the filter on each side of its centre. More is a
@@ -28,34 +30,24 @@ const POINTS: usize = 128;
 /// Where the filter cuts, as a share of the lower of the two rates' limits.
 const CUT: f64 = 0.93;
 
-/// Changes the rate of interleaved frames.
-struct Resampler {
-    channels: usize,
-    from: u64,
-    to: u64,
-    /// The filter's cut-off as a share of the input's limit.
-    cut: f32,
-    /// Input frames the filter reaches on each side.
-    half: usize,
-    /// The filter for distances from 0 to `ZEROS`, `POINTS` to the unit.
-    table: Vec<f32>,
-    /// Input not finished with yet, interleaved.
-    kept: Vec<f32>,
-    /// Output frames made so far. Where the next one falls in the input is
-    /// worked out from this in whole numbers, so that it does not drift and
-    /// does not depend on how the input was cut into blocks.
-    made: u64,
-    /// Input frames already dropped from the front of `kept`, counting the
-    /// silence it starts with.
-    dropped: u64,
-    frame: Vec<f32>,
-}
+/// Frames to change the rate of at a time, then wait until they are wanted.
+///
+/// A block of a FLAC file is 4,096 frames: 6 ms of work on the player in one
+/// go, which made a frame of the screen late now and then. In pieces the
+/// work is spread over the time the block plays for.
+pub const PIECE: usize = 1024;
 
-impl Resampler {
-    fn new(from: u32, to: u32, channels: usize) -> Resampler {
-        let cut = CUT * (f64::from(to) / f64::from(from)).min(1.0);
-        let half = (ZEROS as f64 / cut).ceil() as usize;
-        let table = (0..=ZEROS * POINTS + 1)
+/// An output frame falls on an input frame or at one of a few places between
+/// two (160 for 44.1 to 48 kHz), and at each place the filter's weights are
+/// always the same ones. Up to this many places they are worked out once.
+/// The usual rates need 160 at the most.
+const PLACES: u64 = 640;
+
+/// The filter for distances from 0 to `ZEROS`, `POINTS` to the unit.
+fn filter() -> &'static [f32] {
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0..=ZEROS * POINTS + 1)
             .map(|n| {
                 let t = n as f64 / POINTS as f64;
                 if t >= ZEROS as f64 {
@@ -68,14 +60,82 @@ impl Resampler {
                 let window = 0.42 + 0.5 * w.cos() + 0.08 * (2.0 * w).cos();
                 (sinc * window) as f32
             })
-            .collect();
+            .collect()
+    })
+}
+
+/// Changes the rate of interleaved frames.
+struct Resampler {
+    channels: usize,
+    /// The two rates, with what they have in common divided out.
+    from: u64,
+    to: u64,
+    /// The filter's cut-off as a share of the input's limit.
+    cut: f32,
+    /// Input frames the filter reaches on each side.
+    half: usize,
+    /// The weights of the input frames around an output frame, `2 * half`
+    /// of them for each place between two input frames it can fall on.
+    /// Empty if there are too many such places to keep.
+    weights: Vec<f32>,
+    /// Room for one such set, when they are not kept.
+    set: Vec<f32>,
+    /// Input not finished with yet, interleaved.
+    kept: Vec<f32>,
+    /// Output frames made so far. Where the next one falls in the input is
+    /// worked out from this in whole numbers, so that it does not drift and
+    /// does not depend on how the input was cut into blocks.
+    made: u64,
+    /// Input frames already dropped from the front of `kept`, counting the
+    /// silence it starts with.
+    dropped: u64,
+    frame: Vec<f32>,
+}
+
+fn common(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { common(b, a % b) }
+}
+
+/// The weights for an output frame that falls `part` of the way from one
+/// input frame to the next.
+fn weigh(part: f32, cut: f32, half: usize, set: &mut [f32]) {
+    let table = filter();
+    let scale = cut * POINTS as f32;
+    for (n, weight) in set.iter_mut().enumerate() {
+        let distance = (n as f32 - (half as f32 - 1.0) - part).abs() * scale;
+        let slot = distance as usize;
+        *weight = if slot >= ZEROS * POINTS {
+            0.0
+        } else {
+            let between = distance - slot as f32;
+            (table[slot] + (table[slot + 1] - table[slot]) * between) * cut
+        };
+    }
+}
+
+impl Resampler {
+    fn new(from: u32, to: u32, channels: usize) -> Resampler {
+        let cut = CUT * (f64::from(to) / f64::from(from)).min(1.0);
+        let half = (ZEROS as f64 / cut).ceil() as usize;
+        let cut = cut as f32;
+        let (from, to) = (u64::from(from), u64::from(to));
+        let shared = common(from, to);
+        let (from, to) = (from / shared, to / shared);
+        let mut weights = Vec::new();
+        if to <= PLACES {
+            weights.resize(to as usize * 2 * half, 0.0);
+            for (place, set) in weights.chunks_exact_mut(2 * half).enumerate() {
+                weigh(place as f32 / to as f32, cut, half, set);
+            }
+        }
         Resampler {
             channels,
-            from: u64::from(from),
-            to: u64::from(to),
-            cut: cut as f32,
+            from,
+            to,
+            cut,
             half,
-            table,
+            weights,
+            set: vec![0.0; 2 * half],
             // Silence before the first sample, for the filter to reach into.
             kept: vec![0.0; half * channels],
             made: 0,
@@ -89,9 +149,13 @@ impl Resampler {
     }
 
     /// Hands out every output frame the input so far is enough for.
+    ///
+    /// This runs for every sample that goes to Bluetooth headphones, on a
+    /// small processor that draws the screen at the same time. Working the
+    /// weights out for each frame anew took 59% of it.
     fn pull(&mut self, mut out: impl FnMut(&[f32])) {
         let frames = self.kept.len() / self.channels;
-        let scale = self.cut * POINTS as f32;
+        let reach = 2 * self.half;
         loop {
             // The output frame's place in the input: a whole frame and a
             // part of one. `kept` starts `half` frames before the input.
@@ -100,23 +164,36 @@ impl Resampler {
             if centre + self.half >= frames {
                 break;
             }
-            let part = (place % self.to) as f32 / self.to as f32;
-            self.frame.fill(0.0);
-            for n in centre + 1 - self.half..=centre + self.half {
-                let distance = (n as f32 - centre as f32 - part).abs() * scale;
-                let slot = distance as usize;
-                if slot >= ZEROS * POINTS {
-                    continue;
+            let part = place % self.to;
+            let weights = if self.weights.is_empty() {
+                let part = part as f32 / self.to as f32;
+                weigh(part, self.cut, self.half, &mut self.set);
+                &self.set[..]
+            } else {
+                &self.weights[part as usize * reach..][..reach]
+            };
+            let first = (centre + 1 - self.half) * self.channels;
+            let input = &self.kept[first..][..reach * self.channels];
+            if let [left, right] = &mut self.frame[..] {
+                // Two sums for each side, so that one need not wait for the
+                // other to be added up.
+                let mut sums = [0.0f32; 4];
+                let pairs = weights.as_chunks::<2>().0.iter();
+                for ([w, x], [a, b, c, d]) in pairs.zip(input.as_chunks::<4>().0) {
+                    sums[0] += a * w;
+                    sums[1] += b * w;
+                    sums[2] += c * x;
+                    sums[3] += d * x;
                 }
-                let between = distance - slot as f32;
-                let weight = self.table[slot] + (self.table[slot + 1] - self.table[slot]) * between;
-                let frame = &self.kept[n * self.channels..(n + 1) * self.channels];
-                for (sum, sample) in self.frame.iter_mut().zip(frame) {
-                    *sum += sample * weight;
+                *left = sums[0] + sums[2];
+                *right = sums[1] + sums[3];
+            } else {
+                self.frame.fill(0.0);
+                for (weight, frame) in weights.iter().zip(input.chunks_exact(self.channels)) {
+                    for (sum, sample) in self.frame.iter_mut().zip(frame) {
+                        *sum += sample * weight;
+                    }
                 }
-            }
-            for sum in &mut self.frame {
-                *sum *= self.cut;
             }
             out(&self.frame);
             self.made += 1;
@@ -165,6 +242,11 @@ impl Converter {
     /// Whether the rate is being changed.
     pub fn resamples(&self) -> bool {
         self.resampler.is_some()
+    }
+
+    /// Samples to convert at a time: [`PIECE`] frames of the input.
+    pub fn piece(&self) -> usize {
+        PIECE * self.from_channels
     }
 
     /// One frame of the input as the channels wanted, each from -1 to 1.
@@ -252,7 +334,9 @@ fn emit(frame: &[f32], gain: f32, exact: bool, noise: &mut u32, out: &mut Vec<i1
             // one step wide each side, which is what makes rounding harmless.
             value += spread(noise) + spread(noise);
         }
-        out.push(value.round().clamp(-32_768.0, 32_767.0) as i16);
+        // To the nearest; `round` is a slow call on the player.
+        let nearest = (value + 0.5f32.copysign(value)) as i32;
+        out.push(nearest.clamp(-32_768, 32_767) as i16);
     }
 }
 
@@ -380,6 +464,38 @@ mod tests {
         // The dither differs by where it falls; the sound does not.
         for (a, b) in whole.iter().zip(&pieces) {
             assert!((i32::from(*a) - i32::from(*b)).abs() <= 3);
+        }
+    }
+
+    #[test]
+    fn a_block_in_pieces_is_the_whole_block() {
+        let block: Vec<i16> = (0..2 * 4096 + 2 * 100).map(|n| n as i16).collect();
+        let converter = Converter::new(44_100, 2, 48_000, 2);
+        let mut joined = Vec::new();
+        let mut lengths = Vec::new();
+        for piece in Samples::S16(&block).pieces(converter.piece()) {
+            let Samples::S16(samples) = piece else {
+                panic!("another width");
+            };
+            lengths.push(samples.len());
+            joined.extend_from_slice(samples);
+        }
+        assert_eq!(joined, block);
+        assert_eq!(lengths, [2048, 2048, 2048, 2048, 200]);
+        assert_eq!(Samples::S24(&[]).pieces(2048).count(), 0);
+    }
+
+    #[test]
+    fn rates_with_too_many_places_to_keep_come_out_right_too() {
+        let (from, to) = (44_100, 47_999);
+        let mut converter = Converter::new(from, 2, to, 2);
+        assert!(converter.resampler.as_ref().unwrap().weights.is_empty());
+        let out = through(&mut converter, &tone(from, 1_000.0, 0.5, 0.5), 4096);
+        assert!((at(&out, to, 1_000.0) - 0.5).abs() < 0.005);
+        // The usual ones are kept.
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (192_000, 44_100)] {
+            let kept = Resampler::new(from, to, 2);
+            assert!(!kept.weights.is_empty(), "{from} to {to}");
         }
     }
 

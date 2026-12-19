@@ -28,6 +28,19 @@ impl Samples<'_> {
     }
 }
 
+impl<'a> Samples<'a> {
+    /// The same in pieces of at most `len` samples, in order.
+    pub fn pieces(self, len: usize) -> impl Iterator<Item = Samples<'a>> {
+        (0..self.len()).step_by(len.max(1)).map(move |at| {
+            let end = (at + len.max(1)).min(self.len());
+            match self {
+                Samples::S16(s) => Samples::S16(&s[at..end]),
+                Samples::S24(s) => Samples::S24(&s[at..end]),
+            }
+        })
+    }
+}
+
 /// Where sound goes.
 pub trait Output {
     /// Gets ready for a track of this rate, channel count and width.

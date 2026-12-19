@@ -573,9 +573,9 @@ impl BluealsaOutput {
             set: None,
             feed,
             feeder: Some(feeder),
-            // A sixteenth of a second: little enough that a skip or a
-            // change of level is not long in being heard.
-            room: bytes_a_second / 16 / frame * frame,
+            // An eighth of a second, and a piece on top: little enough that
+            // a skip or a change of level is not long in being heard.
+            room: bytes_a_second / 8 / frame * frame,
         })
     }
 
@@ -757,11 +757,18 @@ impl Output for BluealsaOutput {
     }
 
     fn write(&mut self, samples: Samples<'_>) -> std::result::Result<(), String> {
-        let Some(converter) = self.converter.as_mut() else {
+        let Some(converter) = self.converter.as_ref() else {
             return Err("no Bluetooth device is taking sound".into());
         };
-        converter.convert(samples, &mut self.samples);
-        self.send()
+        let piece = converter.piece();
+        for piece in samples.pieces(piece) {
+            let Some(converter) = self.converter.as_mut() else {
+                return Err("no Bluetooth device is taking sound".into());
+            };
+            converter.convert(piece, &mut self.samples);
+            self.send()?;
+        }
+        Ok(())
     }
 
     fn set_attenuation(&mut self, attenuation: u8) -> std::result::Result<(), String> {

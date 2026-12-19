@@ -210,6 +210,10 @@ impl Player for RealPlayer {
         self.state.clone()
     }
 
+    fn queued(&self, index: usize) -> Option<TrackId> {
+        self.queue.get(index).map(|&(track, _)| track)
+    }
+
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
         // Only what has a file goes to the audio thread; the interface's
         // queue keeps every entry, so positions are translated.
@@ -496,6 +500,30 @@ pub fn start_from(
     }
 }
 
+/// Puts the calling thread behind the music and the screen.
+pub fn behind_the_music() {
+    // SAFETY: plain numbers go in, and failing does no harm. On Linux this
+    // is for the calling thread alone; elsewhere it would be for all.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 15);
+    }
+}
+
+/// Has the calling thread run the moment it has something to do, whatever else
+/// is running. Only for one that does next to nothing each time: the panel's,
+/// which must start the next picture as the last one ends.
+#[cfg(target_os = "linux")]
+pub fn at_once() {
+    // SAFETY: a plain struct goes in, and failing does no harm: the thread
+    // then waits for its turn like any other.
+    unsafe {
+        let mut order: libc::sched_param = std::mem::zeroed();
+        order.sched_priority = 1;
+        libc::sched_setscheduler(0, libc::SCHED_FIFO, &order);
+    }
+}
+
 /// Where each track's file is.
 pub fn paths_of(index: &LibIndex, music: &Path) -> HashMap<TrackId, PathBuf> {
     index
@@ -603,12 +631,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 covers,
                 ui.cover_sides(),
                 Some(data_folder(options).join("covers")),
-                // Behind the music and the screen: on Linux this is for the
-                // calling thread alone.
-                // SAFETY: plain numbers go in, and failing does no harm.
-                || unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, 0, 15);
-                },
+                behind_the_music,
             )));
             ui.set_status("", battery_percent().unwrap_or(0));
             Ok::<Ui, String>(ui)
