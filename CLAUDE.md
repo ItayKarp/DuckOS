@@ -17,6 +17,8 @@ If the design itself changes, change the design doc too (`docs/PRD.md`, `docs/so
 
 ## Commits
 
+The same rules are in `README.md` and `AGENTS.md`, with the reasons in `docs/versioning.md`; a change to them is made in all four.
+
 No `Co-authored-by` or other assistant attribution lines in commit messages. Commit only when asked.
 
 The first line of a commit says what kind of change it is, because the version number and the release notes are made from it (`docs/versioning.md`):
