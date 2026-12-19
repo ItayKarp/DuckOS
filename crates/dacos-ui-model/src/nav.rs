@@ -6,7 +6,7 @@
 
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
 use crate::input::{Command, Context};
-use crate::player::{Player, PlayerState};
+use crate::player::{PlayedFrom, Player, PlayerState};
 
 /// One row of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +53,8 @@ pub struct ListPage {
     pub focus: usize,
     /// The mix this page lists, if it is one.
     pub mix: Option<u8>,
+    /// What playing a track from this page is playing from.
+    pub from: PlayedFrom,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,7 +245,8 @@ impl App {
                 let start = tracks.iter().position(|&t| t == wanted).unwrap_or(0);
                 let queue = self.catalog.queue_of(&tracks);
                 self.queue_mix = list.mix;
-                self.player.play_queue(queue, start);
+                let from = list.from;
+                self.player.play_queue(queue, start, from);
                 self.open_now_playing()
             }
         }
@@ -312,6 +315,7 @@ impl App {
             rows,
             focus: 0,
             mix: None,
+            from: PlayedFrom::Library,
         }
     }
 
@@ -422,6 +426,11 @@ impl App {
             mix: match target {
                 Target::Mix(slot) => Some(slot),
                 _ => None,
+            },
+            from: match target {
+                Target::Mix(slot) => PlayedFrom::Mix(slot),
+                Target::Album(_) => PlayedFrom::Album,
+                _ => PlayedFrom::Library,
             },
         }
     }
@@ -749,5 +758,79 @@ mod tests {
         let np = app.now_playing().unwrap();
         assert_eq!(np.state.track, Some(shared));
         assert_eq!(np.reason, "");
+    }
+
+    /// A player that notes where each queue was started from.
+    struct Noting(
+        FakePlayer,
+        std::rc::Rc<std::cell::RefCell<Vec<(usize, PlayedFrom)>>>,
+    );
+
+    impl Player for Noting {
+        fn state(&self) -> crate::PlayerState {
+            self.0.state()
+        }
+        fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
+            self.1.borrow_mut().push((start, from));
+            self.0.play_queue(tracks, start, from);
+        }
+        fn toggle(&mut self) {
+            self.0.toggle();
+        }
+        fn next(&mut self) {
+            self.0.next();
+        }
+        fn previous(&mut self) {
+            self.0.previous();
+        }
+        fn seek_by(&mut self, seconds: i32) {
+            self.0.seek_by(seconds);
+        }
+        fn volume_by(&mut self, steps: i8) {
+            self.0.volume_by(steps);
+        }
+        fn tick(&mut self, elapsed_ms: u32) {
+            self.0.tick(elapsed_ms);
+        }
+    }
+
+    #[test]
+    fn the_player_is_told_where_a_queue_was_started_from() {
+        let noted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(demo(), Box::new(Noting(FakePlayer::new(), noted.clone())));
+
+        // The second mix, its third track.
+        app.handle(Command::Down);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        let slot = list(&app).mix.expect("a mix");
+        app.handle(Command::Down);
+        app.handle(Command::Down);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+
+        // An album, its first track.
+        app.handle(Command::Back);
+        app.handle(Command::Back);
+        focus_on(&mut app, "Albums");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+
+        // Songs, its second track.
+        app.handle(Command::Back);
+        app.handle(Command::Back);
+        app.handle(Command::Back);
+        focus_on(&mut app, "Songs");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        app.handle(Command::Down);
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+
+        assert_eq!(
+            *noted.borrow(),
+            [
+                (2, PlayedFrom::Mix(slot)),
+                (0, PlayedFrom::Album),
+                (1, PlayedFrom::Library)
+            ]
+        );
     }
 }

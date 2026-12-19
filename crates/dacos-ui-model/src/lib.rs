@@ -20,4 +20,4 @@ pub mod player;
 pub use catalog::Catalog;
 pub use input::{Button, Command, Context, Press, PressDetector};
 pub use nav::{App, Effect, ListPage, Page, Row};
-pub use player::{FakePlayer, Player, PlayerState};
+pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};

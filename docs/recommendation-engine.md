@@ -10,7 +10,7 @@ Draft v0.2 · 2026-12-18 · Part of the [DACOS PRD](PRD.md)
 
 Everything on the player lives in the `dacos-rec` crate, a plain Rust library with no OS dependencies, so the identical code runs in the Mac replay harness.
 
-> **Implementation status (2026-12-18).** The event log (`crates/dacos-events`) and the **v0 engine** (`crates/dacos-rec`: scores, album clustering, three-pool mixes on tag similarity) are written and tested on synthetic libraries. Nothing has run on the device or on real listening history yet. §10 lists where the code differs from this document.
+> **Implementation status (2026-12-18).** The event log (`crates/dacos-events`) and the **v0 engine** (`crates/dacos-rec`: scores, album clustering, three-pool mixes on tag similarity) are written and tested on synthetic libraries. Nothing has run on the device or on real listening history yet. §10 lists where the code differs from this document. **2026-12-19:** `dacos run` writes plays to the log on the card and builds the mixes from it (tested on the Mac; run once on the player the same day: four real plays logged and read back).
 
 ---
 
@@ -110,6 +110,7 @@ context_id   u8    mix slot, playlist number, …
 - **Derived at scan time, not stored:** sessions, skip streaks, and what happened next.
 - **Compatibility:** unknown kinds and contexts are preserved, never rejected. A later version may append fields; readers take the record size from the header. A partial record left by a power cut is cut off when the log is next opened.
 - The track id must stay stable across library rescans and sidecar rebuilds.
+- **As built (2026-12-19, `crates/dacos/src/playlog.rs`):** seconds heard are rounded down, so 1.9 s is "under 2 s"; a track started again with Previous is one play, heard for longer than its length if it then plays through; the output route is written as "other" until the player can tell which socket is in use; daypart and weekend (Saturday and Sunday) are taken in the player's local time; a play is marked clock-untrusted when the clock reads earlier than 2026-12-01; plays are logged only when the library index is kept beside the log, because the ids must last. The play in progress when DACOS is killed or the power is cut is not written.
 
 ### 2.3 Audio analysis happens on the Mac
 

@@ -17,10 +17,24 @@ pub struct PlayerState {
 
 /// What the interface needs from the audio engine. On the device this talks
 /// to `dacos audiod` over IPC; in the simulator it is a [`FakePlayer`].
+/// Where a queue was started from. The interface does nothing with it; the
+/// real player writes it into the listening log, where the recommender
+/// reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayedFrom {
+    /// A list of the whole library (Songs).
+    #[default]
+    Library,
+    Album,
+    /// A Daily Mix, by its slot.
+    Mix(u8),
+}
+
 pub trait Player {
     fn state(&self) -> PlayerState;
-    /// Replaces the queue and starts playing at `start`.
-    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize);
+    /// Replaces the queue and starts playing at `start`, which is the track
+    /// the listener chose.
+    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom);
     fn toggle(&mut self);
     fn next(&mut self);
     fn previous(&mut self);
@@ -78,7 +92,7 @@ impl Player for FakePlayer {
         }
     }
 
-    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize) {
+    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, _from: PlayedFrom) {
         self.index = start.min(tracks.len().saturating_sub(1));
         self.queue = tracks;
         self.position_ms = 0;
@@ -147,7 +161,11 @@ mod tests {
 
     fn player() -> FakePlayer {
         let mut p = FakePlayer::new();
-        p.play_queue(vec![(1, 10_000), (2, 20_000), (3, 5_000)], 0);
+        p.play_queue(
+            vec![(1, 10_000), (2, 20_000), (3, 5_000)],
+            0,
+            PlayedFrom::Library,
+        );
         p
     }
 

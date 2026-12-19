@@ -8,10 +8,9 @@ publish.workspace = true
 [dependencies]
 dacos-audio.workspace = true
 dacos-daily.workspace = true
+dacos-events.workspace = true
 dacos-library.workspace = true
 dacos-ui.workspace = true
 dacos-ui-model.workspace = true
-
-# The framebuffer calls of `dacos fbdemo`.
-[target.'cfg(target_os = "linux")'.dependencies]
+# The framebuffer calls of `dacos fbdemo`, and the local time zone.
 libc = "0.2"

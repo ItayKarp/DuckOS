@@ -695,6 +695,7 @@ version = "0.1.0"
 dependencies = [
  "dacos-audio",
  "dacos-daily",
+ "dacos-events",
  "dacos-library",
  "dacos-ui",
  "dacos-ui-model",

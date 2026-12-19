@@ -4,27 +4,37 @@
 //! index made before), builds today's mixes from it, shows them on the panel
 //! and lets the buttons drive: choosing a song plays it through the DAC.
 //!
-//! What it is not yet: nothing is logged (so the mixes do not learn from
-//! what is played), seeking is ignored, and it runs beside the stock player,
-//! which must be paused first.
+//! Every play is written to the listening log as it ends, and the log is
+//! read when the mixes are built, so they follow what is listened to. The
+//! index, the log and the day's mixes are kept in a folder of DACOS's own
+//! on the card (`.dacos`).
+//!
+//! What it is not yet: seeking is ignored, and it runs beside the stock
+//! player, which must be paused first.
 
 // Off the player only the tests use most of this: there is no panel to run on.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use dacos_audio::{Request, Service, Volume};
-use dacos_daily::{Params, build, catalog};
+use dacos_daily::{Params, RefreshOptions, Today, build, catalog, refresh};
+use dacos_events::Event;
 use dacos_library::{LibIndex, ScanOptions, scan};
 use dacos_ui_model::catalog::TrackId;
-use dacos_ui_model::{Player, PlayerState};
+use dacos_ui_model::{PlayedFrom, Player, PlayerState};
+
+use crate::playlog::{self, About, PlayLog};
 
 pub struct Options {
     /// The folder the music is in: the card's top folder on the player.
     pub music: PathBuf,
-    /// Where the index is kept. Made by scanning if it is not there.
+    /// The folder DACOS keeps its own files in: the index, the listening
+    /// log and the day's mixes. `.dacos` in the music folder if not given.
+    pub data: Option<PathBuf>,
+    /// Where the index is kept, if not in the data folder.
     pub library: Option<PathBuf>,
     pub volume: u8,
     pub ceiling: u8,
@@ -48,7 +58,32 @@ pub struct RealPlayer {
     /// The `Play` request the state is waiting to see taken up.
     awaiting: Option<u64>,
     plays_sent: u64,
+    /// The last few queues sent, for naming the plays the audio thread
+    /// reports: the end of a track from the queue before arrives after the
+    /// next queue has been sent.
+    rounds: VecDeque<Round>,
+    log: Option<PlayLog>,
+    utc_offset_s: i32,
 }
+
+/// One queue as it was sent to the audio thread.
+struct Round {
+    /// Its number: what the audio thread's count of `Play` requests reads
+    /// while it plays.
+    play: u64,
+    /// (track, length in ms), in the order sent.
+    tracks: Vec<(TrackId, u32)>,
+    /// The place in `tracks` the listener chose.
+    start: usize,
+    from: PlayedFrom,
+    /// The chosen track's play has been written. If it comes round again
+    /// (Previous, back to it) that time was not a choice.
+    start_logged: bool,
+}
+
+/// Queues remembered for the log. Two would do: the one playing and the one
+/// it replaced.
+const ROUNDS_KEPT: usize = 4;
 
 impl RealPlayer {
     pub fn new(service: Service, paths: HashMap<TrackId, PathBuf>) -> RealPlayer {
@@ -64,6 +99,63 @@ impl RealPlayer {
             },
             awaiting: None,
             plays_sent: 0,
+            rounds: VecDeque::new(),
+            log: None,
+            utc_offset_s: 0,
+        }
+    }
+
+    /// Writes every play to `log` from here on.
+    pub fn logging_to(mut self, log: PlayLog, utc_offset_s: i32) -> RealPlayer {
+        self.log = Some(log);
+        self.utc_offset_s = utc_offset_s;
+        self
+    }
+
+    /// Writes the plays that have ended since the last call to the log.
+    fn log_played(&mut self) {
+        let played = self.service.take_played();
+        if played.is_empty() {
+            return;
+        }
+        let Some(log) = self.log.as_mut() else {
+            return;
+        };
+        let mut failed = None;
+        for played in &played {
+            let Some(round) = self.rounds.iter_mut().find(|r| r.play == played.play) else {
+                continue;
+            };
+            let Some(&(track, known_length_ms)) = round.tracks.get(played.index) else {
+                continue;
+            };
+            let chosen = played.index == round.start && !round.start_logged;
+            round.start_logged |= chosen;
+            let event = playlog::event_for(
+                played,
+                &About {
+                    track,
+                    known_length_ms,
+                    from: round.from,
+                    user_started: chosen,
+                    utc_offset_s: self.utc_offset_s,
+                },
+            );
+            match log.write(&event) {
+                Ok(()) => println!("  logged: {}", playlog::describe(&event)),
+                Err(why) => {
+                    failed = Some(why);
+                    break;
+                }
+            }
+        }
+        if failed.is_none() {
+            failed = log.sync().err();
+        }
+        if let Some(why) = failed {
+            // Music goes on without the log, but not silently.
+            println!("  the listening log cannot be written ({why}): plays are no longer logged");
+            self.log = None;
         }
     }
 
@@ -111,7 +203,7 @@ impl Player for RealPlayer {
         self.state.clone()
     }
 
-    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize) {
+    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
         // Only what has a file goes to the audio thread; the interface's
         // queue keeps every entry, so positions are translated.
         let mut paths = Vec::new();
@@ -141,6 +233,16 @@ impl Player for RealPlayer {
         self.state.playing = true;
         self.plays_sent += 1;
         self.awaiting = Some(self.plays_sent);
+        self.rounds.push_back(Round {
+            play: self.plays_sent,
+            tracks: self.sent.iter().map(|&at| self.queue[at]).collect(),
+            start: start_sent,
+            from,
+            start_logged: false,
+        });
+        while self.rounds.len() > ROUNDS_KEPT {
+            self.rounds.pop_front();
+        }
         self.service.send(Request::Play {
             queue: paths,
             start: start_sent,
@@ -169,6 +271,30 @@ impl Player for RealPlayer {
 
     fn tick(&mut self, _elapsed_ms: u32) {
         self.refresh();
+        self.log_played();
+    }
+}
+
+impl Drop for RealPlayer {
+    fn drop(&mut self) {
+        // What is playing when DACOS is closed is a play too: stopped, which
+        // the recommender does not hold against the track.
+        self.service.stop();
+        self.log_played();
+    }
+}
+
+/// Seconds the local time zone is ahead of UTC at `unix_seconds`.
+pub fn utc_offset_s(unix_seconds: u32) -> i32 {
+    // SAFETY: `localtime_r` is given valid pointers to locals, and `tm` is
+    // fully written before it is read.
+    unsafe {
+        let time = unix_seconds as libc::time_t;
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&time, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i32
     }
 }
 
@@ -178,33 +304,184 @@ fn now_s() -> u32 {
         .map_or(0, |d| d.as_secs() as u32)
 }
 
-/// The index for `music`: read from `library` if it is there, otherwise made
-/// by scanning (and saved there, if a place was given).
-pub fn index_for(music: &Path, library: Option<&Path>) -> Result<LibIndex, String> {
-    if let Some(path) = library.filter(|p| p.exists()) {
-        let index = LibIndex::read(path)?;
-        println!(
-            "library  {} ({} tracks, read)",
-            path.display(),
-            index.tracks.len()
-        );
-        return Ok(index);
-    }
+/// The index for `music`, brought up to date with what is in the folder.
+///
+/// The index kept at `library` is read first, if there is one, so every
+/// track keeps the id the listening log knows it by; then the folder is
+/// scanned against it (files that have not changed are not opened again) and
+/// the result is kept at `library`. The second value says whether the index
+/// is kept somewhere: without that, ids would not last and plays must not be
+/// logged.
+pub fn index_for(music: &Path, library: Option<&Path>) -> Result<(LibIndex, bool), String> {
+    let saved = match library.filter(|p| p.exists()) {
+        Some(path) => Some(LibIndex::read(path)?),
+        None => None,
+    };
     let started = Instant::now();
-    let (index, report) = scan(music, &LibIndex::default(), &ScanOptions::default())
+    let before = saved.clone().unwrap_or_default();
+    let (index, report) = scan(music, &before, &ScanOptions::default())
         .map_err(|e| format!("{}: {e}", music.display()))?;
     println!(
-        "library  {} audio files under {} scanned in {:.1} s ({} could not be read)",
+        "library  {} audio files under {} in {:.1} s: {} new, {} unchanged, {} read again, {} could not be read",
         report.files,
         music.display(),
         started.elapsed().as_secs_f64(),
+        report.new,
+        report.unchanged,
+        report.updated + report.moved + report.returned,
         report.unreadable.len()
     );
-    if let Some(path) = library {
-        index.write(path)?;
-        println!("library  saved to {}", path.display());
+    let Some(path) = library else {
+        return Ok((index, false));
+    };
+    if saved.as_ref() == Some(&index) {
+        println!("library  as kept in {}", path.display());
+        return Ok((index, true));
     }
-    Ok(index)
+    let written = match path.parent() {
+        Some(folder) => std::fs::create_dir_all(folder).map_err(|e| e.to_string()),
+        None => Ok(()),
+    }
+    .and_then(|()| index.write(path));
+    match written {
+        Ok(()) => {
+            println!("library  kept in {}", path.display());
+            Ok((index, true))
+        }
+        Err(why) => {
+            println!("library  could not be kept in {} ({why})", path.display());
+            // The one read from there is still there, and still good for
+            // every track it lists.
+            Ok((index, saved.is_some()))
+        }
+    }
+}
+
+/// What `dacos run` starts from: the library, today's mixes built with what
+/// has been listened to, and the log to write plays to.
+pub struct Start {
+    pub index: LibIndex,
+    pub today: Today,
+    /// Plays read from the log.
+    pub heard: usize,
+    pub log: Option<PlayLog>,
+    pub utc_offset_s: i32,
+}
+
+/// Reads and brings up to date everything kept in the data folder.
+///
+/// Nothing here stops the music: a folder that cannot be written (a card
+/// mounted read-only) or a log that cannot be read is said, and DACOS goes
+/// on without it.
+pub fn start(options: &Options, now: u32, utc_offset_s: i32) -> Result<Start, String> {
+    let data = options
+        .data
+        .clone()
+        .unwrap_or_else(|| options.music.join(".dacos"));
+    let library = options
+        .library
+        .clone()
+        .unwrap_or_else(|| data.join("library.tsv"));
+    let (index, index_kept) = index_for(&options.music, Some(&library))?;
+    Ok(start_from(index, index_kept, &data, now, utc_offset_s))
+}
+
+/// The same, for an index already in hand. `index_kept` says whether that
+/// index is kept somewhere, so that its ids will still mean the same tracks
+/// next time.
+pub fn start_from(
+    index: LibIndex,
+    index_kept: bool,
+    data: &Path,
+    now: u32,
+    utc_offset_s: i32,
+) -> Start {
+    let log_path = data.join("events.log");
+    let (events, log_readable): (Vec<Event>, bool) = match playlog::read(&log_path) {
+        Ok(events) => (events, true),
+        Err(why) => {
+            println!("events   the listening log cannot be read ({why}); it is left alone");
+            (Vec::new(), false)
+        }
+    };
+    let log = if !index_kept {
+        println!("events   plays are not logged: with no kept index, track ids would not last");
+        None
+    } else if !log_readable {
+        None
+    } else {
+        match PlayLog::open(&log_path) {
+            Ok(log) => Some(log),
+            Err(why) => {
+                println!("events   plays are not logged ({why})");
+                None
+            }
+        }
+    };
+    println!(
+        "events   {} plays read from {}{}",
+        events.len(),
+        log_path.display(),
+        if log.is_some() {
+            "; new plays are added to it"
+        } else {
+            ""
+        }
+    );
+
+    let started = Instant::now();
+    let params = Params::default();
+    let state = data.join("today.tsv");
+    let (today, how) = match refresh(
+        &index,
+        &events,
+        Some(&state),
+        now,
+        utc_offset_s,
+        &params,
+        RefreshOptions::default(),
+    ) {
+        Ok(got) => {
+            if let Some(warning) = &got.warning {
+                println!("mixes    {warning}");
+            }
+            (
+                got.today,
+                if got.loaded {
+                    "kept from earlier today"
+                } else {
+                    "built"
+                },
+            )
+        }
+        Err(why) => {
+            // They could not be saved. Build them all the same.
+            println!("mixes    not kept ({why})");
+            let prev = Today::read(&state).ok();
+            (
+                build(&index, &events, prev.as_ref(), now, utc_offset_s, &params),
+                "built",
+            )
+        }
+    };
+    println!(
+        "mixes    {} {how} in {:.0} ms: {}",
+        today.mixes.len(),
+        started.elapsed().as_secs_f64() * 1000.0,
+        today
+            .mixes
+            .iter()
+            .map(|m| format!("{} ({})", m.title, m.picks.len()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Start {
+        index,
+        today,
+        heard: events.len(),
+        log,
+        utc_offset_s,
+    }
 }
 
 /// Where each track's file is.
@@ -228,27 +505,20 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     if let Err(why) = dacos_ui::install_fonts() {
         println!("fonts    {why} (Hebrew titles will be blank)");
     }
-    let index = index_for(&options.music, options.library.as_deref())?;
     let now = now_s();
-    let started = Instant::now();
-    let today = build(&index, &[], None, now, 0, &Params::default());
-    println!(
-        "mixes    {} built in {:.0} ms: {}",
-        today.mixes.len(),
-        started.elapsed().as_secs_f64() * 1000.0,
-        today
-            .mixes
-            .iter()
-            .map(|m| format!("{} ({})", m.title, m.picks.len()))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let shown = catalog(&index, Some(&today), now, 0);
+    let offset = utc_offset_s(now);
+    let Start {
+        index, today, log, ..
+    } = start(options, now, offset)?;
+    let shown = catalog(&index, Some(&today), now, offset);
     let service = Service::spawn(
         || AlsaOutput::open("hw:0", "hw:0,0").map(|o| Box::new(o) as Box<dyn Output>),
         Volume::new(options.volume, options.ceiling),
     );
-    let player = RealPlayer::new(service, paths_of(&index, &options.music));
+    let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
+    if let Some(log) = log {
+        player = player.logging_to(log, offset);
+    }
     let mut ui = Ui::new(App::new(shown, Box::new(player)))
         .map_err(|e| format!("the interface did not start: {e:?}"))?;
     ui.set_status("", battery_percent().unwrap_or(0));
@@ -372,7 +642,11 @@ mod tests {
         assert_eq!(player.state().volume, 20);
 
         // Asked to start at the one without a file: the next that has one plays.
-        player.play_queue(vec![(10, 20_000), (20, 5_000), (30, 20_000)], 1);
+        player.play_queue(
+            vec![(10, 20_000), (20, 5_000), (30, 20_000)],
+            1,
+            PlayedFrom::Library,
+        );
         // The interface sees the answer at once, before the audio thread has moved.
         let state = player.state();
         assert_eq!(
@@ -402,6 +676,178 @@ mod tests {
         until(&mut player, "the last track", |s| {
             s.track == Some(30) && s.playing
         });
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("dacos-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn every_play_is_written_to_the_log() {
+        use dacos_events::{Context, Kind};
+
+        let data = folder("run-log");
+        let log_path = data.join(".dacos").join("events.log");
+        // Track 10 is short and plays through; 30 is long enough to be left.
+        let paths = HashMap::from([(10, wav("log-ten.wav", 3)), (30, wav("log-thirty.wav", 90))]);
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let before = now_s();
+        let mut player =
+            RealPlayer::new(service, paths).logging_to(PlayLog::open(&log_path).unwrap(), 7_200);
+
+        // The third mix, from its first track. Track 20 has no file.
+        player.play_queue(
+            vec![(10, 3_000), (20, 5_000), (30, 90_000), (10, 3_000)],
+            0,
+            PlayedFrom::Mix(2),
+        );
+        // 10 plays to its end and 30 follows by itself.
+        until(&mut player, "the second track", |s| {
+            s.track == Some(30) && s.position_ms > 0
+        });
+        // Skipped: on to 10 again, which was the chosen track the first time.
+        player.next();
+        until(&mut player, "the last track", |s| {
+            s.track == Some(10) && s.queue_index == 3 && s.position_ms > 0
+        });
+        // An album is chosen in its place...
+        player.play_queue(vec![(30, 90_000)], 0, PlayedFrom::Album);
+        until(&mut player, "the album", |s| {
+            s.track == Some(30) && s.queue_len == 1 && s.position_ms > 0
+        });
+        // ...and DACOS is closed while it plays.
+        drop(player);
+
+        let events = playlog::read(&log_path).unwrap();
+        let seen: Vec<_> = events
+            .iter()
+            .map(|e| (e.subject, e.kind, e.context, e.context_id, e.user_started))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (10, Kind::Finished, Context::Mix, 2, true),
+                (30, Kind::Skipped, Context::Mix, 2, false),
+                (10, Kind::Replaced, Context::Mix, 2, false),
+                (30, Kind::Stopped, Context::Album, 0, true),
+            ]
+        );
+        assert_eq!((events[0].listened_s, events[0].duration_s), (3, 3));
+        assert_eq!(events[1].duration_s, 90);
+        assert!(events[1].listened_s < 90);
+        for e in &events {
+            assert!(e.time >= before && e.time <= now_s(), "{e:?}");
+            assert!(!e.clock_untrusted && !e.imported);
+        }
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn what_was_played_shapes_the_next_mixes() {
+        let index = dacos_daily::demo::library();
+        let data = folder("run-mixes").join(".dacos");
+        let now = 1_797_715_800; // 2026-12-19 21:30 UTC
+
+        // Nothing heard yet: mixes from the library alone, kept for the day.
+        let cold = start_from(index.clone(), true, &data, now, 0);
+        assert_eq!(cold.heard, 0);
+        assert!(cold.today.cold, "no listening to go on");
+        assert!(!cold.today.mixes.is_empty());
+        assert!(cold.log.is_some(), "plays will be logged");
+        assert!(data.join("events.log").exists());
+        assert!(data.join("today.tsv").exists());
+        let again = start_from(index.clone(), true, &data, now + 60, 0);
+        assert_eq!(again.today, cold.today, "the same mixes all day");
+        drop((cold.log, again.log));
+
+        // A stretch of listening, written the way the player writes it.
+        let mut log = PlayLog::open(&data.join("events.log")).unwrap();
+        let history = dacos_daily::demo::history(&index, now);
+        assert!(history.len() > 50);
+        for event in &history {
+            log.write(event).unwrap();
+        }
+        log.sync().unwrap();
+        drop(log);
+
+        let warm = start_from(index.clone(), true, &data, now + 120, 0);
+        assert_eq!(warm.heard, history.len());
+        assert!(!warm.today.cold, "built from what was played");
+        assert_ne!(warm.today.mixes, again.today.mixes);
+
+        // With an index that is not kept anywhere, nothing is logged: the
+        // ids would not mean the same tracks next time. The log is still read.
+        let loose = start_from(index, false, &data, now + 180, 0);
+        assert!(loose.log.is_none());
+        assert_eq!(loose.heard, history.len());
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[test]
+    fn the_index_is_kept_and_tracks_keep_their_ids() {
+        let music = folder("run-index");
+        let library = music.join(".dacos").join("library.tsv");
+        for name in ["a.wav", "b.wav"] {
+            std::fs::copy(wav("index-src.wav", 2), music.join(name)).unwrap();
+        }
+        let (first, kept) = index_for(&music, Some(&library)).unwrap();
+        assert!(kept && library.exists());
+        assert_eq!(first.tracks.len(), 2);
+        let written = std::fs::metadata(&library).unwrap().modified().unwrap();
+
+        // Nothing changed: the same index, and the file is not written again.
+        let (second, kept) = index_for(&music, Some(&library)).unwrap();
+        assert!(kept);
+        assert_eq!(second, first);
+        assert_eq!(
+            std::fs::metadata(&library).unwrap().modified().unwrap(),
+            written
+        );
+
+        // New music appears without disturbing the ids of the old.
+        std::fs::copy(wav("index-src.wav", 2), music.join("c.wav")).unwrap();
+        let (third, _) = index_for(&music, Some(&library)).unwrap();
+        assert_eq!(third.tracks.len(), 3);
+        for old in &first.tracks {
+            let now = third.tracks.iter().find(|t| t.path == old.path).unwrap();
+            assert_eq!(now.id, old.id, "{}", old.path);
+        }
+        assert_eq!(LibIndex::read(&library).unwrap(), third);
+
+        // No place to keep it: it is still made, and said not to be kept.
+        let (loose, kept) = index_for(&music, None).unwrap();
+        assert!(!kept);
+        assert_eq!(loose.tracks.len(), 3);
+        let _ = std::fs::remove_dir_all(&music);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_does_not_stop_the_music() {
+        let music = folder("run-readonly");
+        std::fs::copy(wav("readonly-src.wav", 2), music.join("a.wav")).unwrap();
+        // The data folder is a file: nothing can be made in it.
+        let blocked = music.join("not-a-folder");
+        std::fs::write(&blocked, b"x").unwrap();
+        let options = Options {
+            music: music.clone(),
+            data: Some(blocked.clone()),
+            library: None,
+            volume: 20,
+            ceiling: 100,
+            seconds: 1,
+            device: "/dev/null".into(),
+        };
+        let got = start(&options, 1_797_715_800, 0).unwrap();
+        assert_eq!(got.index.tracks.len(), 1, "the music is still found");
+        assert!(got.log.is_none(), "no kept index, so no log");
+        assert_eq!(std::fs::read(&blocked).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&music);
     }
 
     #[test]

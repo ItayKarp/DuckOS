@@ -211,6 +211,73 @@ fn pause_next_previous_and_volume() {
 }
 
 #[test]
+fn every_play_is_reported_with_how_it_ended() {
+    let queue = vec![wav("r1.wav", 30.0), wav("r2.wav", 30.0)];
+    let before = std::time::SystemTime::now();
+    let (mut service, _seen) = service(5, Volume::new(5, 10));
+    service.send(Request::Play {
+        queue: queue.clone(),
+        start: 0,
+    });
+    wait(&service, "it to get going", |s| s.position_ms > 3_500);
+
+    // Previous, well into a track, starts it again. That is not an ending:
+    // nothing is reported, and what was heard so far is kept.
+    service.send(Request::Previous);
+    wait(&service, "the restart", |s| {
+        s.index == 0 && s.playing && s.position_ms < 3_000
+    });
+    wait(&service, "it to play on", |s| s.position_ms > 1_000);
+    assert!(service.take_played().is_empty(), "a restart ends nothing");
+
+    service.send(Request::Next);
+    wait(&service, "the second track", |s| {
+        s.index == 1 && s.playing && s.position_ms > 0
+    });
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!(
+        (played[0].play, played[0].index, played[0].end.clone()),
+        (1, 0, End::Skipped)
+    );
+    assert_eq!(played[0].path, queue[0]);
+    assert!(
+        played[0].played_ms >= 3_500 + 1_000,
+        "both times through count: {} ms",
+        played[0].played_ms
+    );
+    assert_eq!(played[0].length_ms, 30_000);
+    assert!(played[0].started >= before && played[0].started <= std::time::SystemTime::now());
+
+    // Something else is chosen: the track is replaced, not skipped, and it
+    // is still counted to the queue it was played from.
+    service.send(Request::Play {
+        queue: vec![queue[0].clone()],
+        start: 0,
+    });
+    wait(&service, "the new queue", |s| {
+        s.plays == 2 && s.playing && s.position_ms > 0
+    });
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!(
+        (played[0].play, played[0].index, played[0].end.clone()),
+        (1, 1, End::Replaced)
+    );
+    assert!(played[0].started >= before);
+
+    // Stopping reports what was playing.
+    service.stop();
+    let played = service.take_played();
+    assert_eq!(played.len(), 1, "{played:?}");
+    assert_eq!(
+        (played[0].play, played[0].index, played[0].end.clone()),
+        (2, 0, End::Stopped)
+    );
+    assert!(played[0].played_ms > 0);
+}
+
+#[test]
 fn unplayable_files_are_passed_over_and_reported() {
     let dir = std::env::temp_dir().join(format!("dacos-service-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

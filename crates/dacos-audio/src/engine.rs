@@ -65,6 +65,8 @@ pub enum End {
     Finished,
     /// Next or Previous was pressed.
     Skipped,
+    /// Something else was chosen to play in its place.
+    Replaced,
     /// Quit was pressed.
     Stopped,
     Failed(String),
@@ -107,6 +109,7 @@ impl TrackReport {
         let end = match &self.end {
             End::Finished => "finished".to_string(),
             End::Skipped => "skipped".to_string(),
+            End::Replaced => "replaced".to_string(),
             End::Stopped => "stopped".to_string(),
             End::Failed(why) => format!("failed: {why}"),
         };

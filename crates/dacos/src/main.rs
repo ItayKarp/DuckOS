@@ -12,6 +12,7 @@ mod fbdemo;
 mod fonttest;
 mod keys;
 mod play;
+mod playlog;
 mod run;
 mod selftest;
 mod touch;
@@ -117,13 +118,16 @@ fn main() -> ExitCode {
         Some("run") => {
             let usage = || {
                 eprintln!(
-                    "usage: dacos run --music <folder> [--library <index file>] [--seconds <n>] [--volume <0-100>] [--max-volume <0-100>]"
+                    "usage: dacos run --music <folder> [--data <folder>] [--library <index file>] [--seconds <n>] [--volume <0-100>] [--max-volume <0-100>]\n\
+                     \n  --data <folder>   where the index, the listening log and the day's mixes are kept\n\
+                     \x20                  (default: .dacos in the music folder)"
                 );
                 ExitCode::from(64)
             };
             let mut music = None;
             let mut options = run::Options {
                 music: std::path::PathBuf::new(),
+                data: None,
                 library: None,
                 volume: play::DEFAULT_VOLUME,
                 // The whole scale, unless a limit is asked for.
@@ -139,6 +143,7 @@ fn main() -> ExitCode {
                 };
                 match flag.as_str() {
                     "--music" => music = Some(std::path::PathBuf::from(value)),
+                    "--data" => options.data = Some(value.into()),
                     "--library" => options.library = Some(value.into()),
                     "--device" => options.device = value.into(),
                     "--seconds" | "--volume" | "--max-volume" => {

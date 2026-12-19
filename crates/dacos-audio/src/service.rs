@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::decode::Decoder;
 use crate::engine::{End, Output};
@@ -41,9 +41,16 @@ pub enum Request {
 /// One track's playing, once it is over.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Played {
-    /// Its place in the queue it was played from.
+    /// Which `Play` request's queue it was played from: what
+    /// [`Status::plays`] read while it played.
+    pub play: u64,
+    /// Its place in that queue.
     pub index: usize,
     pub path: PathBuf,
+    /// When it started, by the wall clock.
+    pub started: SystemTime,
+    /// How much of it was heard. A track started again with Previous is one
+    /// playing, heard for longer, so this can be more than its length.
     pub played_ms: u32,
     pub length_ms: u32,
     pub end: End,
@@ -115,6 +122,15 @@ impl Service {
         let _ = self.requests.send(request);
     }
 
+    /// Stops playing and waits for the thread to end. What was playing is
+    /// then in [`Service::take_played`], ended as [`End::Stopped`].
+    pub fn stop(&mut self) {
+        self.send(Request::Quit);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+
     pub fn status(&self) -> Status {
         self.shared
             .lock()
@@ -132,10 +148,7 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
-        self.send(Request::Quit);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.stop();
     }
 }
 
@@ -150,6 +163,10 @@ struct Worker {
     paused: bool,
     /// Frames of the current track sent to the card.
     frames: u64,
+    /// When the current track was started.
+    started: SystemTime,
+    /// What was heard of it before it was started again with Previous.
+    heard_before_ms: u32,
     rate: u32,
     channels: u16,
     length_ms: u32,
@@ -169,6 +186,8 @@ impl Worker {
             decoder: None,
             paused: false,
             frames: 0,
+            started: SystemTime::UNIX_EPOCH,
+            heard_before_ms: 0,
             rate: 0,
             channels: 0,
             length_ms: 0,
@@ -209,9 +228,11 @@ impl Worker {
             && let Ok(mut shared) = self.shared.lock()
         {
             shared.played.push(Played {
+                play: self.plays,
                 index: self.index,
                 path: self.queue[self.index].clone(),
-                played_ms: self.position_ms(),
+                started: self.started,
+                played_ms: self.heard_before_ms.saturating_add(self.position_ms()),
                 length_ms: self.length_ms,
                 end,
             });
@@ -223,7 +244,9 @@ impl Worker {
     fn open(&mut self) {
         self.frames = 0;
         self.paused = false;
+        self.heard_before_ms = 0;
         while self.index < self.queue.len() {
+            self.started = SystemTime::now();
             let path = self.queue[self.index].clone();
             let opened = Decoder::open(&path).and_then(|decoder| {
                 let format = decoder.format();
@@ -246,8 +269,10 @@ impl Worker {
                     self.error = Some(why.clone());
                     if let Ok(mut shared) = self.shared.lock() {
                         shared.played.push(Played {
+                            play: self.plays,
                             index: self.index,
                             path,
+                            started: self.started,
                             played_ms: 0,
                             length_ms: 0,
                             end: End::Failed(why),
@@ -259,6 +284,31 @@ impl Worker {
         }
         // Ran off the end without finding anything playable.
         self.index = self.queue.len().saturating_sub(1);
+    }
+
+    /// Starts the current track again from its beginning. That is not
+    /// leaving it: it stays one playing, with what was heard so far kept.
+    fn restart(&mut self) {
+        let (index, started, length_ms) = (self.index, self.started, self.length_ms);
+        let heard = self.heard_before_ms.saturating_add(self.position_ms());
+        self.decoder = None;
+        self.open();
+        if self.decoder.is_some() && self.index == index {
+            self.started = started;
+            self.heard_before_ms = heard;
+        } else if let Ok(mut shared) = self.shared.lock() {
+            // It would not open a second time (`open` has noted that): what
+            // was heard of it the first time still counts.
+            shared.played.push(Played {
+                play: self.plays,
+                index,
+                path: self.queue[index].clone(),
+                started,
+                played_ms: heard,
+                length_ms,
+                end: End::Stopped,
+            });
+        }
     }
 
     /// Returns false when asked to quit.
@@ -275,7 +325,8 @@ impl Worker {
                 if let Some(output) = self.output.as_mut() {
                     let _ = output.pause();
                 }
-                self.close(End::Skipped);
+                // Before the count goes up: it belongs to the old queue.
+                self.close(End::Replaced);
                 self.index = start.min(queue.len().saturating_sub(1));
                 self.queue = queue;
                 self.error = None;
@@ -312,11 +363,13 @@ impl Worker {
                         let _ = output.pause();
                     }
                     let restart = self.position_ms() > RESTART_AFTER_MS || self.index == 0;
-                    self.close(End::Skipped);
-                    if !restart {
+                    if restart {
+                        self.restart();
+                    } else {
+                        self.close(End::Skipped);
                         self.index -= 1;
+                        self.open();
                     }
-                    self.open();
                 }
             }
             Request::Volume(steps) => {

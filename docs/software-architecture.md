@@ -264,7 +264,7 @@ flowchart LR
 
 **Transport and volume keys** are read by `audiod` directly from evdev, so a busy or crashed shell never blocks them.
 
-**Event logging.** `audiod` appends one 16-byte record per play to the event log on the card ([Recommendations §2.2](recommendation-engine.md#22-event-log)). This is the first recommender code to exist and it runs from the first day DACOS plays music.
+**Event logging.** `audiod` appends one 16-byte record per play to the event log on the card ([Recommendations §2.2](recommendation-engine.md#22-event-log)). This is the first recommender code to exist and it runs from the first day DACOS plays music. **As built (2026-12-19):** there is no `audiod` process yet; `dacos run` does it in one process. The playback thread reports each play as it ends and the interface's player writes the record to `.dacos/events.log` in the music folder, synced at every track boundary, next to the library index (`library.tsv`) and the day's mixes (`today.tsv`). At start the index is brought up to date, the log is read and the daily job is run with both.
 
 **USB**
 - **File transfer:** USB mass storage of the microSD, which is what the stock system already exports. The card is unmounted locally while a computer has it.
