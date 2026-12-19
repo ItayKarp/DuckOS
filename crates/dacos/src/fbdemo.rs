@@ -40,6 +40,9 @@ const KEY_POLL: Duration = Duration::from_millis(5);
 /// looking after: a quarter of the wake-ups.
 const KEY_POLL_OFF: Duration = Duration::from_millis(20);
 
+/// The brightness is kept once it has been left alone this long.
+const KEEP_AFTER_MS: f64 = 1_000.0;
+
 /// One pass through the interface: when (ms from its start) and what is pressed.
 const TOUR: &[(u32, Button, Press)] = &[
     // Down and back up the home list.
@@ -247,6 +250,15 @@ pub trait Screen {
     fn power(&mut self, _on: bool) -> Result<(), String> {
         Ok(())
     }
+    /// Makes the screen this bright, 0 to 100. Asked for at every step of a
+    /// finger on the bar.
+    fn brightness(&mut self, _level: u8) -> Result<(), String> {
+        Ok(())
+    }
+    /// It has come to rest at this level: worth remembering.
+    fn keep_brightness(&mut self, _level: u8) -> Result<(), String> {
+        Ok(())
+    }
     fn describe(&self) -> String;
 }
 
@@ -414,6 +426,9 @@ pub fn live(
     let (mut moves, mut moved_at): (Vec<f64>, Option<f64>) = (Vec::new(), None);
     let mut began = false;
     let mut lit = true;
+    let mut brightness = ui.app().brightness();
+    // Since when it is at a level that has not been kept.
+    let mut unkept: Option<f64> = None;
     loop {
         let tick_start = now_ms();
         let before = cost::so_far();
@@ -532,10 +547,30 @@ pub fn live(
             // A press that changed nothing on screen has no frame to wait for.
             answering = None;
         }
+        // The light follows the bar.
+        let wanted = ui.app().brightness();
+        if wanted != brightness {
+            brightness = wanted;
+            unkept = Some(tick_start);
+            if let Err(why) = screen.brightness(wanted) {
+                log(&format!("the brightness: {why}"));
+            }
+        } else if unkept.is_some_and(|since| tick_start - since >= KEEP_AFTER_MS) {
+            unkept = None;
+            log(&format!("brightness {brightness}"));
+            if let Err(why) = screen.keep_brightness(brightness) {
+                log(&format!("the brightness cannot be kept: {why}"));
+            }
+        }
         // Keys are looked at more often than frames are due, so a press
         // waits at most a few milliseconds before it is acted on.
         let used = Duration::from_secs_f64((now_ms() - tick_start).max(0.0) / 1000.0);
         wait(if on { KEY_POLL } else { KEY_POLL_OFF }.saturating_sub(used));
+    }
+    if unkept.is_some()
+        && let Err(why) = screen.keep_brightness(brightness)
+    {
+        log(&format!("the brightness cannot be kept: {why}"));
     }
     moves.sort_by(f64::total_cmp);
     Ok(Report {
@@ -576,6 +611,7 @@ mod panel {
 
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
+    use std::path::PathBuf;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
@@ -583,7 +619,7 @@ mod panel {
     use dacos_ui::{HEIGHT, WIDTH};
 
     use super::Screen;
-    use crate::light::Light;
+    use crate::light::{self, Light};
 
     const FBIOGET_VSCREENINFO: u32 = 0x4600;
     const FBIOGET_FSCREENINFO: u32 = 0x4602;
@@ -679,6 +715,8 @@ mod panel {
         before: Vec<u8>,
         before_yoffset: u32,
         light: Light,
+        /// Where the brightness is remembered, if it is.
+        brightness_file: Option<PathBuf>,
     }
 
     fn ioctl<T>(file: &File, request: u32, arg: &mut T, what: &str) -> Result<(), String> {
@@ -800,7 +838,23 @@ mod panel {
                 before,
                 before_yoffset: var.yoffset,
                 light,
+                brightness_file: None,
             })
+        }
+
+        /// Takes up the brightness kept in `file`, and keeps it there from
+        /// now on. Without one the light stays as it is. Returns the level.
+        pub fn remembering_brightness(&mut self, file: PathBuf) -> u8 {
+            let kept = std::fs::read_to_string(&file).ok();
+            let kept = kept.and_then(|text| text.trim().parse::<u8>().ok());
+            self.brightness_file = Some(file);
+            let Some(level) = kept.filter(|&level| level <= 100) else {
+                return light::level_of(self.light.wanted());
+            };
+            if let Err(why) = self.light.set(light::strength_of(level)) {
+                println!("the brightness: {why}");
+            }
+            level
         }
 
         /// Asks for the page that starts at row `yoffset` to be sent, after
@@ -903,6 +957,17 @@ mod panel {
             SENDING
         }
 
+        fn brightness(&mut self, level: u8) -> Result<(), String> {
+            self.light.set(light::strength_of(level))
+        }
+
+        fn keep_brightness(&mut self, level: u8) -> Result<(), String> {
+            let Some(file) = &self.brightness_file else {
+                return Ok(());
+            };
+            std::fs::write(file, level.to_string()).map_err(|e| format!("{}: {e}", file.display()))
+        }
+
         fn power(&mut self, on: bool) -> Result<(), String> {
             if on {
                 let start = Instant::now();
@@ -943,6 +1008,7 @@ mod panel {
                 // Even if it could not be sent.
                 let _ = self.light.shine();
             }
+            let _ = self.light.give_back();
             self.flips = None;
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -1283,6 +1349,16 @@ mod tests {
             Ok(())
         }
 
+        fn brightness(&mut self, _level: u8) -> Result<(), String> {
+            self.0.push("set");
+            Ok(())
+        }
+
+        fn keep_brightness(&mut self, _level: u8) -> Result<(), String> {
+            self.0.push("kept");
+            Ok(())
+        }
+
         fn describe(&self) -> String {
             "a switch".into()
         }
@@ -1342,6 +1418,64 @@ mod tests {
         assert!(state.volume > volume, "the volume keys work in the dark");
         // Awake for about five seconds and a half of the eleven.
         assert!(report.ticks < 1_700, "{} ticks", report.ticks);
+    }
+
+    #[test]
+    fn the_light_follows_the_bar_and_is_kept_when_it_rests() {
+        use crate::touch::Contact;
+        use dacos_ui::Touch;
+
+        let mut ui = interface().unwrap();
+        let mut screen = Switched::default();
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let at = |at_ms: f64, kind: Touch, x: f32, y: f32| Contact { kind, x, y, at_ms };
+        // The panel pulled down, and the brightness taken down in three
+        // steps; much later up again, and the end before that has rested.
+        let mut touches = Taps(
+            vec![
+                at(200.0, Touch::Down, 120.0, 4.0),
+                at(230.0, Touch::Move, 120.0, 60.0),
+                at(260.0, Touch::Move, 120.0, 160.0),
+                at(290.0, Touch::Up, 120.0, 160.0),
+                at(1_000.0, Touch::Down, 163.0, 60.0),
+                at(1_040.0, Touch::Move, 163.0, 70.0),
+                at(1_080.0, Touch::Move, 164.0, 90.0),
+                at(1_120.0, Touch::Move, 164.0, 110.0),
+                at(1_160.0, Touch::Up, 164.0, 110.0),
+                at(4_000.0, Touch::Down, 163.0, 150.0),
+                at(4_040.0, Touch::Move, 163.0, 30.0),
+                at(4_080.0, Touch::Up, 163.0, 30.0),
+            ],
+            clock.clone(),
+        );
+        let mut keys = Script(
+            vec![
+                (4_200.0, crate::keys::KEY_VOLUMEUP, true),
+                (4_210.0, crate::keys::KEY_VOLUMEDOWN, true),
+            ],
+            clock.clone(),
+        );
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        live(
+            &mut ui,
+            &mut screen,
+            &mut keys,
+            &mut touches,
+            60,
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |_| {},
+            "test",
+        )
+        .unwrap();
+        let told: Vec<_> = screen.0.into_iter().filter(|&w| w != "picture").collect();
+        assert_eq!(
+            told,
+            ["set", "set", "set", "kept", "set", "kept"],
+            "kept once for the drag, and once at the end"
+        );
+        assert!(ui.app().brightness() > 90);
     }
 
     struct Taps(Vec<crate::touch::Contact>, std::rc::Rc<Cell<f64>>);

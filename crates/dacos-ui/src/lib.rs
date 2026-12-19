@@ -224,6 +224,34 @@ impl Platform for Backend {
     }
 }
 
+/// The tall bars on the panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bar {
+    Brightness,
+    Volume,
+}
+
+/// A finger that went down on one of the bars. It is the bar's until it is
+/// lifted: it neither pulls the panel nor taps anything.
+#[derive(Debug, Clone, Copy)]
+struct Slide {
+    bar: Bar,
+    from_y: f32,
+    /// The bar's level when it went down.
+    level: u8,
+    /// It has gone far enough, and the level goes with it. A finger that
+    /// only rests on a bar changes nothing: a volume that jumps to where it
+    /// was touched could be a loud surprise.
+    sliding: bool,
+}
+
+/// How far a finger goes on a bar before the bar goes with it.
+const SLIDE_SLOP: f32 = 4.0;
+
+/// The volume bar shows what was asked for until the player has done it, or
+/// for this long, so that it does not jump back under the finger.
+const VOLUME_ASKED_MS: u64 = 500;
+
 /// Things the Slint side asks for (taps on rows and controls).
 #[derive(Debug, Clone, Copy)]
 enum Request {
@@ -369,6 +397,11 @@ pub struct Ui {
     scroll_from: u64,
     /// The second line gives the play mode's name until then.
     mode_until: Option<u64>,
+    /// The finger on one of the panel's bars.
+    slide: Option<Slide>,
+    /// The volume a finger asked for, and until when that is shown if the
+    /// player does not get there.
+    volume_asked: Option<(u8, u64)>,
     /// A swipe is waiting for the track to change.
     skip_slide: Option<SkipSlide>,
     /// When the volume bar goes away again, on the interface's clock, while
@@ -404,7 +437,6 @@ struct Metrics {
     scroll_gap: f32,
     page_text_w: f32,
     nav_text_w: f32,
-    tile_text_w: f32,
     /// The width of a switch in a list row.
     switch_w: f32,
     /// Between a row's title and the value or switch at its right end.
@@ -416,12 +448,19 @@ struct Metrics {
     panel_list_y: f32,
     grab_h: f32,
     /// The panel's cards: how far from the sides, how round, how far in the
-    /// rows on them are; and where the tile is and how tall.
+    /// rows on them are; and where the buttons and the bars are.
     card_x: f32,
     card_radius: f32,
     card_pad: f32,
-    tile_y: f32,
-    tile_h: f32,
+    quick_y: f32,
+    quick_h: f32,
+    quick_w: f32,
+    bar_w: f32,
+    bubble: f32,
+    bubble_in: f32,
+    bubble_step: f32,
+    bright_x: f32,
+    volume_x: f32,
 }
 
 // How each piece of text from tags is drawn. These repeat what `app.slint`
@@ -440,7 +479,6 @@ const MINI_ARTIST: fit::Style = fit::Style::new(12.0, 400);
 const NOW_TITLE: fit::Style = fit::Style::new(18.0, 700);
 const NOW_BYLINE: fit::Style = fit::Style::new(13.0, 400);
 const NOW_HEADER: fit::Style = fit::Style::new(12.0, 600);
-const TILE_SUBTITLE: fit::Style = fit::Style::new(12.0, 400);
 const ROW_VALUE: fit::Style = fit::Style::new(13.0, 400);
 
 /// The width `text` takes when drawn in `style`, from the toolkit's own text
@@ -551,7 +589,6 @@ impl Ui {
             scroll_gap: theme.get_scroll_gap(),
             page_text_w: theme.get_page_text_w(),
             nav_text_w: theme.get_nav_text_w(),
-            tile_text_w: theme.get_tile_text_w(),
             switch_w: theme.get_switch_w(),
             trail_gap: theme.get_trail_gap(),
             now_bar_w: theme.get_now_bar_w(),
@@ -560,8 +597,15 @@ impl Ui {
             card_x: theme.get_card_x(),
             card_radius: theme.get_card_radius(),
             card_pad: theme.get_card_pad(),
-            tile_y: theme.get_tile_y(),
-            tile_h: theme.get_tile_h(),
+            quick_y: theme.get_quick_y(),
+            quick_h: theme.get_quick_h(),
+            quick_w: theme.get_quick_w(),
+            bar_w: theme.get_bar_w(),
+            bubble: theme.get_bubble(),
+            bubble_in: theme.get_bubble_in(),
+            bubble_step: theme.get_bubble_step(),
+            bright_x: theme.get_bright_x(),
+            volume_x: theme.get_volume_x(),
         };
 
         let mut ui = Ui {
@@ -595,6 +639,8 @@ impl Ui {
             title_runs: [0.0; 2],
             scroll_from: 0,
             mode_until: None,
+            slide: None,
+            volume_asked: None,
             skip_slide: None,
             volume_until: None,
             shown_volume: None,
@@ -757,7 +803,11 @@ impl Ui {
     }
 
     /// Shows the volume bar, or keeps it showing, for [`VOLUME_BAR_MS`].
+    /// On the panel there is no need: the volume has a bar there.
     fn show_volume(&mut self) {
+        if matches!(self.app.page(), Page::Controls(_)) {
+            return;
+        }
         self.volume_until = Some(self.clock_ms.get() + VOLUME_BAR_MS);
         self.view.set_volume_visible(true);
     }
@@ -807,6 +857,21 @@ impl Ui {
                     self.show_focus = false;
                     self.rows_view().set_focus(-1);
                 }
+                self.slide = self
+                    .bar_at(x, y)
+                    .filter(|_| still && matches!(self.app.page(), Page::Controls(_)))
+                    .map(|bar| Slide {
+                        bar,
+                        from_y: y,
+                        level: match bar {
+                            Bar::Brightness => self.app.brightness(),
+                            Bar::Volume => self.shown_volume.unwrap_or(0),
+                        },
+                        sliding: false,
+                    });
+                if self.slide.is_some() {
+                    return;
+                }
                 self.view
                     .window()
                     .dispatch_event(WindowEvent::PointerPressed {
@@ -821,10 +886,7 @@ impl Ui {
                     pull.moved(y, self.clock_ms.get());
                     return;
                 }
-                if self.swallow_touch {
-                    return;
-                }
-                if self.begin_pull(x, y) {
+                if self.swallow_touch || self.slide_to(y) || self.begin_pull(x, y) {
                     return;
                 }
                 let began = self.gesture.start();
@@ -848,6 +910,9 @@ impl Ui {
                 self.frost_wanted = false;
                 self.frosted = None;
                 self.let_go();
+                if self.slide.take().is_some() {
+                    return;
+                }
                 if std::mem::take(&mut self.swallow_touch) {
                     return;
                 }
@@ -891,6 +956,56 @@ impl Ui {
         }
     }
 
+    /// The bar at a place on the panel, if there is one: each takes half of
+    /// the gap beside it, and the volume's reaches the screen's edge.
+    fn bar_at(&self, x: f32, y: f32) -> Option<Bar> {
+        let m = &self.metrics;
+        let top = m.status_h + m.quick_y;
+        if !(top - 4.0..top + m.quick_h + 4.0).contains(&y) {
+            return None;
+        }
+        let between = (m.bright_x + m.bar_w + m.volume_x) / 2.0;
+        if x >= between {
+            Some(Bar::Volume)
+        } else {
+            (x >= m.bright_x - 4.0).then_some(Bar::Brightness)
+        }
+    }
+
+    /// Takes a bar's level along with a finger on it. It goes by as much as
+    /// the finger went, from where it was. Returns true if the finger is on
+    /// a bar.
+    fn slide_to(&mut self, y: f32) -> bool {
+        let Some(slide) = &mut self.slide else {
+            return false;
+        };
+        let up = slide.from_y - y;
+        slide.sliding |= up.abs() >= SLIDE_SLOP;
+        if !slide.sliding {
+            return true;
+        }
+        // What the filled part's upper end has to go.
+        let way = self.metrics.quick_h - self.metrics.bar_w;
+        let level = (f32::from(slide.level) + up * 100.0 / way).round();
+        let level = level.clamp(0.0, 100.0) as u8;
+        match slide.bar {
+            Bar::Brightness => {
+                if self.app.set_brightness(level) == Effect::Changed {
+                    self.view.set_brightness(i32::from(level));
+                }
+            }
+            Bar::Volume => {
+                if self.shown_volume != Some(level) {
+                    self.app.set_volume(level);
+                    let until = self.clock_ms.get() + VOLUME_ASKED_MS;
+                    self.volume_asked = Some((level, until));
+                    self.sync_volume();
+                }
+            }
+        }
+        true
+    }
+
     /// Keeps the rest of the touch in progress from the toolkit, and calls
     /// off what it had begun there.
     ///
@@ -927,7 +1042,7 @@ impl Ui {
         let closing = matches!(self.app.page(), Page::Controls(_));
         if closing {
             // On a list long enough to scroll the finger is scrolling it,
-            // and the tile above it and the handle below are the way out.
+            // and the buttons above it and the handle below are the way out.
             let m = &self.metrics;
             let list = m.status_h + m.panel_list_y..HEIGHT as f32 - m.grab_h;
             let scrolls = self.list_extent().is_some_and(|(_, max)| max > 0.0);
@@ -1162,26 +1277,42 @@ impl Ui {
         self.pull = Some(pull::Pull::down_from(shown, self.clock_ms.get()));
     }
 
-    /// Paints the panel's glass with a card under the tile and one under its
-    /// list, as tall as its rows need, unless they are there already.
+    /// Paints the panel's glass with a card under the buttons, one under each bar
+    /// and one under its list, as tall as its rows need, unless they are there already.
     fn lay_cards(&mut self) {
         let row_height = self.rows_view().row_height();
         let (Some(backdrop), Some(list)) = (&mut self.backdrop, self.app.page().list()) else {
             return;
         };
         let m = &self.metrics;
-        let card = |y: f32, height: f32| glass::Card {
-            x: m.card_x as usize,
+        let card = |x: f32, width: f32, y: f32, height: f32| glass::Card {
+            x: x as usize,
             y: (m.status_h + y) as usize,
-            width: WIDTH - 2 * m.card_x as usize,
+            width: width as usize,
             height: height as usize,
             radius: m.card_radius as usize,
         };
-        let mut cards = vec![card(m.tile_y, m.tile_h)];
+        let mut cards = [
+            (m.card_x, m.quick_w),
+            (m.bright_x, m.bar_w),
+            (m.volume_x, m.bar_w),
+        ]
+        .map(|(x, width)| card(x, width, m.quick_y, m.quick_h))
+        .to_vec();
+        // The round buttons lie on the first card.
+        for (column, row) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+            let x = m.card_x + m.bubble_in + column * m.bubble_step;
+            let y = m.quick_y + m.bubble_in + row * m.bubble_step;
+            cards.push(glass::Card {
+                radius: m.bubble as usize / 2,
+                ..card(x, m.bubble, y, m.bubble)
+            });
+        }
         let rows = (list.rows.len() - list.pinned) as f32 * row_height;
         if rows > 0.0 {
             let room = HEIGHT as f32 - m.status_h - m.panel_list_y - m.grab_h;
-            cards.push(card(m.panel_list_y, rows.min(room)));
+            let width = WIDTH as f32 - 2.0 * m.card_x;
+            cards.push(card(m.card_x, width, m.panel_list_y, rows.min(room)));
         }
         if backdrop.cards != cards {
             let picture = glass::picture(&backdrop.frost.paint(&cards));
@@ -1433,12 +1564,10 @@ impl Ui {
             Page::NowPlaying => self.view.set_screen(1),
             Page::Controls(list) => {
                 self.view.set_screen(2);
-                // The tile is the pinned rows: the switch, and the way in.
-                if let [switch, way_in, ..] = &list.rows[..] {
+                self.view.set_brightness(i32::from(self.app.brightness()));
+                // The first row is the Bluetooth switch.
+                if let Some(switch) = list.rows.first() {
                     self.view.set_bt_power(toggle_code(switch.switch));
-                    let text = self.fit(&way_in.value, TILE_SUBTITLE, self.metrics.tile_text_w);
-                    self.view.set_bt_subtitle(text);
-                    self.view.set_bt_subtitle_rtl(fit::reads_rtl(&way_in.value));
                 }
                 self.view.set_bt_hint(
                     match self.app.bluetooth().power {
@@ -1727,7 +1856,15 @@ impl Ui {
     /// moment after it is asked. If the volume changes while the bar is not
     /// showing (nothing does that today), the bar comes up for it.
     fn sync_volume(&mut self) {
-        let volume = self.app.player_state().volume.min(100);
+        let mut volume = self.app.player_state().volume.min(100);
+        if let Some((asked, until)) = self.volume_asked {
+            let held = self.slide.is_some_and(|slide| slide.bar == Bar::Volume);
+            if held || (volume != asked && self.clock_ms.get() < until) {
+                volume = asked;
+            } else {
+                self.volume_asked = None;
+            }
+        }
         if self.shown_volume != Some(volume) {
             let changed = self.shown_volume.is_some();
             self.shown_volume = Some(volume);

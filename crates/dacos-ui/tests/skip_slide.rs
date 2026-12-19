@@ -48,6 +48,10 @@ impl Player for Late {
     fn volume_by(&mut self, steps: i8) {
         self.player.volume_by(steps);
     }
+
+    fn set_volume(&mut self, level: u8) {
+        self.player.set_volume(level);
+    }
     fn tick(&mut self, elapsed_ms: u32) {
         self.player.tick(elapsed_ms);
         for (left, _) in &mut self.waiting {

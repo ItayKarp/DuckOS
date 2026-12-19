@@ -1,6 +1,6 @@
 //! The pull-down panel and the Bluetooth pages behind it: a swipe down from
-//! the top edge of any screen brings the panel down, its tile is the switch
-//! and the way into the Bluetooth page, and there a device is connected to,
+//! the top edge of any screen brings the panel down, a round button there is
+//! the switch and a row the way into the Bluetooth page, and there a device is connected to,
 //! looked at and forgotten, by touch and with the buttons.
 //!
 //! One test function, because Slint's platform can be installed once per
@@ -85,14 +85,14 @@ fn connected(ui: &Ui) -> Option<&str> {
     ui.app().bluetooth().connected().map(|d| d.name.as_str())
 }
 
-// Where things are on the panel, in screen pixels: the round mark at the
-// tile's left end, the rest of the tile, and the handle.
-const SWITCH: (f32, f32) = (36.0, 56.0);
-const TILE: (f32, f32) = (140.0, 56.0);
+// Where things are on the panel, in screen pixels: the round Bluetooth
+// button, the list's first row (the way to the Bluetooth page), the handle.
+const SWITCH: (f32, f32) = (42.0, 64.0);
+const TILE: (f32, f32) = (120.0, 188.0);
 const HANDLE: (f32, f32) = (120.0, 310.0);
-/// The middle of the first device under the tile, and of the second.
-const QUICK_1: (f32, f32) = (120.0, 119.0);
-const QUICK_2: (f32, f32) = (120.0, 173.0);
+/// The middle of the first device on the list, and of what shows of the second.
+const QUICK_1: (f32, f32) = (120.0, 245.0);
+const QUICK_2: (f32, f32) = (120.0, 282.0);
 // And on a page: where its rows start, and the two heights a row has.
 const ROWS_TOP: f32 = 56.0;
 const ROW: f32 = 44.0;
@@ -174,12 +174,12 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert_eq!(ui.app().bluetooth().power, Power::On);
     assert_eq!(ui.app().bluetooth().devices.len(), 2);
 
-    // The devices are right under the tile: a tap connects to one. It goes
+    // The devices are right under that row: a tap connects to one. It goes
     // to the top, where a tap lets it go.
     assert_eq!(
-        row_titles(&ui)[2..4],
+        row_titles(&ui)[6..8],
         ["Kitchen Speaker", "Old Earbuds"],
-        "after the tile's two"
+        "after the buttons, the bar and the way in"
     );
     tap(&mut ui, QUICK_1.0, QUICK_1.1);
     ui.advance(FAKE_CONNECT_MS);
@@ -193,21 +193,21 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert_eq!(ui.app().bluetooth().devices[1].link, Link::Paired);
 
     // By now the search has found all five, more than fit: a swipe up on
-    // them scrolls. One that begins on the tile puts the panel away.
+    // them scrolls. One that begins on the buttons puts the panel away.
     ui.advance(6_000);
     assert_eq!(ui.app().bluetooth().devices.len(), 5);
     swipe(&mut ui, (120.0, 240.0), (118.0, 130.0));
     assert!(panel_down(&ui), "that scrolled the devices");
-    swipe(&mut ui, (120.0, 130.0), (118.0, 260.0));
+    swipe(&mut ui, (120.0, 180.0), (118.0, 285.0));
     ui.advance(16);
-    swipe(&mut ui, (120.0, 80.0), (118.0, 22.0));
-    assert!(!panel_down(&ui), "up from the tile");
+    swipe(&mut ui, (120.0, 130.0), (118.0, 60.0));
+    assert!(!panel_down(&ui), "up from the buttons");
     swipe(&mut ui, (120.0, 4.0), (120.0, 90.0));
     assert!(panel_down(&ui));
     // Switched off there is nothing to scroll, and up from anywhere is the
     // way out. Then down again, and on again.
     tap(&mut ui, SWITCH.0, SWITCH.1);
-    assert_eq!(row_titles(&ui).len(), 2);
+    assert_eq!(row_titles(&ui).len(), 6);
     swipe(&mut ui, (120.0, 180.0), (118.0, 80.0));
     assert!(!panel_down(&ui), "up puts it away");
     assert_eq!(
@@ -220,7 +220,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     tap(&mut ui, SWITCH.0, SWITCH.1);
     ui.advance(FAKE_POWER_ON_MS);
 
-    // A tap on the rest of the tile opens the Bluetooth page, sideways
+    // A tap on the first row opens the Bluetooth page, sideways
     // over the panel.
     ui.touch(Touch::Down, TILE.0, TILE.1);
     ui.advance(16);
@@ -233,7 +233,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert_eq!(
         ui.app().bluetooth().power,
         Power::On,
-        "the tile is no switch"
+        "the row is no switch"
     );
     // The switch, what it remembers (the search may have found more by
     // now), and the way to the devices it knows.
@@ -375,14 +375,16 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     tap(&mut ui, HANDLE.0, HANDLE.1);
     assert!(!panel_down(&ui));
 
-    // With the buttons on the panel: the switch, then the way in.
+    // With the buttons on the panel: the switch, and five on the way in.
     swipe(&mut ui, (120.0, 4.0), (120.0, 90.0));
     press(&mut ui, Button::Next);
     assert_eq!(focus(&ui), 0);
     press(&mut ui, Button::Play);
     assert_ne!(ui.app().bluetooth().power, Power::Off);
-    press(&mut ui, Button::Next);
-    assert_eq!(focus(&ui), 1);
+    for _ in 0..5 {
+        press(&mut ui, Button::Next);
+    }
+    assert_eq!(focus(&ui), 5);
     ui.button(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(title(&ui), "Bluetooth");

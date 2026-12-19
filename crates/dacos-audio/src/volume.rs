@@ -109,6 +109,14 @@ impl Volume {
         self.step != before
     }
 
+    /// To this step, or to the ceiling if that is lower. Returns whether it
+    /// changed.
+    pub fn set(&mut self, step: u8) -> bool {
+        let before = self.step;
+        self.step = step.min(self.ceiling);
+        self.step != before
+    }
+
     /// One step quieter. Returns whether it changed.
     pub fn down(&mut self) -> bool {
         let before = self.step;

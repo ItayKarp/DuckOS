@@ -21,11 +21,35 @@ const ASLEEP: &str = "4";
 /// For a light found at nothing: there is no other way to know its level.
 const USUAL: u32 = 60;
 
+/// The light's strengths in use: full, and the least that a page can still
+/// be read by (a guess, until it has been seen on the player). No level of
+/// the brightness bar is darker than that, or there would be no seeing the
+/// way back.
+const FULL: u32 = 101;
+const LEAST: u32 = 5;
+
+/// The strength for a level of the brightness bar, 0 to 100. The eye tells
+/// dim lights apart far better than bright ones, so the strength goes up
+/// with the square of the level: the middle of the bar looks like the middle.
+pub fn strength_of(level: u8) -> u32 {
+    let level = u32::from(level.min(100));
+    LEAST + ((FULL - LEAST) * level * level + 5_000) / 10_000
+}
+
+/// The level whose strength is nearest to `strength`.
+pub fn level_of(strength: u32) -> u8 {
+    (0..=100)
+        .min_by_key(|&level| strength_of(level).abs_diff(strength))
+        .unwrap_or(0)
+}
+
 pub struct Light {
     strength: PathBuf,
     blank: PathBuf,
     /// What to give the light back.
     level: u32,
+    /// How strong it was before DACOS set it, to leave it so.
+    found: Option<u32>,
     asleep: bool,
     /// The panel is awake and the light is still to come.
     due: bool,
@@ -44,6 +68,7 @@ impl Light {
             strength,
             blank,
             level: USUAL,
+            found: None,
             asleep: false,
             due: false,
         }
@@ -64,6 +89,34 @@ impl Light {
     pub fn strength(&self) -> Option<u32> {
         let text = std::fs::read_to_string(&self.strength).ok()?;
         text.trim().parse().ok()
+    }
+
+    /// The strength it has, or will have when it comes on.
+    pub fn wanted(&self) -> u32 {
+        match self.strength() {
+            Some(strength) if strength > 0 && !self.due && !self.asleep => strength,
+            _ => self.level,
+        }
+    }
+
+    /// Makes it this strong: now if the screen is on, or when it next is.
+    pub fn set(&mut self, strength: u32) -> Result<(), String> {
+        if self.found.is_none() {
+            self.found = self.strength();
+        }
+        self.level = strength;
+        if self.asleep || self.due {
+            return Ok(());
+        }
+        write(&self.strength, &strength.to_string())
+    }
+
+    /// Leaves it as strong as it was found, if it was set and was on then.
+    pub fn give_back(&mut self) -> Result<(), String> {
+        match self.found.take() {
+            Some(strength) if strength > 0 => self.set(strength),
+            _ => Ok(()),
+        }
     }
 
     /// The light goes out first, so that the panel is not seen going. If one
@@ -168,6 +221,42 @@ mod tests {
         light.take_over().unwrap();
         assert!(!light.is_due());
         assert_eq!(read(&strength), "35\n");
+        std::fs::remove_dir_all(strength.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_bar_goes_from_readable_to_full_and_back_again() {
+        assert_eq!((strength_of(0), strength_of(100)), (LEAST, FULL));
+        assert_eq!(strength_of(50), 29, "not half: the middle to the eye");
+        for level in 0..100u8 {
+            assert!(strength_of(level) <= strength_of(level + 1));
+            // As near as the light's own steps allow.
+            let back = level_of(strength_of(level));
+            assert_eq!(strength_of(back), strength_of(level));
+        }
+        // The stock player's own setting, and a light that is out.
+        assert_eq!(level_of(35), 56);
+        assert_eq!(level_of(0), 0);
+    }
+
+    #[test]
+    fn it_is_set_at_once_or_when_the_screen_comes_on_and_given_back() {
+        let (strength, blank) = files("set", "35\n");
+        let mut light = Light::at(strength.clone(), blank);
+        assert_eq!(light.wanted(), 35);
+        light.set(80).unwrap();
+        assert_eq!((read(&strength).as_str(), light.wanted()), ("80", 80));
+        // Asleep it stays dark, and wakes as it was last set.
+        light.off().unwrap();
+        light.set(12).unwrap();
+        assert_eq!((read(&strength).as_str(), light.wanted()), ("0", 12));
+        light.wake().unwrap();
+        light.set(14).unwrap();
+        assert_eq!(read(&strength), "0");
+        light.shine().unwrap();
+        assert_eq!(read(&strength), "14");
+        light.give_back().unwrap();
+        assert_eq!(read(&strength), "35");
         std::fs::remove_dir_all(strength.parent().unwrap()).unwrap();
     }
 

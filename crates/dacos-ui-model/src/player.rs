@@ -51,6 +51,8 @@ pub trait Player {
     fn previous(&mut self);
     fn seek_by(&mut self, seconds: i32);
     fn volume_by(&mut self, steps: i8);
+    /// Sets it to a level, 0..=100: a finger on a volume bar.
+    fn set_volume(&mut self, level: u8);
     /// Changes what comes after the track that is on, which plays on. It
     /// holds for the queues after this one too.
     fn set_mode(&mut self, _mode: PlayMode) {}
@@ -170,6 +172,10 @@ impl Player for FakePlayer {
     fn volume_by(&mut self, steps: i8) {
         let v = i16::from(self.volume) + i16::from(steps) * VOLUME_STEP;
         self.volume = v.clamp(0, 100) as u8;
+    }
+
+    fn set_volume(&mut self, level: u8) {
+        self.volume = level.min(100);
     }
 
     fn set_mode(&mut self, mode: PlayMode) {

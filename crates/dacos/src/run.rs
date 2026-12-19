@@ -320,6 +320,10 @@ impl Player for RealPlayer {
         self.service.send(Request::Volume(steps));
     }
 
+    fn set_volume(&mut self, level: u8) {
+        self.service.send(Request::VolumeTo(level));
+    }
+
     fn set_mode(&mut self, mode: PlayMode) {
         self.state.mode = mode;
         self.service.send(Request::Mode(mode));
@@ -605,6 +609,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     // The logo is drawn on the panel, from a thread of its own, while the
     // library is read, the mixes built and the interface made here.
     let mut screen = crate::fbdemo::open_panel(&options.device)?;
+    let brightness = screen.remembering_brightness(data_folder(options).join("brightness"));
     let ready = AtomicBool::new(false);
     let give_up = AtomicBool::new(false);
     let clock = Instant::now();
@@ -658,7 +663,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             }
             player = player.remembering_mode(data_folder(options).join("play-mode"));
             let covers = Sources::new(&shown, &index, &options.music);
-            let mut app = App::new(shown, Box::new(player));
+            let mut app = App::new(shown, Box::new(player)).with_brightness(brightness);
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.
             let radio = dacos_bt::Config {
@@ -849,6 +854,11 @@ mod tests {
         assert_eq!(paused.track, Some(10));
         player.volume_by(2);
         until(&mut player, "the volume", |s| s.volume == 22);
+        // A finger on the bar asks for a level, and many on the way there.
+        for level in [40, 33, 25, 24] {
+            player.set_volume(level);
+        }
+        until(&mut player, "the level", |s| s.volume == 24);
         player.toggle();
         player.next();
         until(&mut player, "the last track", |s| {

@@ -224,9 +224,9 @@ fn screens_match_their_golden_images() {
     check(&ui, "19_panel_bluetooth_off", &mut failures);
 
     // A tap on the round mark is the switch: the radio comes on.
-    ui.touch(Touch::Down, 36.0, 56.0);
+    ui.touch(Touch::Down, 42.0, 64.0);
     ui.advance(16);
-    ui.touch(Touch::Up, 36.0, 56.0);
+    ui.touch(Touch::Up, 42.0, 64.0);
     ui.advance(16);
     check(&ui, "20_panel_bluetooth_turning_on", &mut failures);
     ui.advance(FAKE_POWER_ON_MS);
@@ -234,9 +234,9 @@ fn screens_match_their_golden_images() {
 
     // A tap on the rest of the tile opens the Bluetooth page, with the
     // devices the radio remembers.
-    ui.touch(Touch::Down, 140.0, 56.0);
+    ui.touch(Touch::Down, 120.0, 188.0);
     ui.advance(16);
-    ui.touch(Touch::Up, 140.0, 56.0);
+    ui.touch(Touch::Up, 120.0, 188.0);
     settle(&mut ui);
     assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Bluetooth"));
     check(&ui, "21_bluetooth_page", &mut failures);
@@ -271,7 +271,7 @@ fn screens_match_their_golden_images() {
     assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Kitchen Speaker"));
     check(&ui, "26_device", &mut failures);
 
-    // Back three times is the panel again, whose tile names the device.
+    // Back three times is the panel again, whose list names the device.
     for _ in 0..3 {
         ui.button(Button::Play, Press::Long);
         settle(&mut ui);
@@ -303,7 +303,7 @@ fn screens_match_their_golden_images() {
     check(&ui, "31_battery_empty", &mut failures);
 
     // Settings, whose first row says how Bluetooth stands and leads to the
-    // same page as the panel's tile.
+    // same page as the panel's row.
     ui.set_status("9:07", 82);
     while ui
         .app()

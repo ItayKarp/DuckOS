@@ -56,6 +56,8 @@ pub enum Request {
     Mode(PlayMode),
     /// This many steps louder (or, negative, quieter).
     Volume(i8),
+    /// To this step.
+    VolumeTo(u8),
     Quit,
 }
 
@@ -557,6 +559,7 @@ impl Worker {
                 }
             }
             Request::Mode(mode) => self.order.set_mode(mode),
+            Request::VolumeTo(step) => self.level_due |= self.volume.set(step),
             Request::Volume(steps) => {
                 let mut changed = false;
                 for _ in 0..steps.unsigned_abs() {
@@ -589,6 +592,19 @@ impl Worker {
         steps
     }
 
+    /// The last of the levels that are waiting behind this one: a finger on
+    /// a volume bar asks for many, and only where it is now matters.
+    fn newest(&mut self, mut step: u8) -> u8 {
+        while self.waiting.is_none() {
+            match self.inbox.try_recv() {
+                Ok(Request::VolumeTo(newer)) => step = newer,
+                Ok(other) => self.waiting = Some(other),
+                Err(_) => break,
+            }
+        }
+        step
+    }
+
     fn run<F>(mut self, make_output: F)
     where
         F: FnMut() -> Result<Box<dyn Output>, String>,
@@ -617,8 +633,10 @@ impl Worker {
                 }
             };
             if let Some(mut request) = request {
-                if let Request::Volume(steps) = &mut request {
-                    *steps = self.gathered(*steps);
+                match &mut request {
+                    Request::Volume(steps) => *steps = self.gathered(*steps),
+                    Request::VolumeTo(step) => *step = self.newest(*step),
+                    _ => {}
                 }
                 let carry_on = self.obey(request);
                 self.publish();

@@ -105,12 +105,20 @@ export global Theme {
     out property <length> card-radius: 18px;
     // How much further in than on a page the rows on a card are.
     out property <length> card-pad: 8px;
-    out property <length> tile-y: 8px;
-    out property <length> tile-h: 56px;
-    out property <length> tile-text-x: 56px;
-    out property <length> tile-text-w: self.screen-w - 2 * self.margin - self.tile-text-x - 28px;
+    // Its top: a card with four round buttons, and beside it two bars as tall
+    // as the card, for the brightness and the volume.
+    out property <length> quick-y: 8px;
+    out property <length> quick-h: 128px;
+    out property <length> quick-w: 128px;
+    // The round buttons: across, from the card's edge, and to the next one.
+    out property <length> bubble: 48px;
+    out property <length> bubble-in: 12px;
+    out property <length> bubble-step: 56px;
+    out property <length> bar-w: 42px;
+    out property <length> bright-x: self.card-x + self.quick-w + 8px;
+    out property <length> volume-x: self.bright-x + self.bar-w + 8px;
     // Where the panel's list starts, below the status bar.
-    out property <length> panel-list-y: self.tile-h + 16px;
+    out property <length> panel-list-y: self.quick-y + self.quick-h + 8px;
     // The handle at the panel's lower edge.
     out property <length> grab-h: 24px;
     // A switch in a list row.
@@ -316,6 +324,21 @@ component SpeakerIcon inherits Path {
     stroke-width: 1px;
 }
 
+// The sun: how bright the screen is.
+// The circle is made of curves, not arcs: those are worked out with sines, which
+// come out a hair different on the player and on the Mac.
+component SunIcon inherits Path {
+    in property <color> ink: Theme.label;
+    width: 20px;
+    height: 20px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    commands: "M 13.2 10 C 13.2 11.77 11.77 13.2 10 13.2 C 8.23 13.2 6.8 11.77 6.8 10 C 6.8 8.23 8.23 6.8 10 6.8 C 11.77 6.8 13.2 8.23 13.2 10 Z M 10 2 L 10 3.6 M 10 16.4 L 10 18 M 2 10 L 3.6 10 M 16.4 10 L 18 10 M 4.3 4.3 L 5.5 5.5 M 14.5 14.5 L 15.7 15.7 M 4.3 15.7 L 5.5 14.5 M 14.5 5.5 L 15.7 4.3";
+    fill: ink;
+    stroke: ink;
+    stroke-width: 1.6px;
+}
+
 // The Bluetooth mark: drawn as one line, here, like every other icon.
 component BluetoothIcon inherits Path {
     in property <color> ink: Theme.label;
@@ -326,6 +349,18 @@ component BluetoothIcon inherits Path {
     commands: "M 1.5 4.5 L 8.5 11.5 L 5 15 L 5 1 L 8.5 4.5 L 1.5 11.5";
     stroke: ink;
     stroke-width: 1.5px;
+}
+
+// A cogwheel: the way to Settings.
+component SettingsIcon inherits Path {
+    in property <color> ink: Theme.label;
+    width: 22px;
+    height: 22px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    commands: "M 14.6 10 C 14.6 12.54 12.54 14.6 10 14.6 C 7.46 14.6 5.4 12.54 5.4 10 C 5.4 7.46 7.46 5.4 10 5.4 C 12.54 5.4 14.6 7.46 14.6 10 Z M 10 2.4 L 10 4.6 M 10 15.4 L 10 17.6 M 2.4 10 L 4.6 10 M 15.4 10 L 17.6 10 M 4.63 4.63 L 6.18 6.18 M 13.82 13.82 L 15.37 15.37 M 4.63 15.37 L 6.18 13.82 M 13.82 6.18 L 15.37 4.63";
+    stroke: ink;
+    stroke-width: 2px;
 }
 
 // Shown in place of the status bar for a moment when the volume changes:
@@ -465,6 +500,8 @@ component StatusBar inherits Rectangle {
 component ListRow inherits Rectangle {
     in property <RowData> data;
     in property <bool> focused;
+    // The last one on a card, whose round corners are line enough.
+    in property <bool> ends-card;
     callback tapped();
 
     // How much further in from both sides than usual the contents are.
@@ -572,7 +609,7 @@ component ListRow inherits Rectangle {
         y: parent.height - 1px;
         width: parent.width - root.text-x;
         height: 1px;
-        background: root.focused || touch.pressed ? transparent : Theme.separator;
+        background: root.focused || touch.pressed || root.ends-card ? transparent : Theme.separator;
     }
 
     touch := TouchArea {
@@ -728,7 +765,7 @@ component MiniPlayer inherits Rectangle {
 component RowList inherits Flickable {
     in property <[RowData]> rows;
     in property <int> row-count;
-    // Rows at the start that are drawn elsewhere (the panel's tile).
+    // Rows at the start that are drawn elsewhere (the panel's buttons).
     in property <int> pinned;
     in property <int> focus-index: -1;
     in property <length> row-height: 44px;
@@ -748,6 +785,7 @@ component RowList inherits Flickable {
         bar-inset: root.bar-inset;
         pad: root.pad;
         focused: row.index == root.focus-index;
+        ends-card: root.pinned > 0 && row.index == root.row-count - 1;
         tapped => {
             root.row-tapped(row.index);
         }
@@ -1144,16 +1182,79 @@ component NowPlayingScreen inherits Rectangle {
     }
 }
 
-// The panel pulled down from the top of any screen. Quick controls live
-// here; Bluetooth is the first. It is a page of rows like any other: its
-// first two rows are the tile (the round mark is the switch, the rest opens
-// the Bluetooth page) and the others, the devices, are the list under it.
+// A round button on the panel: a piece of glass (in the picture, like the
+// cards) with an icon on it, or filled with a colour while what it stands
+// for is on.
+component Bubble inherits Rectangle {
+    in property <bool> on;
+    in property <color> fill: Theme.accent;
+    in property <bool> focused;
+    callback clicked();
+    width: Theme.bubble;
+    height: Theme.bubble;
+
+    Rectangle {
+        border-radius: Theme.bubble / 2;
+        background: root.on ? @linear-gradient(180deg, root.fill.brighter(0.3) 0%, root.fill 55%, root.fill.darker(0.12) 100%) : area.pressed ? @linear-gradient(180deg, #ffffff33 0%, #ffffff33 100%) : @linear-gradient(180deg, transparent 0%, transparent 100%);
+        border-width: root.focused ? 2px : 0px;
+        border-color: Theme.label;
+    }
+
+    @children
+
+    // Its touch area reaches to the next button's, and to the card's edge.
+    area := TouchArea {
+        x: -6px;
+        y: -6px;
+        width: parent.width + 12px;
+        height: parent.height + 12px;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A tall bar on the panel, filled from below. Its glass is in the picture,
+// like every card's. A finger on it is followed in Rust (`Slide` in lib.rs).
+component TallBar inherits Rectangle {
+    in property <int> level;
+    in property <bool> focused;
+    width: Theme.bar-w;
+    height: Theme.quick-h;
+
+    // Filled as far as the level, and never less than the icon needs.
+    Rectangle {
+        x: 0px;
+        y: parent.height - self.height;
+        height: parent.width + (parent.height - parent.width) * clamp(root.level, 0, 100) / 100;
+        border-radius: Theme.card-radius;
+        background: @linear-gradient(180deg, #ffffff 0%, #ececf0 100%);
+    }
+
+    @children
+
+    Rectangle {
+        border-radius: Theme.card-radius;
+        border-width: root.focused ? 2px : 0px;
+        border-color: Theme.accent;
+    }
+}
+
+// The panel pulled down from the top of any screen: round buttons with
+// icons, two tall bars, and under them a list. It is a page of rows like any
+// other: its first five rows are the buttons and the brightness bar, and the
+// others (the way to the Bluetooth page, the devices) are the list.
 component ControlsScreen inherits Rectangle {
     // 0 unavailable, 1 off, 2 turning on, 3 on.
     in property <int> power;
-    in property <string> subtitle;
-    in property <bool> subtitle-rtl;
-    // Said under the tile.
+    in property <bool> playing;
+    // Something is loaded that could be played.
+    in property <bool> loaded;
+    in property <int> mode;
+    // 0 to 100.
+    in property <int> brightness;
+    in property <int> volume;
+    // Said under the list's one row while the radio is off.
     in property <string> hint;
     in property <[RowData]> rows;
     in property <int> row-count;
@@ -1174,81 +1275,103 @@ component ControlsScreen inherits Rectangle {
         source: root.glass;
     }
 
-    tile := Rectangle {
-        x: Theme.card-x;
-        y: Theme.tile-y;
-        width: parent.width - 2 * Theme.card-x;
-        height: Theme.tile-h;
-        border-radius: Theme.card-radius;
-        background: open-area.pressed ? #ffffff24 : transparent;
-        border-width: root.focus-index == 1 ? 2px : 0px;
-        border-color: Theme.accent;
-
-        open-area := TouchArea {
-            clicked => {
-                root.row-tapped(1);
-            }
+    Bubble {
+        x: Theme.card-x + Theme.bubble-in;
+        y: Theme.quick-y + Theme.bubble-in;
+        // On its way on, it is half lit.
+        on: root.power >= 2;
+        fill: root.power == 2 ? Theme.accent.darker(0.6) : Theme.accent;
+        focused: root.focus-index == 0;
+        clicked => {
+            root.row-tapped(0);
         }
-
-        Text {
-            x: Theme.tile-text-x;
-            y: 9px;
-            width: Theme.tile-text-w;
-            height: 20px;
-            vertical-alignment: center;
-            text: "Bluetooth";
-            font-size: 15px;
-            font-weight: 600;
-            color: root.power == 0 ? Theme.label-2 : Theme.label;
-        }
-
-        Text {
-            x: Theme.tile-text-x;
-            y: 29px;
-            width: Theme.tile-text-w;
-            height: 16px;
-            vertical-alignment: center;
-            text: root.subtitle;
-            horizontal-alignment: root.subtitle-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-            font-size: 12px;
-            color: Theme.label-2;
-            overflow: elide;
-        }
-
-        Chevron {
-            x: parent.width - 12px - self.width;
+        BluetoothIcon {
+            x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            ink: Theme.label-3;
+            width: 13px;
+            height: 21px;
+            ink: root.power >= 2 ? Theme.on-accent : root.power == 1 ? Theme.label : Theme.label-3;
         }
+    }
 
-        // The switch: the round mark, and the tile's left end around it.
-        Rectangle {
-            x: 0px;
-            y: 0px;
-            width: Theme.tile-text-x - 4px;
-            height: parent.height;
+    Bubble {
+        x: Theme.card-x + Theme.bubble-in + Theme.bubble-step;
+        y: Theme.quick-y + Theme.bubble-in;
+        on: root.playing;
+        fill: #e8e8ed;
+        focused: root.focus-index == 1;
+        clicked => {
+            root.row-tapped(1);
+        }
+        if !root.playing: PlayIcon {
+            x: (parent.width - self.width) / 2 + 1px;
+            y: (parent.height - self.height) / 2;
+            width: 22px;
+            height: 22px;
+            ink: root.loaded ? Theme.label : Theme.label-3;
+        }
+        if root.playing: PauseIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 22px;
+            height: 22px;
+            ink: #0b0b0f;
+        }
+    }
 
-            Rectangle {
-                x: 10px;
-                y: (parent.height - self.height) / 2;
-                width: 36px;
-                height: 36px;
-                border-radius: 18px;
-                background: root.power == 3 ? @linear-gradient(180deg, Theme.accent.brighter(0.3) 0%, Theme.accent 55%, Theme.accent.darker(0.12) 100%) : root.power == 2 ? @linear-gradient(180deg, Theme.accent.with-alpha(0.55) 0%, Theme.accent.with-alpha(0.4) 100%) : switch-area.pressed ? @linear-gradient(180deg, #ffffff66 0%, #ffffff4d 100%) : @linear-gradient(180deg, #ffffff40 0%, #ffffff26 100%);
-                border-width: root.focus-index == 0 ? 2px : 1px;
-                border-color: root.focus-index == 0 ? Theme.label : #ffffff40;
-                BluetoothIcon {
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    ink: root.power >= 2 ? Theme.on-accent : root.power == 1 ? Theme.label : Theme.label-3;
-                }
-            }
+    Bubble {
+        x: Theme.card-x + Theme.bubble-in;
+        y: Theme.quick-y + Theme.bubble-in + Theme.bubble-step;
+        on: root.mode > 0;
+        focused: root.focus-index == 2;
+        clicked => {
+            root.row-tapped(2);
+        }
+        ModeIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            mode: root.mode;
+            ink: root.mode > 0 ? Theme.on-accent : Theme.label;
+        }
+    }
 
-            switch-area := TouchArea {
-                clicked => {
-                    root.row-tapped(0);
-                }
-            }
+    Bubble {
+        x: Theme.card-x + Theme.bubble-in + Theme.bubble-step;
+        y: Theme.quick-y + Theme.bubble-in + Theme.bubble-step;
+        focused: root.focus-index == 3;
+        clicked => {
+            root.row-tapped(3);
+        }
+        SettingsIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    TallBar {
+        x: Theme.bright-x;
+        y: Theme.quick-y;
+        level: root.brightness;
+        focused: root.focus-index == 4;
+        SunIcon {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - parent.width / 2 - self.height / 2;
+            width: 22px;
+            height: 22px;
+            ink: #3a3a3f;
+        }
+    }
+
+    TallBar {
+        x: Theme.volume-x;
+        y: Theme.quick-y;
+        level: root.volume;
+        SpeakerIcon {
+            x: (parent.width - self.width) / 2;
+            y: parent.height - parent.width / 2 - self.height / 2;
+            width: 18px;
+            height: 18px;
+            ink: #3a3a3f;
         }
     }
 
@@ -1282,7 +1405,7 @@ component ControlsScreen inherits Rectangle {
 
     if root.hint != "": Text {
         x: Theme.margin + 8px;
-        y: 8px + Theme.tile-h + 14px;
+        y: Theme.panel-list-y + root.row-height + 12px;
         width: parent.width - 2 * Theme.margin - 16px;
         horizontal-alignment: center;
         wrap: word-wrap;
@@ -1331,12 +1454,11 @@ export component AppWindow inherits Window {
 
     // The pull-down panel and Bluetooth
     in property <int> bt-power;
-    in property <string> bt-subtitle;
-    in property <bool> bt-subtitle-rtl;
     in property <string> bt-hint;
     // Pictures made in Rust: the glass the panel lies on, and the glow
     // behind Now Playing. Empty while nothing needs them.
     in property <image> panel-glass;
+    in property <int> brightness;
     in property <image> now-glow;
     // For the status bar: 0 off, 1 on, 2 connected.
     in property <int> bt-status;
@@ -1555,9 +1677,12 @@ export component AppWindow inherits Window {
         width: parent.width;
         height: parent.height - Theme.status-h;
         power: root.bt-power;
-        subtitle: root.bt-subtitle;
-        subtitle-rtl: root.bt-subtitle-rtl;
+        playing: root.playing;
+        loaded: root.has-track;
+        mode: root.play-mode;
+        volume: root.volume;
         hint: root.bt-hint;
+        brightness: root.brightness;
         glass: root.panel-glass;
         rows: root.panel-rows;
         row-count: root.panel-row-count;

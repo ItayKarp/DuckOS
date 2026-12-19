@@ -321,10 +321,14 @@ fn save_screenshot(ui: &Ui, number: u32) -> std::io::Result<String> {
     Ok(name)
 }
 
-/// A frame as the window library wants it: one 0x00RRGGBB word a pixel.
-fn to_window(pixels: &mut [u32], frame: &[u16]) {
+/// A frame as the window library wants it: one 0x00RRGGBB word a pixel. The
+/// window has no light of its own to turn down, so `brightness` (0 to 100)
+/// darkens the picture: by less than the player's light would, which the eye
+/// gets used to and a window beside others does not allow for.
+fn to_window(pixels: &mut [u32], frame: &[u16], brightness: u8) {
+    let light = 40 + u32::from(brightness) * 60 / 100;
     for (out, &pixel) in pixels.iter_mut().zip(frame) {
-        let [r, g, b] = rgb565_to_rgb888(pixel);
+        let [r, g, b] = rgb565_to_rgb888(pixel).map(|c| (u32::from(c) * light / 100) as u8);
         *out = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
     }
 }
@@ -333,6 +337,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // The radio is invented too: it finds a few made-up devices.
     let (catalog, covers) = load(&options)?;
     let app = App::new(catalog, Box::new(FakePlayer::new()))
+        .with_brightness(100)
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
     if let Some(covers) = covers {
@@ -397,7 +402,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(film) = boot.as_mut() {
             if film.advance(elapsed_ms) || warm_up > 0 {
                 warm_up = warm_up.saturating_sub(1);
-                to_window(&mut pixels, film.frame());
+                to_window(&mut pixels, film.frame(), ui.app().brightness());
                 window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             } else {
                 window.update();
@@ -466,7 +471,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
         if dirty || warm_up > 0 {
             warm_up = warm_up.saturating_sub(1);
-            to_window(&mut pixels, ui.frame());
+            to_window(&mut pixels, ui.frame(), ui.app().brightness());
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             dirty = false;
         } else {
