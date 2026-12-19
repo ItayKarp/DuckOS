@@ -48,6 +48,9 @@ pub struct Album {
     pub id: AlbumId,
     /// Index (into [`Library::artists`]) of the artist with the most tracks on the album.
     pub artist_ix: u32,
+    /// That artist has more than half of the tracks: it is their album, and
+    /// not a compilation.
+    pub by_one_artist: bool,
     /// Median release year of the album's tracks, 0 if unknown.
     pub year: u16,
     pub track_count: u32,
@@ -149,6 +152,18 @@ impl Library {
         self.tracks.binary_search_by_key(&id, |t| t.id).ok()
     }
 
+    /// Index of the artist a track counts towards when a mix is kept varied:
+    /// the one whose album it is on, so that a duet with a guest is not by
+    /// somebody else. On a compilation, the track's own.
+    pub fn credited_artist_of(&self, ix: usize) -> usize {
+        let album = &self.albums[self.album_of(ix)];
+        if album.by_one_artist {
+            album.artist_ix as usize
+        } else {
+            self.artist_of(ix)
+        }
+    }
+
     pub fn artist_ix(&self, id: ArtistId) -> Option<usize> {
         self.artists.binary_search(&id).ok()
     }
@@ -215,6 +230,7 @@ fn summarise_album(id: AlbumId, members: &[u32], tracks: &[Track], artist_of: &[
     Album {
         id,
         artist_ix: best.1,
+        by_one_artist: 2 * best.0 > members.len(),
         year,
         track_count: members.len() as u32,
         genres,
@@ -284,5 +300,18 @@ mod tests {
         assert_eq!(t.decade(), None);
         assert_eq!(t.genres().collect::<Vec<_>>(), [4]);
         assert_eq!(track(1, 1, 1, [0, 0, 0], 1987).decade(), Some(198));
+    }
+
+    #[test]
+    fn a_duet_counts_towards_the_artist_whose_album_it_is_on() {
+        let lib = Library::new(vec![
+            track(1, 5, 1, [10, 0, 0], 1990),
+            track(2, 5, 1, [10, 0, 0], 1990),
+            track(3, 6, 1, [10, 0, 0], 1990), // 5 with a guest
+            track(4, 7, 2, [10, 0, 0], 1990), // a compilation
+            track(5, 8, 2, [10, 0, 0], 1990),
+        ]);
+        let credited = |ix| lib.artists()[lib.credited_artist_of(ix)];
+        assert_eq!([0, 1, 2, 3, 4].map(credited), [5, 5, 5, 7, 8]);
     }
 }

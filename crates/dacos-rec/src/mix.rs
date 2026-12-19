@@ -49,6 +49,12 @@ pub struct MixParams {
     /// Per-artist cap: the larger of `artist_cap_min` and this share of the mix.
     pub artist_cap_share: f32,
     pub artist_cap_min: usize,
+    /// No artist has more than one in this many tracks of the mix as it
+    /// comes out, rounded up. The cap above is a share of the planned size,
+    /// and says little about a mix that comes out at a third of it.
+    pub artist_one_in: usize,
+    /// A mix shorter than this is not offered.
+    pub min_size: usize,
     /// Drop tracks with valuation below this …
     pub gate_q: f32,
     /// … once they have had this many exposures.
@@ -88,6 +94,8 @@ impl Default for MixParams {
             max_per_album: 2,
             artist_cap_share: 0.15,
             artist_cap_min: 3,
+            artist_one_in: 3,
+            min_size: 5,
             gate_q: 0.35,
             gate_exposures: 4,
             rest_days: 1.0,
@@ -328,6 +336,16 @@ pub fn build_mixes<S: Similarity>(
             })
         })
         .collect();
+    if mixes.is_empty() && (params.artist_one_in > 1 || params.min_size > 1) {
+        // Somebody who plays one artist, or owns a handful of songs: a mix
+        // that is little varied is better than none.
+        let params = MixParams {
+            artist_one_in: 1,
+            min_size: 1,
+            ..params.clone()
+        };
+        return build_mixes(lib, scores, sim, clusters, recent, day, &params);
+    }
     mixes.sort_by_key(|m| m.slot);
     mixes
 }
@@ -549,6 +567,11 @@ fn build_one<S: Similarity>(
         }
     }
 
+    sel.trim_artists(&cands);
+    if sel.order.len() < params.min_size {
+        return Vec::new();
+    }
+
     // 7. Reasons.
     let chosen: Vec<Chosen> = sel
         .order
@@ -585,7 +608,7 @@ fn build_one<S: Similarity>(
                     pool: cand.pool,
                     reason,
                 },
-                artist_ix: artist_ix as u32,
+                artist_ix: lib.credited_artist_of(ix) as u32,
                 act: scores.tracks[ix].act,
             }
         })
@@ -626,10 +649,32 @@ fn bump(counts: &mut Vec<(u32, usize)>, key: u32) {
 }
 
 impl Selection<'_> {
+    fn artist_of(&self, cand: &Cand) -> u32 {
+        self.lib.credited_artist_of(cand.ix as usize) as u32
+    }
+
+    /// Takes out what one artist has beyond their share of the mix, the last
+    /// picked first. The mix gets shorter with each, and the share with it.
+    fn trim_artists(&mut self, cands: &[Cand]) {
+        loop {
+            let most = self.order.len().div_ceil(self.params.artist_one_in);
+            let Some(&(artist, _)) = self.artists.iter().find(|&&(_, n)| n > most) else {
+                return;
+            };
+            let of_artist = |&c: &usize| self.artist_of(&cands[c]) == artist;
+            if let Some(last) = self.order.iter().rposition(of_artist) {
+                self.order.remove(last);
+            }
+            for (_, n) in self.artists.iter_mut().filter(|(a, _)| *a == artist) {
+                *n -= 1;
+            }
+        }
+    }
+
     fn allowed(&self, cand: &Cand) -> bool {
         let ix = cand.ix as usize;
         let is_recent = self.recent.binary_search(&self.lib.tracks()[ix].id).is_ok();
-        count_of(&self.artists, self.lib.artist_of(ix) as u32) < self.artist_cap
+        count_of(&self.artists, self.artist_of(cand)) < self.artist_cap
             && count_of(&self.albums, self.lib.album_of(ix) as u32) < self.album_cap
             && !(is_recent && self.recent_used >= self.recent_cap)
     }
@@ -651,7 +696,7 @@ impl Selection<'_> {
             let Some((c, _)) = best else { return };
             cands[c].picked = true;
             let ix = cands[c].ix as usize;
-            bump(&mut self.artists, self.lib.artist_of(ix) as u32);
+            bump(&mut self.artists, self.lib.credited_artist_of(ix) as u32);
             bump(&mut self.albums, self.lib.album_of(ix) as u32);
             if self.recent.binary_search(&self.lib.tracks()[ix].id).is_ok() {
                 self.recent_used += 1;

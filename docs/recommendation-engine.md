@@ -318,7 +318,8 @@ for each cluster c, largest activation mass first:
 
   pick 50, pool by pool:
       argmax [ score + τ·Gumbel(seed) − 0.3·max cosine to already-picked − λ·ΔKL(sub-style) ]
-      caps: ≤ max(3, 15% of the mix) per artist, ≤ 2 per album
+      caps: ≤ max(3, 15% of the planned 50) per artist, ≤ 2 per album
+            ≤ 1 in 3 of the mix as it comes out per artist; under 5 tracks: no mix
       freshness: ≤ 40% overlap with this slot's last 3 mixes
   store a reason code and reference for every pick (§4.5)
   order (§4.3)
@@ -327,6 +328,7 @@ for each cluster c, largest activation mass first:
 - **Kernel density instead of centroid distance** follows the real shape of the taste and stops the same "average" tracks winning daily.
 - **A candidate must resemble at least one seed** (similarity to its closest seed ≥ 0.2 on tag similarity). Unrelated music is never used as padding.
 - **A pool that cannot fill its quota is made up from known music first.** The shortfall is filled from the Familiar, Filler and Rediscover pools under the normal caps, then with twice as many tracks allowed per album (the artist cap stays). Only what is still missing comes from Unheard beyond its quota. For a thin taste the artist cap is doubled too, as a last resort, and after that the mix is simply shorter.
+- **No artist has more than a third of the mix as it comes out** (rounded up; added 2026-12-19). The cap of 15% is a share of the planned 50 tracks, and a small library gives mixes of 10 to 25: on the owner's card 14 of 18 songs in the Rock mix were by one artist. What is beyond a third is taken out, the last picked first, which makes the mix shorter and not better filled: there is nothing else in that taste to put in. A duet counts towards the artist whose album it is on. A mix that ends with fewer than five tracks is not offered. If that leaves no mix at all (a listener of one artist, a handful of songs), neither rule is applied.
 - **Tracks that fit several clusters equally well are shared out between them** by track id. With tag-only similarity such ties are common: where everything is tagged "Rock", an unplayed album is exactly as close to every rock cluster, and giving them all to one cluster left the other mixes with nothing unheard.
 - **Heard and unheard tracks are shortlisted separately** (1,500 each). One shared shortlist fills with the tracks nearest the seeds, which are the ones already played, and starves the Unheard pool in a large library.
 - **Date-seeded Gumbel noise** gives daily variety while staying reproducible: every random draw uses a generator seeded by `hash(date, slot, track)`, so regenerating after a reboot gives the identical mix.

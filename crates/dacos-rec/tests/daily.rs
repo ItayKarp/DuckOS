@@ -967,3 +967,77 @@ fn large_library_timing() {
     }
     assert!(!daily.mixes.is_empty());
 }
+
+/// One genre: an artist with `by_one` songs on albums of ten, and `others`
+/// songs each by somebody else. And three more genres, of twelve artists each,
+/// to tell it from.
+fn one_big_artist(by_one: u32, others: u32) -> Library {
+    let song = |id: u32, artist: u32, album: u32, genre: u16| Track {
+        id,
+        artist,
+        album,
+        genres: [genre, 0, 0],
+        year: 1980 + 30 * genre,
+        duration_s: 240,
+        added: 0,
+        hidden: false,
+    };
+    let mut tracks: Vec<Track> = (0..by_one).map(|i| song(1 + i, 1, 1 + i / 10, 1)).collect();
+    tracks.extend((0..others).map(|i| song(1_001 + i, 101 + i, 101 + i, 1)));
+    tracks.extend((0..180u32).map(|i| {
+        let artist = 201 + i / 5;
+        song(2_001 + i, artist, artist, 2 + (i / 60) as u16)
+    }));
+    Library::new(tracks)
+}
+
+#[test]
+fn no_artist_has_more_than_a_third_of_a_mix_however_short_it_comes_out() {
+    // On the owner's card one artist has 37 songs and the other rock artists
+    // one each: 14 of 18 songs in the Rock mix were theirs.
+    let lib = one_big_artist(40, 8);
+    let daily = run(&lib, Vec::new(), None, TODAY);
+    let mix = daily
+        .mixes
+        .iter()
+        .find(|m| m.picks.iter().any(|p| p.track <= 1_000))
+        .expect("a mix with the big artist in it");
+    let theirs = mix.picks.iter().filter(|p| p.track <= 1_000).count();
+    assert_eq!(
+        (mix.picks.len(), theirs),
+        (13, 5),
+        "everybody else's eight, and a third rounded up"
+    );
+    for mix in &daily.mixes {
+        assert!(mix.picks.len() >= DailyParams::default().mix.min_size);
+    }
+}
+
+#[test]
+fn a_mix_too_short_to_be_one_is_not_offered_unless_there_is_nothing_else() {
+    // With one song by somebody else, a third leaves no mix of it.
+    let lib = one_big_artist(40, 1);
+    let daily = run(&lib, Vec::new(), None, TODAY);
+    assert!(!daily.mixes.is_empty());
+    assert!(all_tracks(&daily.mixes).iter().all(|&t| t > 2_000));
+
+    // Somebody who plays only that artist still gets a mix of them.
+    let events = (0..200u32)
+        .map(|i| {
+            let mut e = Event::play(
+                1 + i % 20,
+                NOW - (2 + i / 4) * DAY,
+                240,
+                240,
+                Kind::Finished,
+            );
+            e.context = Context::Album;
+            e
+        })
+        .collect();
+    let daily = run(&lib, events, None, TODAY);
+    assert!(!daily.state.cold);
+    let tracks = all_tracks(&daily.mixes);
+    assert!(tracks.len() >= 10, "{tracks:?}");
+    assert!(tracks.iter().all(|&t| t <= 2_000));
+}
