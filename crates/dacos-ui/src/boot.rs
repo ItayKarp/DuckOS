@@ -46,6 +46,10 @@ const BACKGROUND: [u8; 3] = [0x0D, 0x0D, 0x12];
 /// (400, 400) sits on the panel. The flower comes out 176 pixels wide and
 /// 214 tall, with the same margin above and below.
 const SCALE: f32 = 0.42;
+/// The petals are drawn this much of the width the drawing gives them: the
+/// owner found the drawing's own strokes a little heavy on the panel. At
+/// three quarters the wide ones are 5.7 pixels across and the narrow 4.7.
+const STROKE: f32 = 0.75;
 const HUB: [f32; 2] = [120.0, 165.0];
 
 /// The pen is put down this often along a stroke, in panel pixels. At half a
@@ -421,7 +425,7 @@ impl Scratch {
 
         // Walk it, putting the pen down every half pixel. A round pen gives
         // the round ends the drawing has.
-        let reach = petal.width * SCALE / 2.0 + 0.5;
+        let reach = petal.width * STROKE * SCALE / 2.0 + 0.5;
         let mut walked = 0.0f32;
         let mut next = 0.0f32;
         for piece in line.windows(2) {
@@ -586,7 +590,7 @@ mod tests {
 
     #[test]
     fn a_whole_petal_is_as_wide_as_the_drawing_says() {
-        // The first petal's stroke is 18 units wide: 7.56 pixels. Its length
+        // The first petal's stroke is 18 units wide, thinned: 5.67 pixels. Its length
         // times that is near enough the area it covers.
         let stroke = Scratch::new().stroke(&FLOWER[0]);
         let area: f32 = stroke
@@ -595,7 +599,7 @@ mod tests {
             .map(|&(_, c, _)| f32::from(c) / 255.0)
             .sum();
         let length = stroke.length as f32 / SUB as f32;
-        let expected = length * 18.0 * SCALE;
+        let expected = length * 18.0 * STROKE * SCALE;
         assert!(
             (area / expected - 1.0).abs() < 0.12,
             "covers {area:.0} pixels, about {expected:.0} expected"
