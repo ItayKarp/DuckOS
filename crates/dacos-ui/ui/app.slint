@@ -22,16 +22,16 @@ export struct RowData {
     has-art: bool,
     art: color,
     playing: bool,
-}
-
-// A Bluetooth device on the pull-down panel.
-export struct DeviceData {
-    name: string,
-    name-rtl: bool,
-    // Under the name; empty for a device never connected to.
-    status: string,
-    // 0 new, 1 remembered, 2 connecting, 3 connected, 4 failed.
-    link: int,
+    // Said small at the right end ("Headphones"); empty for most rows.
+    value: string,
+    // 0 plain, 1 something to do, 2 something that cannot be undone,
+    // 3 the second line is good news, 4 it is bad news, 5 nothing to choose.
+    tone: int,
+    // 0 not a switch, 1 off, 2 turning on, 3 on.
+    toggle: int,
+    // How much of the row's right end the value or the switch takes, so
+    // that the title stops short of it.
+    trail: length,
 }
 
 export global Theme {
@@ -69,13 +69,15 @@ export global Theme {
     out property <color> danger: #ff453a;
     out property <length> tile-h: 56px;
     out property <length> tile-text-x: 56px;
-    out property <length> tile-text-w: self.screen-w - 2 * self.margin - self.tile-text-x - 10px;
-    out property <length> device-row-h: 46px;
-    out property <length> device-text-w: self.screen-w - 2 * self.margin;
-    // Where the device list starts, below the status bar, and the height
-    // of the handle under it.
-    out property <length> devices-y: 96px;
+    out property <length> tile-text-w: self.screen-w - 2 * self.margin - self.tile-text-x - 28px;
+    // Where the panel's list starts, below the status bar.
+    out property <length> panel-list-y: self.tile-h + 16px;
+    // The handle at the panel's lower edge.
     out property <length> grab-h: 24px;
+    // A switch in a list row.
+    out property <length> switch-w: 40px;
+    // Between a row's title and the value or switch at its right end.
+    out property <length> trail-gap: 8px;
     pure public function row-text-x(has-art: bool) -> length {
         has-art ? self.margin + self.thumb + 10px : self.margin
     }
@@ -315,10 +317,12 @@ component ListRow inherits Rectangle {
     callback tapped();
 
     property <length> text-x: Theme.row-text-x(data.has-art);
-    property <length> text-w: Theme.row-text-w(data.has-art, data.chevron);
+    property <length> text-w: Theme.row-text-w(data.has-art, data.chevron) - data.trail;
     property <bool> two-line: data.subtitle != "";
-    property <color> ink: self.focused ? Theme.on-accent : data.playing ? Theme.accent : Theme.label;
-    property <color> ink-2: self.focused ? Theme.on-accent-2 : Theme.label-2;
+    property <color> ink: self.focused ? Theme.on-accent : data.playing || data.tone == 1 ? Theme.accent : data.tone == 2 ? Theme.danger : data.tone == 5 ? Theme.label-3 : Theme.label;
+    property <color> ink-2: self.focused ? Theme.on-accent-2 : data.tone == 3 ? Theme.accent : data.tone == 4 ? Theme.danger : Theme.label-2;
+    // Where the row's right end is, inside its margin or its chevron.
+    property <length> right-end: self.width - (data.chevron ? 27px : Theme.margin);
 
     // Feedback is drawn on touch-down, not on release.
     background: self.focused ? Theme.accent : touch.pressed ? Theme.bg-pressed : transparent;
@@ -363,6 +367,36 @@ component ListRow inherits Rectangle {
         x: parent.width - Theme.margin - self.width;
         y: (parent.height - self.height) / 2;
         ink: root.focused ? Theme.on-accent-2 : Theme.label-3;
+    }
+
+    if data.value != "": Text {
+        x: root.right-end - self.width;
+        y: 0px;
+        width: data.trail - Theme.trail-gap;
+        height: parent.height;
+        overflow: elide;
+        horizontal-alignment: TextHorizontalAlignment.right;
+        vertical-alignment: center;
+        text: data.value;
+        font-size: 13px;
+        color: root.focused ? Theme.on-accent-2 : Theme.label-2;
+    }
+
+    if data.toggle > 0: Rectangle {
+        x: root.right-end - self.width;
+        y: (parent.height - self.height) / 2;
+        width: Theme.switch-w;
+        height: 24px;
+        border-radius: 12px;
+        background: root.focused ? (data.toggle == 1 ? Theme.on-accent.with-alpha(0.3) : Theme.on-accent) : data.toggle == 3 ? Theme.accent : data.toggle == 2 ? Theme.accent.with-alpha(0.45) : #48484a;
+        Rectangle {
+            x: data.toggle == 1 ? 2px : parent.width - self.width - 2px;
+            y: 2px;
+            width: 20px;
+            height: 20px;
+            border-radius: 10px;
+            background: #ffffff;
+        }
     }
 
     // Inset separator, starting at the text edge.
@@ -466,16 +500,44 @@ component MiniPlayer inherits Rectangle {
     }
 }
 
+// The rows of a page, scrolling. Every page made of rows is drawn by this
+// one, whatever is around it: a list screen, or the pull-down panel.
+//
+// Only the rows near the screen are given, out of a list of `row-count`.
+// Each says which row of the list it is (`index`) and is placed by that,
+// so the order of `rows` means nothing: a row keeps its place in the
+// model for as long as it is near the screen, and scrolling replaces one
+// entry rather than shifting them all.
+component RowList inherits Flickable {
+    in property <[RowData]> rows;
+    in property <int> row-count;
+    // Rows at the start that are drawn elsewhere (the panel's tile).
+    in property <int> pinned;
+    in property <int> focus-index: -1;
+    in property <length> row-height: 44px;
+    callback row-tapped(int);
+
+    content-width: self.width;
+    content-height: max(self.height, (root.row-count - root.pinned) * root.row-height);
+
+    for row in root.rows: ListRow {
+        x: 0px;
+        y: (row.index - root.pinned) * root.row-height;
+        width: root.width;
+        height: root.row-height;
+        data: row;
+        focused: row.index == root.focus-index;
+        tapped => {
+            root.row-tapped(row.index);
+        }
+    }
+}
+
 component ListScreen inherits Rectangle {
     in property <string> title;
     in property <bool> title-rtl;
     in property <bool> large-title;
     in property <bool> can-go-back;
-    // Only the rows near the screen are given, out of a list of `row-count`.
-    // Each says which row of the list it is (`index`) and is placed by that,
-    // so the order of `rows` means nothing: a row keeps its place in the
-    // model for as long as it is near the screen, and scrolling replaces one
-    // entry rather than shifting them all.
     in property <[RowData]> rows;
     in property <int> row-count;
     in property <int> focus-index: -1;
@@ -542,24 +604,17 @@ component ListScreen inherits Rectangle {
         }
     }
 
-    flick := Flickable {
+    flick := RowList {
         x: 0px;
         y: root.header-h;
         width: parent.width;
         height: parent.height - root.header-h - root.bottom-inset;
-        content-width: self.width;
-        content-height: max(self.height, root.row-count * root.row-height);
-
-        for row in root.rows: ListRow {
-            x: 0px;
-            y: row.index * root.row-height;
-            width: flick.width;
-            height: root.row-height;
-            data: row;
-            focused: row.index == root.focus-index;
-            tapped => {
-                root.row-tapped(row.index);
-            }
+        rows: root.rows;
+        row-count: root.row-count;
+        focus-index: root.focus-index;
+        row-height: root.row-height;
+        row-tapped(i) => {
+            root.row-tapped(i);
         }
     }
 }
@@ -781,74 +836,24 @@ component NowPlayingScreen inherits Rectangle {
     }
 }
 
-component DeviceRow inherits Rectangle {
-    in property <DeviceData> data;
-    in property <bool> focused;
-    callback tapped();
-
-    property <bool> two-line: data.status != "";
-    property <color> ink: self.focused ? Theme.on-accent : Theme.label;
-    property <color> ink-2: self.focused ? Theme.on-accent-2 : data.link == 3 ? Theme.accent : data.link == 4 ? Theme.danger : Theme.label-2;
-
-    background: self.focused ? Theme.accent : touch.pressed ? Theme.tile-pressed : transparent;
-
-    Text {
-        x: Theme.margin;
-        y: root.two-line ? 5px : 0px;
-        width: Theme.device-text-w;
-        height: root.two-line ? 20px : parent.height;
-        vertical-alignment: center;
-        text: data.name;
-        horizontal-alignment: data.name-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: 15px;
-        font-weight: data.link == 3 && !root.focused ? 600 : 400;
-        color: root.ink;
-        overflow: elide;
-    }
-
-    if root.two-line: Text {
-        x: Theme.margin;
-        y: 25px;
-        width: Theme.device-text-w;
-        height: 15px;
-        vertical-alignment: center;
-        text: data.status;
-        horizontal-alignment: data.name-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: 12px;
-        color: root.ink-2;
-    }
-
-    Rectangle {
-        x: Theme.margin;
-        y: parent.height - 1px;
-        width: parent.width - Theme.margin;
-        height: 1px;
-        background: root.focused ? transparent : Theme.separator;
-    }
-
-    touch := TouchArea {
-        clicked => {
-            root.tapped();
-        }
-    }
-}
-
 // The panel pulled down from the top of any screen. Quick controls live
-// here; Bluetooth is the first, with its devices listed under it.
+// here; Bluetooth is the first. It is a page of rows like any other: its
+// first two rows are the tile (the round mark is the switch, the rest opens
+// the Bluetooth page) and the others, the devices, are the list under it.
 component ControlsScreen inherits Rectangle {
     // 0 unavailable, 1 off, 2 turning on, 3 on.
     in property <int> power;
     in property <string> subtitle;
     in property <bool> subtitle-rtl;
-    in property <bool> scanning;
-    in property <[DeviceData]> devices;
-    // Said in place of the list while it is empty.
+    // Said under the tile.
     in property <string> hint;
-    // -1 none, 0 the switch, 1 onwards the devices.
+    in property <[RowData]> rows;
+    in property <int> row-count;
+    in property <int> pinned;
     in property <int> focus-index: -1;
+    in property <length> row-height: 44px;
     in-out property <length> viewport-y <=> flick.content-y;
-    callback toggle-bluetooth();
-    callback device-tapped(int);
+    callback row-tapped(int);
     callback close();
 
     background: Theme.bg-elevated;
@@ -859,21 +864,13 @@ component ControlsScreen inherits Rectangle {
         width: parent.width - 2 * Theme.margin;
         height: Theme.tile-h;
         border-radius: 14px;
-        background: tile-area.pressed ? Theme.tile-pressed : Theme.tile;
-        border-width: root.focus-index == 0 ? 2px : 0px;
+        background: open-area.pressed ? Theme.tile-pressed : Theme.tile;
+        border-width: root.focus-index == 1 ? 2px : 0px;
         border-color: Theme.accent;
 
-        Rectangle {
-            x: 10px;
-            y: (parent.height - self.height) / 2;
-            width: 36px;
-            height: 36px;
-            border-radius: 18px;
-            background: root.power == 3 ? Theme.accent : root.power == 2 ? Theme.accent.with-alpha(0.45) : #48484a;
-            BluetoothIcon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                ink: root.power >= 2 ? Theme.on-accent : root.power == 1 ? Theme.label : Theme.label-3;
+        open-area := TouchArea {
+            clicked => {
+                root.row-tapped(1);
             }
         }
 
@@ -902,65 +899,67 @@ component ControlsScreen inherits Rectangle {
             overflow: elide;
         }
 
-        tile-area := TouchArea {
-            clicked => {
-                root.toggle-bluetooth();
+        Chevron {
+            x: parent.width - 12px - self.width;
+            y: (parent.height - self.height) / 2;
+            ink: Theme.label-3;
+        }
+
+        // The switch: the round mark, and the tile's left end around it.
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: Theme.tile-text-x - 4px;
+            height: parent.height;
+
+            Rectangle {
+                x: 10px;
+                y: (parent.height - self.height) / 2;
+                width: 36px;
+                height: 36px;
+                border-radius: 18px;
+                background: root.power == 3 ? Theme.accent : root.power == 2 ? Theme.accent.with-alpha(0.45) : switch-area.pressed ? #636366 : #48484a;
+                border-width: root.focus-index == 0 ? 2px : 0px;
+                border-color: Theme.label;
+                BluetoothIcon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    ink: root.power >= 2 ? Theme.on-accent : root.power == 1 ? Theme.label : Theme.label-3;
+                }
+            }
+
+            switch-area := TouchArea {
+                clicked => {
+                    root.row-tapped(0);
+                }
             }
         }
     }
 
-    if root.power == 3: Text {
-        x: Theme.margin;
-        y: 74px;
-        height: 18px;
-        vertical-alignment: center;
-        text: "DEVICES";
-        font-size: 11px;
-        font-weight: 600;
-        letter-spacing: 0.6px;
-        color: Theme.label-2;
-    }
-
-    if root.power == 3 && root.scanning: Text {
-        x: parent.width - Theme.margin - self.width;
-        y: 74px;
-        height: 18px;
-        vertical-alignment: center;
-        text: "Searching…";
-        font-size: 11px;
-        color: Theme.label-3;
+    flick := RowList {
+        x: 0px;
+        y: Theme.panel-list-y;
+        width: parent.width;
+        height: parent.height - Theme.panel-list-y - Theme.grab-h;
+        rows: root.rows;
+        row-count: root.row-count;
+        pinned: root.pinned;
+        focus-index: root.focus-index;
+        row-height: root.row-height;
+        row-tapped(i) => {
+            root.row-tapped(i);
+        }
     }
 
     if root.hint != "": Text {
         x: Theme.margin + 8px;
-        y: Theme.devices-y + 8px;
+        y: 8px + Theme.tile-h + 14px;
         width: parent.width - 2 * Theme.margin - 16px;
         horizontal-alignment: center;
         wrap: word-wrap;
         text: root.hint;
         font-size: 12px;
         color: Theme.label-3;
-    }
-
-    flick := Flickable {
-        x: 0px;
-        y: Theme.devices-y;
-        width: parent.width;
-        height: parent.height - Theme.devices-y - Theme.grab-h;
-        content-width: self.width;
-        content-height: max(self.height, root.devices.length * Theme.device-row-h);
-
-        for device[i] in root.devices: DeviceRow {
-            x: 0px;
-            y: i * Theme.device-row-h;
-            width: flick.width;
-            height: Theme.device-row-h;
-            data: device;
-            focused: root.focus-index == i + 1;
-            tapped => {
-                root.device-tapped(i);
-            }
-        }
     }
 
     // The handle: tap it, or swipe up from it, to put the panel away.
@@ -1006,15 +1005,12 @@ export component AppWindow inherits Window {
     in property <int> bt-power;
     in property <string> bt-subtitle;
     in property <bool> bt-subtitle-rtl;
-    in property <bool> bt-scanning;
-    in property <[DeviceData]> bt-devices;
     in property <string> bt-hint;
     // For the status bar: 0 off, 1 on, 2 connected.
     in property <int> bt-status;
-    in property <int> controls-focus: -1;
-    in-out property <length> controls-viewport-y;
 
-    // List screen
+    // The page's rows: of a list screen, or of the panel
+    in property <int> list-pinned;
     in property <string> list-title;
     in property <bool> list-title-rtl;
     in property <bool> list-large-title;
@@ -1071,8 +1067,6 @@ export component AppWindow inherits Window {
     callback toggle();
     callback next();
     callback previous();
-    callback toggle-bluetooth();
-    callback device-tapped(int);
 
     if root.screen == 0: list := ListScreen {
         x: 0px;
@@ -1152,16 +1146,15 @@ export component AppWindow inherits Window {
         power: root.bt-power;
         subtitle: root.bt-subtitle;
         subtitle-rtl: root.bt-subtitle-rtl;
-        scanning: root.bt-scanning;
-        devices: root.bt-devices;
         hint: root.bt-hint;
-        focus-index: root.controls-focus;
-        viewport-y <=> root.controls-viewport-y;
-        toggle-bluetooth => {
-            root.toggle-bluetooth();
-        }
-        device-tapped(i) => {
-            root.device-tapped(i);
+        rows: root.list-rows;
+        row-count: root.list-row-count;
+        pinned: root.list-pinned;
+        focus-index: root.list-focus;
+        row-height: root.list-row-height;
+        viewport-y <=> root.list-viewport-y;
+        row-tapped(i) => {
+            root.row-tapped(i);
         }
         close => {
             root.back();

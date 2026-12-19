@@ -498,3 +498,32 @@ fn a_card_that_cannot_be_opened_is_an_error_not_a_hang() {
     let status = wait(&service, "the error", |s| s.error.is_some());
     assert!(!status.loaded);
 }
+
+#[test]
+fn volume_steps_that_wait_are_taken_together_and_in_order() {
+    // The card takes 150 ms over a block, so what is asked meanwhile waits.
+    let (service, seen) = service(150, Volume::new(10, 100));
+    service.send(Request::Play {
+        queue: vec![wav("v1.wav", 30.0)],
+        start: 0,
+    });
+    wait(&service, "it to start", |s| s.playing && s.position_ms > 0);
+    for _ in 0..30 {
+        service.send(Request::Volume(1));
+    }
+    wait(&service, "thirty louder", |s| s.volume_step == 40);
+    let set = seen.lock().unwrap().levels.len();
+    assert!(set <= 4, "the start and a change or two, not thirty: {set}");
+
+    // Up to the end and back is not the same as the difference: steps the
+    // other way, and anything else asked between them, keep their place.
+    for steps in [70, -5] {
+        service.send(Request::Volume(steps));
+    }
+    service.send(Request::Toggle);
+    service.send(Request::Volume(-5));
+    let status = wait(&service, "a pause and the last steps", |s| {
+        s.volume_step == 90
+    });
+    assert!(status.loaded && !status.playing);
+}

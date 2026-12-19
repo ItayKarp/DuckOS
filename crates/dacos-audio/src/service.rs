@@ -158,6 +158,8 @@ impl Drop for Service {
 
 struct Worker {
     inbox: Receiver<Request>,
+    /// Taken from the inbox while looking for more of the one before it.
+    waiting: Option<Request>,
     shared: Arc<Mutex<Shared>>,
     volume: Volume,
     output: Option<Box<dyn Output>>,
@@ -184,6 +186,7 @@ impl Worker {
     fn new(inbox: Receiver<Request>, shared: Arc<Mutex<Shared>>, volume: Volume) -> Worker {
         Worker {
             inbox,
+            waiting: None,
             shared,
             volume,
             output: None,
@@ -416,6 +419,23 @@ impl Worker {
         true
     }
 
+    /// All the steps the same way that are waiting behind this one, as one.
+    /// A held volume key asks for them faster than headphones may take them
+    /// (each is a call to the Bluetooth service), and a line of them would
+    /// go on turning the volume up after the key was let go.
+    fn gathered(&mut self, mut steps: i8) -> i8 {
+        while self.waiting.is_none() {
+            match self.inbox.try_recv() {
+                Ok(Request::Volume(more)) if more.signum() == steps.signum() => {
+                    steps = steps.saturating_add(more);
+                }
+                Ok(other) => self.waiting = Some(other),
+                Err(_) => break,
+            }
+        }
+        steps
+    }
+
     fn run<F>(mut self, make_output: F)
     where
         F: FnMut() -> Result<Box<dyn Output>, String>,
@@ -424,7 +444,9 @@ impl Worker {
         loop {
             // With nothing to play, sleep until asked for something.
             let idle = self.decoder.is_none() || self.paused;
-            let request = if idle {
+            let request = if self.waiting.is_some() {
+                self.waiting.take()
+            } else if idle {
                 match self.inbox.recv_timeout(Duration::from_millis(200)) {
                     Ok(request) => Some(request),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
@@ -437,7 +459,10 @@ impl Worker {
                     Err(TryRecvError::Disconnected) => Some(Request::Quit),
                 }
             };
-            if let Some(request) = request {
+            if let Some(mut request) = request {
+                if let Request::Volume(steps) = &mut request {
+                    *steps = self.gathered(*steps);
+                }
                 // The card is opened the first time something is to be
                 // played, and tried again each time until it has opened.
                 if matches!(request, Request::Play { .. }) && self.output.is_none() {

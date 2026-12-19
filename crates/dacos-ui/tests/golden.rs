@@ -218,30 +218,61 @@ fn screens_match_their_golden_images() {
     settle(&mut ui);
     check(&ui, "19_panel_bluetooth_off", &mut failures);
 
-    // A tap on the switch: the radio comes on and lists what it remembers.
-    ui.touch(Touch::Down, 120.0, 56.0);
+    // A tap on the round mark is the switch: the radio comes on.
+    ui.touch(Touch::Down, 36.0, 56.0);
     ui.advance(16);
-    ui.touch(Touch::Up, 120.0, 56.0);
+    ui.touch(Touch::Up, 36.0, 56.0);
     ui.advance(16);
     check(&ui, "20_panel_bluetooth_turning_on", &mut failures);
     ui.advance(FAKE_POWER_ON_MS);
     ui.advance(16);
+
+    // A tap on the rest of the tile opens the Bluetooth page, with the
+    // devices the radio remembers.
+    ui.touch(Touch::Down, 140.0, 56.0);
+    ui.advance(16);
+    ui.touch(Touch::Up, 140.0, 56.0);
+    settle(&mut ui);
+    assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Bluetooth"));
+    check(&ui, "21_bluetooth_page", &mut failures);
     // Connect to the first device, and let the search find two more, one
     // of them with a Hebrew name.
-    ui.touch(Touch::Down, 120.0, 139.0);
+    ui.touch(Touch::Down, 120.0, 137.0);
     ui.advance(16);
-    ui.touch(Touch::Up, 120.0, 139.0);
+    ui.touch(Touch::Up, 120.0, 137.0);
     ui.advance(16);
-    check(&ui, "21_panel_connecting", &mut failures);
+    check(&ui, "22_bluetooth_page_connecting", &mut failures);
     ui.advance(FAKE_CONNECT_MS + 1_400);
     ui.advance(16);
     assert_eq!(ui.app().bluetooth().devices.len(), 4);
-    check(&ui, "22_panel_connected", &mut failures);
-    // With the buttons: the focus goes to the switch, then down the list.
+    check(&ui, "23_bluetooth_page_connected", &mut failures);
+    // With the buttons: the focus shows on the device, then goes up to
+    // the switch.
     press(&mut ui, Button::Next);
-    press(&mut ui, Button::Next);
-    press(&mut ui, Button::Next);
-    check(&ui, "23_panel_focus_on_a_device", &mut failures);
+    press(&mut ui, Button::Previous);
+    check(&ui, "24_bluetooth_page_focus_on_the_switch", &mut failures);
+
+    // Down to the last row, and into the devices the radio remembers.
+    for _ in 0..6 {
+        press(&mut ui, Button::Next);
+    }
+    ui.button(Button::Play, Press::Short);
+    settle(&mut ui);
+    assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Known Devices"));
+    check(&ui, "25_known_devices", &mut failures);
+    // One of them: what is known about it, and what can be done with it.
+    ui.button(Button::Play, Press::Short);
+    settle(&mut ui);
+    assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Kitchen Speaker"));
+    check(&ui, "26_device", &mut failures);
+
+    // Back three times is the panel again, whose tile names the device.
+    for _ in 0..3 {
+        ui.button(Button::Play, Press::Long);
+        settle(&mut ui);
+    }
+    assert!(matches!(ui.app().page(), Page::Controls(_)));
+    check(&ui, "27_panel_connected", &mut failures);
 
     // Put away with its handle. The status bar keeps a Bluetooth mark.
     ui.touch(Touch::Down, 120.0, 310.0);
@@ -249,20 +280,35 @@ fn screens_match_their_golden_images() {
     ui.touch(Touch::Up, 120.0, 310.0);
     settle(&mut ui);
     assert_eq!(ui.app().depth(), 1);
-    check(&ui, "24_home_bluetooth_connected", &mut failures);
+    check(&ui, "28_home_bluetooth_connected", &mut failures);
 
     // The battery's figure sits inside its body. Full, the body is all
     // fill and holds three figures; low, the fill is red and the figure
     // white; at nothing there is no fill at all.
     ui.set_status("9:07", 100);
     ui.advance(16);
-    check(&ui, "25_battery_full", &mut failures);
+    check(&ui, "29_battery_full", &mut failures);
     ui.set_status("9:07", 12);
     ui.advance(16);
-    check(&ui, "26_battery_low", &mut failures);
+    check(&ui, "30_battery_low", &mut failures);
     ui.set_status("9:07", 0);
     ui.advance(16);
-    check(&ui, "27_battery_empty", &mut failures);
+    check(&ui, "31_battery_empty", &mut failures);
+
+    // Settings, whose first row says how Bluetooth stands and leads to the
+    // same page as the panel's tile.
+    ui.set_status("9:07", 82);
+    while ui
+        .app()
+        .page()
+        .list()
+        .is_some_and(|l| l.rows[l.focus].title != "Settings")
+    {
+        press(&mut ui, Button::Next);
+    }
+    ui.button(Button::Play, Press::Short);
+    settle(&mut ui);
+    check(&ui, "32_settings", &mut failures);
 
     assert!(
         failures.is_empty(),

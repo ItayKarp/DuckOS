@@ -21,9 +21,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use dacos_ui_model::bluetooth::{self, Link, Power};
+use dacos_ui_model::bluetooth::Power;
 use dacos_ui_model::catalog::{Tint, TrackId};
-use dacos_ui_model::{App, Button, Command, Effect, Page, Press, input};
+use dacos_ui_model::{App, Button, Command, Effect, Page, Press, Switch, Tone, input};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
@@ -131,8 +131,6 @@ enum Request {
     SwipeNext,
     SwipePrevious,
     OpenControls,
-    ToggleBluetooth,
-    Device(usize),
 }
 
 /// How one screen gives way to the next.
@@ -215,10 +213,9 @@ pub struct Ui {
     volume_until: Option<u64>,
     /// The volume the bar was last given, 0 to 100.
     shown_volume: Option<u8>,
-    /// The panel's device rows.
-    devices: Rc<VecModel<DeviceData>>,
-    /// The Bluetooth state the panel and the status bar were last given.
-    shown_bluetooth: Option<bluetooth::State>,
+    /// Which change of the Bluetooth state the status bar and the page on
+    /// screen were last made from ([`App::bluetooth_version`]).
+    shown_bluetooth: Option<u32>,
     /// Watches the finger for swipes.
     gesture: gesture::Recognizer,
     /// The touch in progress became a swipe that DACOS acted on, so the rest
@@ -238,11 +235,14 @@ struct Metrics {
     page_text_w: f32,
     nav_text_w: f32,
     tile_text_w: f32,
-    device_text_w: f32,
-    device_row_h: f32,
-    /// Where the panel's device list starts and ends, in screen pixels.
-    devices_top: f32,
-    devices_bottom: f32,
+    /// The width of a switch in a list row.
+    switch_w: f32,
+    /// Between a row's title and the value or switch at its right end.
+    trail_gap: f32,
+    /// Where the panel's list starts, below the status bar, and the height
+    /// of the handle under it.
+    panel_list_y: f32,
+    grab_h: f32,
 }
 
 // How each piece of text from tags is drawn. These repeat what `app.slint`
@@ -262,8 +262,7 @@ const NOW_TITLE: fit::Style = fit::Style::new(17.0, 600);
 const NOW_BYLINE: fit::Style = fit::Style::new(13.0, 400);
 const NOW_HEADER: fit::Style = fit::Style::new(12.0, 600);
 const TILE_SUBTITLE: fit::Style = fit::Style::new(12.0, 400);
-const DEVICE_NAME: fit::Style = fit::Style::new(15.0, 400);
-const DEVICE_NAME_CONNECTED: fit::Style = fit::Style::new(15.0, 600);
+const ROW_VALUE: fit::Style = fit::Style::new(13.0, 400);
 
 /// The width `text` takes when drawn in `style`, from the toolkit's own text
 /// engine, by way of a hidden text element in the window.
@@ -344,15 +343,6 @@ impl Ui {
         view.on_toggle(push(&requests, Request::Toggle));
         view.on_next(push(&requests, Request::Next));
         view.on_previous(push(&requests, Request::Previous));
-        view.on_toggle_bluetooth(push(&requests, Request::ToggleBluetooth));
-        {
-            let requests = requests.clone();
-            view.on_device_tapped(move |device| {
-                if let Ok(device) = usize::try_from(device) {
-                    requests.borrow_mut().push(Request::Device(device));
-                }
-            });
-        }
         {
             let requests = requests.clone();
             view.on_row_tapped(move |row| {
@@ -364,8 +354,6 @@ impl Ui {
 
         let rows = Rc::new(VecModel::<RowData>::default());
         view.set_list_rows(ModelRc::from(rows.clone()));
-        let devices = Rc::new(VecModel::<DeviceData>::default());
-        view.set_bt_devices(ModelRc::from(devices.clone()));
 
         let theme = view.global::<Theme>();
         let metrics = Metrics {
@@ -380,10 +368,10 @@ impl Ui {
             page_text_w: theme.get_page_text_w(),
             nav_text_w: theme.get_nav_text_w(),
             tile_text_w: theme.get_tile_text_w(),
-            device_text_w: theme.get_device_text_w(),
-            device_row_h: theme.get_device_row_h(),
-            devices_top: theme.get_status_h() + theme.get_devices_y(),
-            devices_bottom: HEIGHT as f32 - theme.get_grab_h(),
+            switch_w: theme.get_switch_w(),
+            trail_gap: theme.get_trail_gap(),
+            panel_list_y: theme.get_panel_list_y(),
+            grab_h: theme.get_grab_h(),
         };
 
         let mut ui = Ui {
@@ -407,7 +395,6 @@ impl Ui {
             skip_slide: None,
             volume_until: None,
             shown_volume: None,
-            devices,
             shown_bluetooth: None,
             gesture: gesture::Recognizer::default(),
             swallow_touch: false,
@@ -488,7 +475,6 @@ impl Ui {
             if matches!(command, Command::Up | Command::Down) {
                 self.sync_page(false);
                 self.keep_focus_visible();
-                self.keep_device_visible();
                 return;
             }
         }
@@ -615,8 +601,6 @@ impl Ui {
                     self.app.handle(Command::PreviousTrack)
                 }
                 Request::OpenControls => self.app.open_controls(),
-                Request::ToggleBluetooth => self.app.activate_control(0),
-                Request::Device(device) => self.app.activate_control(device + 1),
             };
             self.apply(effect);
         }
@@ -638,15 +622,15 @@ impl Ui {
         let on_now_playing = matches!(self.app.page(), Page::NowPlaying);
         if matches!(self.app.page(), Page::Controls(_)) {
             return match swipe {
-                // Up puts the panel away, unless the finger is on a device
-                // list long enough to scroll: then it is scrolling it, and
-                // the handle under the list is the way out.
+                // Up puts the panel away, unless the finger is on a list
+                // long enough to scroll: then it is scrolling it, and the
+                // handle under the list is the way out.
                 Swipe::Up => {
                     let m = &self.metrics;
-                    let list_h = m.devices_bottom - m.devices_top;
-                    let scrolls = self.devices.row_count() as f32 * m.device_row_h > list_h;
+                    let top = m.status_h + m.panel_list_y;
                     let on_list =
-                        began.is_some_and(|(_, y)| y >= m.devices_top && y < m.devices_bottom);
+                        began.is_some_and(|(_, y)| y >= top && y < HEIGHT as f32 - m.grab_h);
+                    let scrolls = self.list_extent().is_some_and(|(_, max)| max > 0.0);
                     (!(scrolls && on_list)).then_some(Some(Request::Back))
                 }
                 Swipe::Down => None,
@@ -766,7 +750,6 @@ impl Ui {
                 self.sync_player();
                 self.sync_bluetooth();
                 self.keep_focus_visible();
-                self.keep_device_visible();
                 self.sync_window(false);
             }
             Effect::Pushed | Effect::Popped => {
@@ -775,11 +758,17 @@ impl Ui {
                 // Now Playing is a sheet: it comes up over the list and goes
                 // back down, however it was opened or closed. Every other
                 // screen moves sideways.
-                // The panel comes down over anything and goes back up.
-                let motion = if matches!(self.app.page(), Page::Controls(_)) {
+                // The panel comes down over anything and goes back up. A
+                // page opened from it moves sideways over it, and back.
+                let pushed = effect == Effect::Pushed;
+                let motion = if pushed && matches!(self.app.page(), Page::Controls(_)) {
                     Motion::Drop
-                } else if self.view.get_screen() == 2 {
+                } else if !pushed && self.view.get_screen() == 2 {
                     Motion::Lift
+                } else if matches!(self.app.page(), Page::Controls(_))
+                    || self.view.get_screen() == 2
+                {
+                    if pushed { Motion::Push } else { Motion::Pop }
                 } else if *self.app.page() == Page::NowPlaying {
                     Motion::Rise
                 } else if self.view.get_screen() == 1 {
@@ -792,14 +781,19 @@ impl Ui {
                 self.sync_page(true);
                 self.sync_player();
                 self.sync_bluetooth();
-                self.view.set_controls_viewport_y(0.0);
                 // A new screen starts at the top; going back returns to where
                 // the list was, not merely to its focused row.
                 let scroll = if effect == Effect::Pushed {
                     self.scroll_stack.push(left_at);
                     0.0
                 } else {
-                    self.scroll_stack.pop().unwrap_or(0.0)
+                    // Usually one page back; more when the panel leads back
+                    // to a page further down.
+                    let mut scroll = 0.0;
+                    while self.scroll_stack.len() >= self.app.depth() {
+                        scroll = self.scroll_stack.pop().unwrap_or(0.0);
+                    }
+                    scroll
                 };
                 if let Some((_, max_scroll)) = self.list_extent() {
                     self.view
@@ -833,10 +827,11 @@ impl Ui {
     /// `refresh` is for when the contents may have changed under the same
     /// window (a new page, or a different track playing).
     fn sync_window(&mut self, refresh: bool) {
-        let Page::List(list) = self.app.page() else {
+        let Some(list) = self.app.page().list() else {
             return;
         };
-        let total = list.rows.len();
+        // Rows here are counted from the first one that scrolls.
+        let total = list.rows.len() - list.pinned;
         let len = total.min(WINDOW_ROWS);
         let row_height = self.view.get_list_row_height().max(1.0);
         let scroll = (-self.view.get_list_viewport_y()).max(0.0);
@@ -849,10 +844,30 @@ impl Ui {
         let playing = self.app.player_state().track;
         let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
         let entry = |r: usize| {
-            let row = &list.rows[r];
+            let index = list.pinned + r;
+            let row = &list.rows[index];
             let has_art = row.tint.is_some();
             let playing = row.track.is_some() && row.track == playing;
-            let width = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)];
+            let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)];
+            let cut = |text: &str, style, width| {
+                fitter.fit(text, style, width, |t, s| measure(view, t, s))
+            };
+            // A value or a switch at the right end takes room from the
+            // title. A long value (a device's name) is the one that is cut,
+            // down to two fifths of the row.
+            let gap = metrics.trail_gap;
+            let mut value = slint::SharedString::default();
+            let trail = if row.switch.is_some() {
+                metrics.switch_w + gap
+            } else if row.value.is_empty() {
+                0.0
+            } else {
+                let title_w = measure(view, &row.title, ROW_TITLE).ceil();
+                let room = (full - title_w - gap).max(full * 0.4);
+                value = cut(&row.value, ROW_VALUE, room);
+                measure(view, &value, ROW_VALUE).ceil().min(room) + gap
+            };
+            let width = full - trail;
             // The playing row is drawn heavier, so wider, unless it has the
             // focus bar; measured heavy either way, it fits both.
             let title_style = if playing {
@@ -860,10 +875,9 @@ impl Ui {
             } else {
                 ROW_TITLE
             };
-            let fit =
-                |text: &str, style| fitter.fit(text, style, width, |t, s| measure(view, t, s));
+            let fit = |text: &str, style| cut(text, style, width);
             RowData {
-                index: r as i32,
+                index: index as i32,
                 title: fit(&row.title, title_style),
                 subtitle: fit(&row.subtitle, ROW_SUBTITLE),
                 title_rtl: fit::reads_rtl(&row.title),
@@ -872,6 +886,17 @@ impl Ui {
                 has_art,
                 art: color(row.tint.unwrap_or([0, 0, 0])),
                 playing,
+                value,
+                tone: match row.tone {
+                    Tone::Normal => 0,
+                    Tone::Action => 1,
+                    Tone::Danger => 2,
+                    Tone::Good => 3,
+                    Tone::Bad => 4,
+                    Tone::Muted => 5,
+                },
+                toggle: toggle_code(row.switch),
+                trail,
             }
         };
         if self.rows.row_count() == len {
@@ -887,7 +912,7 @@ impl Ui {
         } else {
             let mut entries: Vec<RowData> = (first..first + len).map(entry).collect();
             // Put each row in its own slot.
-            entries.sort_by_key(|row| row.index as usize % len.max(1));
+            entries.sort_by_key(|row| (row.index as usize - list.pinned) % len.max(1));
             self.window_writes += entries.len() as u64;
             self.rows.set_vec(entries);
         }
@@ -899,11 +924,23 @@ impl Ui {
         self.view.set_screen_on(self.app.screen_on());
         match self.app.page() {
             Page::NowPlaying => self.view.set_screen(1),
-            Page::Controls(_) => {
+            Page::Controls(list) => {
                 self.view.set_screen(2);
-                let focus = self.app.controls_focus().filter(|_| self.show_focus);
-                self.view
-                    .set_controls_focus(focus.map_or(-1, |focus| focus as i32));
+                // The tile is the pinned rows: the switch, and the way in.
+                if let [switch, way_in, ..] = &list.rows[..] {
+                    self.view.set_bt_power(toggle_code(switch.switch));
+                    let text = self.fit(&way_in.value, TILE_SUBTITLE, self.metrics.tile_text_w);
+                    self.view.set_bt_subtitle(text);
+                    self.view.set_bt_subtitle_rtl(fit::reads_rtl(&way_in.value));
+                }
+                self.view.set_bt_hint(
+                    match self.app.bluetooth().power {
+                        Power::Unavailable => "Bluetooth is not set up in this build of DACOS yet.",
+                        Power::Off => "Turn on Bluetooth to use wireless headphones or a speaker.",
+                        Power::TurningOn | Power::On => "",
+                    }
+                    .into(),
+                );
             }
             Page::List(list) => {
                 self.view.set_screen(0);
@@ -917,22 +954,26 @@ impl Ui {
                 self.view.set_list_title_rtl(fit::reads_rtl(&list.title));
                 self.view.set_list_large_title(list.large_title);
                 self.view.set_list_can_go_back(self.app.depth() > 1);
-                let two_line = list.rows.iter().any(|r| !r.subtitle.is_empty());
-                self.view.set_list_row_height(if two_line {
-                    ROW_HEIGHT_TWO_LINE
-                } else {
-                    ROW_HEIGHT
-                });
-                self.view.set_list_row_count(list.rows.len() as i32);
-                let focus = if self.show_focus {
-                    list.focus as i32
-                } else {
-                    -1
-                };
-                self.view.set_list_focus(focus);
-                if rebuild_rows {
-                    self.sync_window(true);
-                }
+            }
+        }
+        // The rows, which a list screen and the panel have alike.
+        if let Some(list) = self.app.page().list() {
+            let two_line = list.rows.iter().any(|r| !r.subtitle.is_empty());
+            self.view.set_list_row_height(if two_line {
+                ROW_HEIGHT_TWO_LINE
+            } else {
+                ROW_HEIGHT
+            });
+            self.view.set_list_row_count(list.rows.len() as i32);
+            self.view.set_list_pinned(list.pinned as i32);
+            let focus = if self.show_focus {
+                list.focus as i32
+            } else {
+                -1
+            };
+            self.view.set_list_focus(focus);
+            if rebuild_rows {
+                self.sync_window(true);
             }
         }
     }
@@ -1051,123 +1092,36 @@ impl Ui {
         }
     }
 
-    /// Gives the panel and the status bar the Bluetooth state, when it has
-    /// changed. It changes on its own (the radio comes on, a device is
-    /// found), so this is looked at every frame.
+    /// Gives the status bar, and the page on screen if it shows the radio,
+    /// the Bluetooth state when it has changed. It changes on its own (the
+    /// radio comes on, a device is found), so this is looked at every frame.
     fn sync_bluetooth(&mut self) {
-        // The focus can move without the state changing, and the other way.
-        if let Some(focus) = self.app.controls_focus() {
-            let focus = if self.show_focus { focus as i32 } else { -1 };
-            self.view.set_controls_focus(focus);
+        let version = Some(self.app.bluetooth_version());
+        if self.shown_bluetooth == version {
+            return;
         }
+        self.shown_bluetooth = version;
         let state = self.app.bluetooth();
-        if self.shown_bluetooth.as_ref() == Some(state) {
-            return;
-        }
-        let state = state.clone();
-        let connected = state.connected().map(|d| d.name.as_str());
-        self.view.set_bt_power(match state.power {
-            Power::Unavailable => 0,
-            Power::Off => 1,
-            Power::TurningOn => 2,
-            Power::On => 3,
-        });
-        self.view.set_bt_status(match (state.power, connected) {
-            (Power::On, Some(_)) => 2,
-            (Power::On, None) => 1,
-            _ => 0,
-        });
-        let subtitle = match state.power {
-            Power::Unavailable => "Not available yet",
-            Power::Off => "Off",
-            Power::TurningOn => "Turning on…",
-            Power::On => connected.unwrap_or("On"),
-        };
         self.view
-            .set_bt_subtitle(self.fit(subtitle, TILE_SUBTITLE, self.metrics.tile_text_w));
-        self.view.set_bt_subtitle_rtl(fit::reads_rtl(subtitle));
-        self.view.set_bt_scanning(state.scanning);
-        self.view.set_bt_hint(
-            match state.power {
-                Power::Unavailable => "Bluetooth is not set up in this build of DACOS yet.",
-                Power::Off => "Turn on Bluetooth to use wireless headphones or a speaker.",
-                Power::TurningOn => "",
-                Power::On if state.devices.is_empty() => "Looking for devices…",
-                Power::On => "",
-            }
-            .into(),
-        );
-        let width = self.metrics.device_text_w;
-        let rows: Vec<DeviceData> = state
-            .devices
-            .iter()
-            .map(|device| {
-                let style = if device.link == Link::Connected {
-                    DEVICE_NAME_CONNECTED
-                } else {
-                    DEVICE_NAME
-                };
-                DeviceData {
-                    name: self.fit(&device.name, style, width),
-                    name_rtl: fit::reads_rtl(&device.name),
-                    status: match device.link {
-                        Link::New => "",
-                        Link::Paired => "Not connected",
-                        Link::Connecting => "Connecting…",
-                        Link::Connected => "Connected",
-                        Link::Failed => "Couldn't connect",
-                    }
-                    .into(),
-                    link: match device.link {
-                        Link::New => 0,
-                        Link::Paired => 1,
-                        Link::Connecting => 2,
-                        Link::Connected => 3,
-                        Link::Failed => 4,
-                    },
-                }
-            })
-            .collect();
-        // Rows that are the same are left alone, so a finger on the list is
-        // not disturbed when a device is found.
-        if self.devices.row_count() == rows.len() {
-            for (i, row) in rows.into_iter().enumerate() {
-                if self.devices.row_data(i).as_ref() != Some(&row) {
-                    self.devices.set_row_data(i, row);
-                }
-            }
-        } else {
-            self.devices.set_vec(rows);
-        }
-        self.shown_bluetooth = Some(state);
-    }
+            .set_bt_status(match (state.power, state.connected()) {
+                (Power::On, Some(_)) => 2,
+                (Power::On, None) => 1,
+                _ => 0,
+            });
 
-    /// Scrolls the panel's device list just enough to show the focused one.
-    fn keep_device_visible(&mut self) {
-        if !self.show_focus {
-            return;
-        }
-        let Some(focus) = self.app.controls_focus() else {
-            return;
-        };
-        let m = &self.metrics;
-        let visible = m.devices_bottom - m.devices_top;
-        let content = self.devices.row_count() as f32 * m.device_row_h;
-        let max_scroll = (content - visible).max(0.0);
-        let mut scroll = -self.view.get_controls_viewport_y();
-        if focus == 0 {
-            scroll = 0.0;
-        } else {
-            let top = (focus - 1) as f32 * m.device_row_h;
-            let bottom = top + m.device_row_h;
-            if top < scroll {
-                scroll = top;
-            } else if bottom > scroll + visible {
-                scroll = bottom - visible;
+        // A page made of the radio's state has new rows: perhaps more or
+        // fewer, perhaps of another height. The list stays where it was
+        // scrolled to, as far as it still reaches.
+        if self.app.page().list().is_some_and(|list| list.is_live()) {
+            self.sync_page(true);
+            if let Some((_, max_scroll)) = self.list_extent() {
+                let scroll = -self.view.get_list_viewport_y();
+                self.view
+                    .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
             }
+            self.keep_focus_visible();
+            self.sync_window(true);
         }
-        self.view
-            .set_controls_viewport_y(-scroll.clamp(0.0, max_scroll));
     }
 
     /// `text` as it should be given to the toolkit for a box `width` wide:
@@ -1204,22 +1158,21 @@ impl Ui {
     /// The height of the list's visible part and how far it can scroll, for
     /// the page on screen. `None` on a page that is not a list.
     fn list_extent(&self) -> Option<(f32, f32)> {
-        let Page::List(list) = self.app.page() else {
-            return None;
-        };
+        let list = self.app.page().list()?;
         let m = &self.metrics;
-        let header = if list.large_title {
-            m.large_title_h
+        let (above, below) = if matches!(self.app.page(), Page::Controls(_)) {
+            (m.panel_list_y, m.grab_h)
         } else {
-            m.nav_h
+            let header = if list.large_title {
+                m.large_title_h
+            } else {
+                m.nav_h
+            };
+            let mini = self.app.player_state().track.is_some();
+            (header, if mini { m.mini_h } else { 0.0 })
         };
-        let inset = if self.app.player_state().track.is_some() {
-            m.mini_h
-        } else {
-            0.0
-        };
-        let visible = HEIGHT as f32 - m.status_h - header - inset;
-        let content = list.rows.len() as f32 * self.view.get_list_row_height();
+        let visible = HEIGHT as f32 - m.status_h - above - below;
+        let content = (list.rows.len() - list.pinned) as f32 * self.view.get_list_row_height();
         Some((visible, (content - visible).max(0.0)))
     }
 
@@ -1228,14 +1181,15 @@ impl Ui {
         if !self.show_focus {
             return;
         }
-        let Page::List(list) = self.app.page() else {
+        let Some(list) = self.app.page().list() else {
             return;
         };
         let Some((visible, max_scroll)) = self.list_extent() else {
             return;
         };
         let row_height = self.view.get_list_row_height();
-        let top = list.focus as f32 * row_height;
+        // A pinned row is always on screen; with it goes the list's top.
+        let top = list.focus.saturating_sub(list.pinned) as f32 * row_height;
         let bottom = top + row_height;
         let mut scroll = -self.view.get_list_viewport_y();
         if top < scroll {
@@ -1245,6 +1199,16 @@ impl Ui {
         }
         self.view
             .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
+    }
+}
+
+/// A switch, as the Slint side takes it; 0 is a row that is not one.
+fn toggle_code(switch: Option<Switch>) -> i32 {
+    match switch {
+        None => 0,
+        Some(Switch::Off) => 1,
+        Some(Switch::TurningOn) => 2,
+        Some(Switch::On) => 3,
     }
 }
 

@@ -17,6 +17,7 @@
 //! | searching | `Adapter1.SetDiscoveryFilter` (classic Bluetooth only), `StartDiscovery`, `StopDiscovery` |
 //! | a new device | `Device1.Pair`, then `Trusted` is set, then `Device1.Connect` |
 //! | a known device | `Device1.Connect`, `Device1.Disconnect` |
+//! | forgetting one | `Adapter1.RemoveDevice` |
 //!
 //! Pairing needs an agent to say yes; the stock system's `bt-agent` is
 //! already registered and accepts ("just works" pairing, no codes).
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use dacos_ui_model::bluetooth::{Bluetooth, Device, Link, Power, State};
+use dacos_ui_model::bluetooth::{Bluetooth, Device, Kind, Link, Power, State};
 
 use crate::SYSTEM_BUS;
 use crate::bus::Bus;
@@ -114,6 +115,31 @@ impl Seen {
     /// derives from it, or the service itself.
     pub fn is_audio(&self) -> bool {
         (self.class >> 8) & 0x1f == 4 || self.icon.starts_with("audio") || self.plays_sound
+    }
+
+    /// What sort of thing it says it is: by the class it announces (the
+    /// major class, and for audio and video the minor one), or failing
+    /// that the icon BlueZ gives it.
+    pub fn kind(&self) -> Kind {
+        let (major, minor) = ((self.class >> 8) & 0x1f, (self.class >> 2) & 0x3f);
+        match (major, minor) {
+            (1, _) => Kind::Computer,
+            (2, _) => Kind::Phone,
+            // Headset, hands-free, headphones.
+            (4, 1 | 2 | 6) => Kind::Headphones,
+            // Loudspeaker, portable audio, hi-fi.
+            (4, 5 | 7 | 10) => Kind::Speaker,
+            (4, 8) => Kind::Car,
+            // Set-top box, and everything with a picture.
+            (4, 9 | 11..=15) => Kind::Television,
+            _ => match self.icon.as_str() {
+                "audio-headset" | "audio-headphones" => Kind::Headphones,
+                "phone" => Kind::Phone,
+                "computer" => Kind::Computer,
+                "video-display" => Kind::Television,
+                _ => Kind::Unknown,
+            },
+        }
     }
 
     /// Whether it belongs in the panel's list. Remembered devices always
@@ -208,6 +234,8 @@ enum Request {
     Power(bool),
     Connect(String),
     Disconnect(String),
+    Search,
+    Forget(String),
     Stop,
 }
 
@@ -307,6 +335,14 @@ impl Bluetooth for BluezBluetooth {
 
     fn disconnect(&mut self, id: &str) {
         self.ask(Request::Disconnect(id.to_owned()));
+    }
+
+    fn search(&mut self) {
+        self.ask(Request::Search);
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.ask(Request::Forget(id.to_owned()));
     }
 
     /// Picks up what the thread has published since the last tick.
@@ -526,6 +562,35 @@ impl Worker {
                     .bus
                     .send(Message::call(BLUEZ, &path, DEVICE, "Disconnect"));
             }
+            Request::Search => {
+                if self.snapshot.powered {
+                    self.say("asked to search again");
+                    self.start_scan();
+                }
+            }
+            Request::Forget(address) => {
+                let Some(device) = self.device(&address).cloned() else {
+                    return;
+                };
+                self.say(&format!("asked to forget \"{}\" ({address})", device.name));
+                self.attempts.remove(&device.path);
+                self.failed.remove(&device.path);
+                // BlueZ lets it go if it is connected, and drops the keys
+                // it was paired with.
+                let adapter = self.config.adapter.clone();
+                let call = Message::call(BLUEZ, &adapter, ADAPTER, "RemoveDevice")
+                    .arg(Value::Path(device.path.clone()));
+                match self.bus.call(call, self.config.call) {
+                    // Gone already is as good.
+                    Ok(_) => {}
+                    Err(Error::Remote { name, .. }) if name.ends_with(".DoesNotExist") => {}
+                    Err(why) => {
+                        self.say(&format!("it was not forgotten: {why}"));
+                        return;
+                    }
+                }
+                self.snapshot.devices.retain(|d| d.path != device.path);
+            }
             Request::Stop => {}
         }
         self.publish();
@@ -741,44 +806,59 @@ impl Worker {
         } else {
             Power::Off
         };
+        // Every device BlueZ has, in the order each was first seen.
+        let seen: Vec<&Seen> = self
+            .order
+            .iter()
+            .chain(
+                // Before the first round, in the order BlueZ gave.
+                self.snapshot
+                    .devices
+                    .iter()
+                    .map(|d| &d.path)
+                    .filter(|path| !self.order.contains(path)),
+            )
+            .filter_map(|path| self.snapshot.devices.iter().find(|d| &d.path == path))
+            .collect();
+        let device = |seen: &Seen| {
+            let link = if power != Power::On {
+                Link::Paired
+            } else if self.attempts.contains_key(&seen.path) {
+                Link::Connecting
+            } else if seen.connected {
+                Link::Connected
+            } else if self.failed.contains(&seen.path) {
+                Link::Failed
+            } else if seen.paired {
+                Link::Paired
+            } else {
+                Link::New
+            };
+            Device {
+                id: seen.address.clone(),
+                name: seen.name.clone(),
+                link,
+                kind: seen.kind(),
+            }
+        };
         let mut devices = Vec::new();
         if power == Power::On {
-            let listed: Vec<&Seen> = self
-                .order
-                .iter()
-                .chain(
-                    // Before the first round, in the order BlueZ gave.
-                    self.snapshot
-                        .devices
-                        .iter()
-                        .map(|d| &d.path)
-                        .filter(|path| !self.order.contains(path)),
-                )
-                .filter_map(|path| self.snapshot.devices.iter().find(|d| &d.path == path))
-                .filter(|d| d.listed())
-                .collect();
             // Remembered devices first.
             for remembered in [true, false] {
-                for device in listed.iter().filter(|d| d.paired == remembered) {
-                    let link = if self.attempts.contains_key(&device.path) {
-                        Link::Connecting
-                    } else if device.connected {
-                        Link::Connected
-                    } else if self.failed.contains(&device.path) {
-                        Link::Failed
-                    } else if device.paired {
-                        Link::Paired
-                    } else {
-                        Link::New
-                    };
-                    devices.push(Device {
-                        id: device.address.clone(),
-                        name: device.name.clone(),
-                        link,
-                    });
-                }
+                let listed = seen.iter().filter(|d| d.listed() && d.paired == remembered);
+                devices.extend(listed.map(|d| device(d)));
             }
         }
+        // What is remembered is known whether the radio is on or not, as
+        // long as BlueZ answers.
+        let known: Vec<Device> = if self.alive {
+            seen.iter()
+                .filter(|d| d.paired)
+                .map(|d| device(d))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if self.alive {
             let connected = devices.iter().any(|d| d.link == Link::Connected);
             self.config.sound.store(connected, Ordering::Relaxed);
@@ -787,6 +867,7 @@ impl Worker {
             power,
             scanning: power == Power::On && self.snapshot.discovering,
             devices,
+            known,
         };
         let mut shared = self.shared.lock().unwrap();
         if shared.state != state || shared.change == 0 {
@@ -827,5 +908,27 @@ mod tests {
             ..seen(true, 0x5a_020c, "phone", false, 4)
         };
         assert!(phone.listed());
+    }
+
+    #[test]
+    fn a_device_says_what_kind_of_thing_it_is() {
+        let seen = |class, icon: &str| Seen {
+            class,
+            icon: icon.into(),
+            ..Seen::default()
+        };
+        // The owner's AirPods announce 0x240418: audio, headphones. BlueZ
+        // gives them the icon of a sound card.
+        assert_eq!(seen(0x24_0418, "audio-card").kind(), Kind::Headphones);
+        assert_eq!(seen(0x24_0404, "audio-card").kind(), Kind::Headphones);
+        assert_eq!(seen(0x24_0414, "audio-card").kind(), Kind::Speaker);
+        assert_eq!(seen(0x24_0420, "audio-card").kind(), Kind::Car);
+        assert_eq!(seen(0x08_043c, "video-display").kind(), Kind::Television);
+        assert_eq!(seen(0x5a_020c, "phone").kind(), Kind::Phone);
+        assert_eq!(seen(0x3c_010c, "computer").kind(), Kind::Computer);
+        // No class: the icon, if it says anything.
+        assert_eq!(seen(0, "audio-headset").kind(), Kind::Headphones);
+        assert_eq!(seen(0, "audio-card").kind(), Kind::Unknown);
+        assert_eq!(seen(0, "").kind(), Kind::Unknown);
     }
 }

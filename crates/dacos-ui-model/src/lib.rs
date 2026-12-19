@@ -23,5 +23,5 @@ pub mod player;
 pub use bluetooth::{Bluetooth, FakeBluetooth, NoBluetooth};
 pub use catalog::Catalog;
 pub use input::{Button, Command, Context, Press, PressDetector};
-pub use nav::{App, ControlsPage, Effect, ListPage, Page, Row};
+pub use nav::{App, Effect, ListPage, Page, Row, Switch, Tone};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};

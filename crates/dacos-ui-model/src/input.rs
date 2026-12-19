@@ -88,10 +88,15 @@ pub const LONG_PRESS_MS: u64 = 450;
 pub const REPEAT_DELAY_MS: u64 = 400;
 /// … at this interval.
 pub const REPEAT_EVERY_MS: u64 = 110;
-/// A held volume key speeds up: (held this long, a step this often). One
-/// step at a time at first, so a short hold stays exact; after five seconds
-/// the whole scale of 100 goes by in under four.
-pub const VOLUME_REPEAT: [(u64, u64); 4] = [(0, 180), (1_500, 110), (3_000, 60), (5_000, 35)];
+/// A held volume key speeds up: (held this long, a step this often). A tap
+/// is one step and nothing more happens until [`REPEAT_DELAY_MS`]; then a
+/// few steps slow enough to count, and from about a second and a half on
+/// the scale runs: end to end in under four seconds.
+pub const VOLUME_REPEAT: [(u64, u64); 3] = [(0, 120), (900, 60), (1_600, 25)];
+/// The most steps one look at the keys may make up for. A screen that takes
+/// 20 ms to draw must not slow the volume down, and one that hangs must not
+/// make it jump.
+const VOLUME_CATCH_UP: usize = 4;
 
 /// How often a key held for `held_for_ms` repeats.
 fn repeat_every(button: Button, held_for_ms: u64) -> u64 {
@@ -189,7 +194,26 @@ impl PressDetector {
             let button = BUTTONS[slot];
             let held_for = now_ms.saturating_sub(h.since_ms);
             let since_fire = now_ms.saturating_sub(h.last_fire_ms);
-            if h.fired_on_down {
+            if matches!(button, Button::VolumeUp | Button::VolumeDown) {
+                // Each step is due a set time after the one before it was
+                // due, not after it was noticed: the keys are looked at once
+                // a frame, which is slower than the fastest steps.
+                let mut steps = 0;
+                loop {
+                    let every = repeat_every(button, h.last_fire_ms - h.since_ms);
+                    let next = (h.last_fire_ms + every).max(h.since_ms + REPEAT_DELAY_MS);
+                    if now_ms < next {
+                        break;
+                    }
+                    if steps == VOLUME_CATCH_UP {
+                        h.last_fire_ms = now_ms;
+                        break;
+                    }
+                    h.last_fire_ms = next;
+                    steps += 1;
+                    due.push((button, Press::Repeat));
+                }
+            } else if h.fired_on_down {
                 if held_for >= REPEAT_DELAY_MS && since_fire >= repeat_every(button, held_for) {
                     h.last_fire_ms = now_ms;
                     due.push((button, Press::Repeat));
@@ -279,23 +303,23 @@ mod tests {
             Some(Press::Short)
         );
         // Polled every 5 ms for seven seconds, as the device does.
-        let mut steps_in_second = [0u32; 7];
-        for now in (5..=7_000u64).step_by(5) {
+        let mut steps_in_half = [0u32; 8];
+        for now in (5..=4_000u64).step_by(5) {
             for (button, press) in d.poll(now) {
                 assert_eq!((button, press), (Button::VolumeUp, Press::Repeat));
-                steps_in_second[((now - 1) / 1_000) as usize] += 1;
+                steps_in_half[((now - 1) / 500) as usize] += 1;
             }
         }
-        // One at a time at first, then faster and faster.
-        assert_eq!(steps_in_second, [4, 7, 10, 16, 17, 29, 28]);
-        // The whole scale of 100 in under seven seconds from the press.
-        assert!(steps_in_second.iter().sum::<u32>() > 100);
+        // Few enough to count at first, then faster and faster.
+        assert_eq!(steps_in_half, [1, 5, 8, 18, 20, 20, 20, 20]);
+        // With the press itself, the scale of 100 in under four seconds.
+        assert!(1 + steps_in_half.iter().sum::<u32>() > 100);
         // Let go and press again: it starts slowly again.
         d.up(Button::VolumeUp);
         d.down(Button::VolumeUp, 7_100, Context::NowPlaying);
         assert!(d.poll(7_400).is_empty());
         assert_eq!(d.poll(7_500).len(), 1);
-        assert!(d.poll(7_600).is_empty(), "180 ms apart at first");
+        assert!(d.poll(7_600).is_empty(), "120 ms apart at first");
 
         // The list keys keep their one pace however long they are held.
         let mut d = PressDetector::new();
@@ -305,6 +329,36 @@ mod tests {
             steps[((now - 1) / 1_000) as usize] += d.poll(now).len() as u32;
         }
         assert!(steps[1..].iter().all(|n| (9..=10).contains(n)), "{steps:?}");
+    }
+
+    /// How many steps a key held for `hold` ms makes, looked at every `look`.
+    fn steps_when_held(hold: u64, look: u64) -> usize {
+        let mut d = PressDetector::new();
+        d.down(Button::VolumeDown, 0, Context::List);
+        let looks = (1..).map(|n| n * look).take_while(|&now| now <= hold);
+        1 + looks.map(|now| d.poll(now).len()).sum::<usize>()
+    }
+
+    #[test]
+    fn a_tap_is_one_step_and_slow_drawing_does_not_slow_the_volume() {
+        // Any ordinary tap, however lazy.
+        for hold in [40, 150, 300, 395] {
+            assert_eq!(steps_when_held(hold, 5), 1, "held {hold} ms");
+        }
+        // Looked at every 5 ms or every 21 ms (a frame on the player), the
+        // same hold gives the same volume, give or take the last look.
+        for hold in [1_000, 2_000, 3_000, 4_000] {
+            let (quick, slow) = (steps_when_held(hold, 5), steps_when_held(hold, 21));
+            assert!(quick.abs_diff(slow) <= 1, "{hold} ms: {quick} and {slow}");
+        }
+        // A frame that hangs is not made up for in one leap.
+        let mut d = PressDetector::new();
+        d.down(Button::VolumeUp, 0, Context::List);
+        for now in (5..=2_000).step_by(5) {
+            d.poll(now);
+        }
+        assert_eq!(d.poll(3_000).len(), VOLUME_CATCH_UP);
+        assert!(d.poll(3_010).is_empty(), "the rest is let go");
     }
 
     #[test]

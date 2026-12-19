@@ -641,6 +641,9 @@ fn a_pause_is_filled_with_silence_so_the_line_never_runs_dry() {
     );
     output.set_attenuation(0).unwrap();
     output.start(48_000, 2, false).unwrap();
+    // Music that is there before the feeding has begun rightly goes first;
+    // here the silence is let in ahead of it, to be counted.
+    heard_at(&fake, 0, 20 * 96);
     let music = vec![1_000i16; 2 * 480];
     output.write(Samples::S16(&music)).unwrap();
     heard_at(&fake, 1_000, 2 * 480);

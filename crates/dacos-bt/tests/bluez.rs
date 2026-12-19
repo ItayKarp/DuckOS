@@ -195,6 +195,28 @@ fn answer(model: &mut Model, call: &Message) -> Option<Message> {
             model.devices[device?].connected = false;
             ok
         }
+        "RemoveDevice" => {
+            let gone = call.body.first().and_then(Value::as_str).unwrap_or("");
+            model.calls.push(format!("RemoveDevice of {gone}"));
+            match model
+                .devices
+                .iter_mut()
+                .find(|d| d.path() == gone && d.known)
+            {
+                Some(device) => {
+                    device.known = false;
+                    device.paired = false;
+                    device.trusted = false;
+                    device.connected = false;
+                    ok
+                }
+                None => Some(Message::error_reply(
+                    call,
+                    "org.bluez.Error.DoesNotExist",
+                    "Does Not Exist",
+                )),
+            }
+        }
         // These take a moment, as the real ones do.
         "Pair" | "Connect" => None,
         _ => Some(Message::error_reply(
@@ -409,6 +431,87 @@ fn the_radio_comes_on_searches_for_a_while_and_lists_what_plays_sound() {
     until(&mut radio, "off", |s| s.power == Power::Off);
     assert!(radio.state().devices.is_empty());
     assert!(!model.lock().unwrap().powered);
+}
+
+#[test]
+fn remembered_devices_are_known_with_the_radio_off_and_one_can_be_forgotten() {
+    use dacos_ui_model::bluetooth::Kind;
+    let mut devices = neighbourhood();
+    // The studio headphones are remembered too, and say what they are.
+    devices[1].paired = true;
+    devices[1].known = true;
+    devices[1].class = 0x24_0418;
+    let model = Arc::new(Mutex::new(Model {
+        devices,
+        ..Model::default()
+    }));
+    let mut radio = radio(&model, config());
+    let known = |state: &State| -> Vec<(String, Link)> {
+        state
+            .known
+            .iter()
+            .map(|d| (d.name.clone(), d.link))
+            .collect()
+    };
+
+    // Off: nothing to connect to, and both are known.
+    assert_eq!(radio.state().power, Power::Off);
+    assert!(radio.state().devices.is_empty());
+    assert_eq!(
+        known(radio.state()),
+        [
+            ("Kitchen Speaker".to_string(), Link::Paired),
+            ("Studio Headphones".to_string(), Link::Paired)
+        ]
+    );
+    assert_eq!(radio.state().known[1].kind, Kind::Headphones);
+    assert_eq!(radio.state().known[1].id, "AA:00:00:00:00:02");
+
+    // One is forgotten without the radio being turned on for it.
+    radio.forget("AA:00:00:00:00:01");
+    until(&mut radio, "the speaker forgotten", |s| s.known.len() == 1);
+    assert_eq!(radio.state().known[0].name, "Studio Headphones");
+    assert!(!model.lock().unwrap().powered);
+    assert!(calls(&model).contains(&format!("RemoveDevice of {SPEAKER}")));
+
+    // The other is connected to; what is known says so.
+    radio.set_power(true);
+    until(&mut radio, "on", |s| s.power == Power::On);
+    radio.connect("AA:00:00:00:00:02");
+    until(&mut radio, "connected", |s| s.connected().is_some());
+    assert_eq!(known(radio.state())[0].1, Link::Connected);
+
+    // Forgetting the connected one lets it go and takes it off both lists
+    // (the search has been stopped for the connecting, so it is not found
+    // again).
+    radio.forget("AA:00:00:00:00:02");
+    until(&mut radio, "the headphones forgotten", |s| {
+        s.known.is_empty()
+    });
+    assert!(radio.state().connected().is_none());
+    assert_eq!(link(radio.state(), "Studio Headphones"), None);
+    {
+        let model = model.lock().unwrap();
+        assert!(!model.devices[1].paired && !model.devices[1].connected);
+    }
+
+    // Something BlueZ does not have is nothing to forget.
+    let before = calls(&model).len();
+    radio.forget("AA:00:00:00:00:99");
+    radio.tick(16);
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(calls(&model).len(), before, "no call was made for it");
+
+    // A search started again finds them, as devices never connected to.
+    until(&mut radio, "not searching", |s| !s.scanning);
+    radio.search();
+    until(&mut radio, "searching again", |s| s.scanning);
+    until(&mut radio, "found again", |s| {
+        link(s, "Studio Headphones") == Some(Link::New)
+            && link(s, "Kitchen Speaker") == Some(Link::New)
+    });
+    assert!(radio.state().known.is_empty());
+    until(&mut radio, "the second search over", |s| !s.scanning);
 }
 
 #[test]

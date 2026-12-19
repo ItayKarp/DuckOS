@@ -158,7 +158,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-UI-8 | The typography and spacing scale in [Software §10.4](software-architecture.md#104-design-scale-dacos-scale-pixels); dark by default; one accent colour. | P0 |
 | FR-UI-9 | Compact row mode for button-only use; large-text mode. | P2 |
 | FR-UI-10 | A macOS simulator running the same UI at 240×320. | P0 |
-| FR-UI-11 | A panel pulled down from the top edge of any screen, holding quick controls: Bluetooth first (on/off, devices, connect), more later. Usable from the buttons once open. | P1 |
+| FR-UI-11 | A panel pulled down from the top edge of any screen, holding quick controls: Bluetooth first (on/off and the devices on the panel; everything else on the Bluetooth page of Settings, which its tile opens), more later. Usable from the buttons once open. | P1 |
 | FR-UI-12 | A start-up film: the DACOS logo (the owner's six-petal flower) drawn petal by petal for as long as DACOS takes to start, then completed, held for a moment, and Home showing through it. Never shorter than one drawing of every petal (about three seconds). | P1 |
 
 ### 5.5 Buttons

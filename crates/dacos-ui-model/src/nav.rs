@@ -21,7 +21,39 @@ pub struct Row {
     pub tint: Option<Tint>,
     /// The track this row plays, if any; lets the renderer mark the one playing.
     pub track: Option<TrackId>,
+    /// Said at the row's right end, small: what a setting is set to, or a
+    /// fact ("Headphones"). Empty for most rows.
+    pub value: String,
+    /// How the row is coloured.
+    pub tone: Tone,
+    /// The row is a switch, and how it stands.
+    pub switch: Option<Switch>,
     action: Action,
+}
+
+/// What a row's colours say about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tone {
+    #[default]
+    Normal,
+    /// Something to do ("Connect"): the title in the accent colour.
+    Action,
+    /// Something that cannot be undone ("Forget This Device"): in red.
+    Danger,
+    /// The second line is good news ("Connected").
+    Good,
+    /// The second line is bad news ("Couldn't connect").
+    Bad,
+    /// Nothing to choose: greyed.
+    Muted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Off,
+    /// Asked to turn on, not on yet.
+    TurningOn,
+    On,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +63,36 @@ enum Action {
     /// Play this page's tracks starting from the row's own track.
     PlayHere,
     NowPlaying,
+    /// Opens a page that shows the radio as it is.
+    OpenLive(Live),
+    Radio(Radio),
+}
+
+/// Something asked of the Bluetooth radio from a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Radio {
+    /// On if it is off, off if it is on.
+    Power,
+    /// Connect to this device, or let it go if it is the one connected.
+    Link(String),
+    Search,
+    Forget(String),
+}
+
+/// A page whose rows are made from the radio's state, and made again
+/// whenever that changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Live {
+    Settings,
+    /// The panel: the switch, the way into the Bluetooth page, and the
+    /// devices within reach of one tap.
+    Panel,
+    /// The switch, and the devices to connect to.
+    Bluetooth,
+    /// Every remembered device.
+    Known,
+    /// One device, as it was last known.
+    Device(bluetooth::Device),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +100,6 @@ enum Target {
     Artists,
     Albums,
     Songs,
-    Settings,
     Artist(ArtistId),
     Album(AlbumId),
     Mix(u8),
@@ -50,28 +111,53 @@ pub struct ListPage {
     /// The root page shows its title large, iOS-style.
     pub large_title: bool,
     pub rows: Vec<Row>,
+    /// How many rows at the start are drawn in place by the screen itself
+    /// (the panel's tile) and not in the list that scrolls. 0 but for the
+    /// panel.
+    pub pinned: usize,
     /// Row the button focus is on.
     pub focus: usize,
     /// The mix this page lists, if it is one.
     pub mix: Option<u8>,
     /// What playing a track from this page is playing from.
     pub from: PlayedFrom,
+    live: Option<Live>,
 }
 
-/// The panel that is pulled down from the top of any screen: quick
-/// controls, of which Bluetooth is the first. What it shows is live (see
-/// [`App::bluetooth`]); the page itself only remembers the button focus.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ControlsPage {
-    /// 0 is the Bluetooth switch; 1 onwards are the devices under it.
-    pub focus: usize,
+impl ListPage {
+    /// The rows show the radio and can change by themselves.
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Page {
     List(ListPage),
     NowPlaying,
-    Controls(ControlsPage),
+    /// The panel that is pulled down from the top of any screen. It is a
+    /// list like any other, with the same rows doing the same things; only
+    /// the frame around it is drawn differently. Its first two rows
+    /// ([`ListPage::pinned`]) are the tile: the Bluetooth switch, and the
+    /// way into the Bluetooth page.
+    Controls(ListPage),
+}
+
+impl Page {
+    /// The page's rows and focus, if it is made of rows.
+    pub fn list(&self) -> Option<&ListPage> {
+        match self {
+            Page::List(list) | Page::Controls(list) => Some(list),
+            Page::NowPlaying => None,
+        }
+    }
+
+    fn list_mut(&mut self) -> Option<&mut ListPage> {
+        match self {
+            Page::List(list) | Page::Controls(list) => Some(list),
+            Page::NowPlaying => None,
+        }
+    }
 }
 
 /// What a command did, from the renderer's point of view.
@@ -108,6 +194,10 @@ pub struct App {
     screen_on: bool,
     /// The mix the current queue was started from, if any.
     queue_mix: Option<u8>,
+    /// The radio's state that the live pages were last made from.
+    radio_seen: bluetooth::State,
+    /// Counts the changes of that state.
+    radio_version: u32,
 }
 
 impl App {
@@ -119,6 +209,8 @@ impl App {
             stack: Vec::new(),
             screen_on: true,
             queue_mix: None,
+            radio_seen: bluetooth::State::default(),
+            radio_version: 0,
         };
         let home = app.home();
         app.stack.push(Page::List(home));
@@ -129,6 +221,7 @@ impl App {
     /// Bluetooth as unavailable.
     pub fn with_bluetooth(mut self, bluetooth: Box<dyn Bluetooth>) -> App {
         self.bluetooth = bluetooth;
+        self.follow_radio();
         self
     }
 
@@ -137,19 +230,10 @@ impl App {
         self.bluetooth.state()
     }
 
-    /// How many things on the panel can be focused: the Bluetooth switch
-    /// and each device listed under it.
-    pub fn controls_len(&self) -> usize {
-        1 + self.bluetooth.state().devices.len()
-    }
-
-    /// The panel's focused item, if the panel is showing. The list under
-    /// the switch can shrink on its own, so this is never past its end.
-    pub fn controls_focus(&self) -> Option<usize> {
-        match self.page() {
-            Page::Controls(c) => Some(c.focus.min(self.controls_len() - 1)),
-            _ => None,
-        }
+    /// Goes up whenever [`bluetooth`](Self::bluetooth) changes, so that a
+    /// renderer can tell without keeping a copy of it.
+    pub fn bluetooth_version(&self) -> u32 {
+        self.radio_version
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -210,6 +294,7 @@ impl App {
         let before = self.player.state().track;
         self.player.tick(elapsed_ms);
         self.bluetooth.tick(elapsed_ms);
+        self.follow_radio();
         self.player.state().track != before
     }
 
@@ -232,20 +317,7 @@ impl App {
         if !self.screen_on {
             return Effect::None;
         }
-        if let Some(focus) = self.controls_focus() {
-            let last = self.controls_len() - 1;
-            let moved = match command {
-                Command::Up if focus > 0 => focus - 1,
-                Command::Down if focus < last => focus + 1,
-                Command::Select => return self.activate_control(focus),
-                _ => return Effect::None,
-            };
-            if let Some(Page::Controls(c)) = self.stack.last_mut() {
-                c.focus = moved;
-            }
-            return Effect::Changed;
-        }
-        let Some(Page::List(list)) = self.stack.last_mut() else {
+        let Some(list) = self.stack.last_mut().and_then(Page::list_mut) else {
             return Effect::None;
         };
         match command {
@@ -267,7 +339,7 @@ impl App {
 
     /// Activates a row, as a tap or Select does.
     pub fn activate(&mut self, row: usize) -> Effect {
-        let Some(Page::List(list)) = self.stack.last_mut() else {
+        let Some(list) = self.stack.last_mut().and_then(Page::list_mut) else {
             return Effect::None;
         };
         let Some(action) = list.rows.get(row).map(|r| r.action.clone()) else {
@@ -282,6 +354,24 @@ impl App {
                 Effect::Pushed
             }
             Action::NowPlaying => self.open_now_playing(),
+            Action::OpenLive(live) => self.open_live(live),
+            Action::Radio(Radio::Forget(id)) => {
+                // The device's page has nothing left to show: back to the
+                // list it was opened from, which no longer has it.
+                self.bluetooth.forget(&id);
+                self.follow_radio();
+                self.back()
+            }
+            Action::Radio(asked) => {
+                match asked {
+                    Radio::Power => self.toggle_radio(),
+                    Radio::Link(id) => self.toggle_link(&id),
+                    Radio::Search => self.bluetooth.search(),
+                    Radio::Forget(_) => {}
+                }
+                self.follow_radio();
+                Effect::Changed
+            }
             Action::PlayHere => {
                 let tracks: Vec<TrackId> = list.rows.iter().filter_map(|r| r.track).collect();
                 let Some(wanted) = list.rows[row].track else {
@@ -308,41 +398,198 @@ impl App {
         }
     }
 
-    /// Pulls the panel down over whatever screen is showing.
+    /// Pulls the panel down over whatever screen is showing. Not over a
+    /// page that was opened from the panel: it is already down, under it.
     pub fn open_controls(&mut self) -> Effect {
-        if matches!(self.page(), Page::Controls(_)) {
+        if self.stack.iter().any(|p| matches!(p, Page::Controls(_))) {
             return Effect::None;
         }
-        self.stack.push(Page::Controls(ControlsPage::default()));
+        let panel = self.live_page(Live::Panel);
+        self.stack.push(Page::Controls(panel));
         Effect::Pushed
     }
 
-    /// Activates an item of the panel, as a tap or Select does: item 0
-    /// turns Bluetooth on or off, and a device is connected to, or let go
-    /// if it is the one connected (or being connected to).
-    pub fn activate_control(&mut self, item: usize) -> Effect {
-        if !matches!(self.page(), Page::Controls(_)) || item >= self.controls_len() {
-            return Effect::None;
+    /// Opens a live page, of which there is only ever one on the stack. If
+    /// it is already there (the panel was pulled down over the Bluetooth
+    /// page, or over one opened from it) this goes back to it instead.
+    fn open_live(&mut self, live: Live) -> Effect {
+        let there = self
+            .stack
+            .iter()
+            .position(|p| p.list().is_some_and(|l| l.live.as_ref() == Some(&live)));
+        if let Some(at) = there {
+            self.stack.truncate(at + 1);
+            return Effect::Popped;
         }
-        if let Some(Page::Controls(c)) = self.stack.last_mut() {
-            c.focus = item;
+        let page = self.live_page(live);
+        self.stack.push(Page::List(page));
+        Effect::Pushed
+    }
+
+    fn toggle_radio(&mut self) {
+        match self.bluetooth.state().power {
+            Power::Unavailable => {}
+            Power::Off => self.bluetooth.set_power(true),
+            Power::TurningOn | Power::On => self.bluetooth.set_power(false),
         }
+    }
+
+    /// Connects to a device, or lets it go if it is the one connected (or
+    /// being connected to).
+    fn toggle_link(&mut self, id: &str) {
         let state = self.bluetooth.state();
-        if item == 0 {
-            match state.power {
-                Power::Unavailable => {}
-                Power::Off => self.bluetooth.set_power(true),
-                Power::TurningOn | Power::On => self.bluetooth.set_power(false),
-            }
-        } else {
-            let device = &state.devices[item - 1];
-            let id = device.id.clone();
-            match device.link {
-                Link::Connected | Link::Connecting => self.bluetooth.disconnect(&id),
-                Link::New | Link::Paired | Link::Failed => self.bluetooth.connect(&id),
+        let link = state
+            .devices
+            .iter()
+            .chain(&state.known)
+            .find(|d| d.id == id)
+            .map(|d| d.link);
+        match link {
+            Some(Link::Connected | Link::Connecting) => self.bluetooth.disconnect(id),
+            Some(Link::New | Link::Paired | Link::Failed) => self.bluetooth.connect(id),
+            None => {}
+        }
+    }
+
+    /// Makes the live pages again if the radio's state has changed since
+    /// they were made: all of them, so that going back shows what is true.
+    fn follow_radio(&mut self) {
+        if *self.bluetooth.state() == self.radio_seen {
+            return;
+        }
+        self.radio_seen = self.bluetooth.state().clone();
+        self.radio_version = self.radio_version.wrapping_add(1);
+        for i in 0..self.stack.len() {
+            let Some(list) = self.stack[i].list() else {
+                continue;
+            };
+            let Some(live) = list.live.clone() else {
+                continue;
+            };
+            // The focus stays on the row that does the same thing, if
+            // there still is one; otherwise where it was.
+            let focused = list.rows.get(list.focus).map(|r| r.action.clone());
+            let mut page = self.live_page(live);
+            page.focus = focused
+                .and_then(|action| page.rows.iter().position(|r| r.action == action))
+                .unwrap_or(list.focus)
+                .min(page.rows.len().saturating_sub(1));
+            if let Some(list) = self.stack[i].list_mut() {
+                *list = page;
             }
         }
-        Effect::Changed
+    }
+
+    /// A live page, as the radio is now. The rows that more than one of
+    /// them has (the switch, the way into the Bluetooth page, the devices)
+    /// are made in one place each, below.
+    fn live_page(&self, live: Live) -> ListPage {
+        let state = self.bluetooth.state();
+        let mut pinned = 0;
+        let (live, title, rows) = match live {
+            Live::Settings => {
+                let mut rows = vec![bluetooth_row(state)];
+                rows.extend(
+                    ["Output", "Adventurousness", "Buttons", "Display", "About"]
+                        .map(|title| plain(title, Action::None)),
+                );
+                (Live::Settings, "Settings".to_string(), rows)
+            }
+            Live::Panel => {
+                let mut rows = vec![switch_row(state), bluetooth_row(state)];
+                pinned = rows.len();
+                if state.power == Power::On {
+                    rows.extend(device_rows(&state.devices, false));
+                    if state.scanning {
+                        rows.push(muted("Searching…"));
+                    } else if state.devices.is_empty() {
+                        rows.push(muted("No devices found"));
+                    }
+                }
+                (Live::Panel, String::new(), rows)
+            }
+            Live::Bluetooth => {
+                let mut rows = vec![switch_row(state)];
+                if state.power == Power::On {
+                    rows.extend(device_rows(&state.devices, false));
+                    rows.push(if state.scanning {
+                        muted("Searching…")
+                    } else {
+                        let mut r = plain("Search Again", Action::Radio(Radio::Search));
+                        r.tone = Tone::Action;
+                        r
+                    });
+                }
+                if state.power != Power::Unavailable {
+                    let mut r = plain("Known Devices", Action::OpenLive(Live::Known));
+                    r.chevron = true;
+                    if !state.known.is_empty() {
+                        r.value = state.known.len().to_string();
+                    }
+                    rows.push(r);
+                }
+                (Live::Bluetooth, "Bluetooth".to_string(), rows)
+            }
+            Live::Known => {
+                let mut rows = device_rows(&state.known, true);
+                if rows.is_empty() {
+                    rows.push(muted("No devices yet"));
+                }
+                (Live::Known, "Known Devices".to_string(), rows)
+            }
+            Live::Device(last) => {
+                // As it stands now, if it is still remembered.
+                let now = state.known.iter().find(|d| d.id == last.id);
+                let device = now.cloned().unwrap_or(last);
+                let fact = |title: &str, value: &str| {
+                    let mut r = plain(title, Action::None);
+                    r.value = value.to_string();
+                    r
+                };
+                let standing = if now.is_none() {
+                    "Forgotten"
+                } else if state.power != Power::On {
+                    "Bluetooth is off"
+                } else {
+                    match device.link {
+                        Link::New | Link::Paired => "Not connected",
+                        other => link_text(other).0,
+                    }
+                };
+                let mut rows = vec![
+                    fact("Status", standing),
+                    fact("Kind", device.kind.label()),
+                    fact("Address", &device.id),
+                ];
+                if now.is_some() {
+                    if state.power == Power::On {
+                        let title = match device.link {
+                            Link::Connected | Link::Connecting => "Disconnect",
+                            Link::New | Link::Paired | Link::Failed => "Connect",
+                        };
+                        let mut r = plain(title, Action::Radio(Radio::Link(device.id.clone())));
+                        r.tone = Tone::Action;
+                        rows.push(r);
+                    }
+                    let action = Action::Radio(Radio::Forget(device.id.clone()));
+                    let mut r = plain("Forget This Device", action);
+                    r.tone = Tone::Danger;
+                    rows.push(r);
+                }
+                let title = device.name.clone();
+                (Live::Device(device), title, rows)
+            }
+        };
+        ListPage {
+            title,
+            large_title: false,
+            rows,
+            pinned,
+            focus: 0,
+            mix: None,
+            from: PlayedFrom::Library,
+            live: Some(live),
+        }
     }
 
     /// Shows Now Playing, if anything is loaded.
@@ -361,10 +608,10 @@ impl App {
         self.stack.pop();
         if self.stack.len() == 1 {
             // Home shows a "Now Playing" row once something is loaded.
-            let focus_title = match &self.stack[0] {
-                Page::List(l) => l.rows.get(l.focus).map(|r| r.title.clone()),
-                Page::NowPlaying | Page::Controls(_) => None,
-            };
+            let focus_title = self.stack[0]
+                .list()
+                .and_then(|l| l.rows.get(l.focus))
+                .map(|r| r.title.clone());
             let mut home = self.home();
             if let Some(title) = focus_title {
                 home.focus = home.rows.iter().position(|r| r.title == title).unwrap_or(0);
@@ -398,17 +645,20 @@ impl App {
             ("Artists", Target::Artists),
             ("Albums", Target::Albums),
             ("Songs", Target::Songs),
-            ("Settings", Target::Settings),
         ] {
             rows.push(row(title, "", true, None, None, Action::Open(target)));
         }
+        let settings = Action::OpenLive(Live::Settings);
+        rows.push(row("Settings", "", true, None, None, settings));
         ListPage {
             title: "Today".to_string(),
             large_title: true,
             rows,
+            pinned: 0,
             focus: 0,
             mix: None,
             from: PlayedFrom::Library,
+            live: None,
         }
     }
 
@@ -474,13 +724,6 @@ impl App {
                 "Songs".into(),
                 c.tracks().iter().map(|t| track_row(t.id, true)).collect(),
             ),
-            Target::Settings => (
-                "Settings".into(),
-                ["Output", "Adventurousness", "Buttons", "Display", "About"]
-                    .iter()
-                    .map(|&title| row(title, "", false, None, None, Action::None))
-                    .collect(),
-            ),
             Target::Artist(id) => (
                 c.artist_name(id).to_string(),
                 c.albums_by(id)
@@ -515,6 +758,7 @@ impl App {
             title,
             large_title: false,
             rows,
+            pinned: 0,
             focus: 0,
             mix: match target {
                 Target::Mix(slot) => Some(slot),
@@ -525,6 +769,7 @@ impl App {
                 Target::Album(_) => PlayedFrom::Album,
                 _ => PlayedFrom::Library,
             },
+            live: None,
         }
     }
 }
@@ -543,8 +788,87 @@ fn row(
         chevron,
         tint,
         track,
+        value: String::new(),
+        tone: Tone::Normal,
+        switch: None,
         action,
     }
+}
+
+/// A row with a title and nothing else.
+fn plain(title: &str, action: Action) -> Row {
+    row(title, "", false, None, None, action)
+}
+
+/// Something said in a list that is not there to be chosen.
+fn muted(title: &str) -> Row {
+    let mut r = plain(title, Action::None);
+    r.tone = Tone::Muted;
+    r
+}
+
+/// The Bluetooth switch: on the Bluetooth page, and on the panel's tile.
+fn switch_row(state: &bluetooth::State) -> Row {
+    let mut r = plain("Bluetooth", Action::Radio(Radio::Power));
+    r.switch = match state.power {
+        Power::Unavailable => {
+            r.value = "Not available".into();
+            r.tone = Tone::Muted;
+            r.action = Action::None;
+            None
+        }
+        Power::Off => Some(Switch::Off),
+        Power::TurningOn => Some(Switch::TurningOn),
+        Power::On => Some(Switch::On),
+    };
+    r
+}
+
+/// The way into the Bluetooth page, with how Bluetooth stands: in Settings,
+/// and on the panel's tile.
+fn bluetooth_row(state: &bluetooth::State) -> Row {
+    let mut r = plain("Bluetooth", Action::OpenLive(Live::Bluetooth));
+    r.chevron = true;
+    r.value = match state.power {
+        Power::Unavailable => "Not available",
+        Power::Off => "Off",
+        Power::TurningOn => "Turning on…",
+        Power::On => state.connected().map_or("On", |d| &d.name),
+    }
+    .to_string();
+    r
+}
+
+/// How a device stands, as it is said under its name.
+fn link_text(link: Link) -> (&'static str, Tone) {
+    match link {
+        Link::New => ("", Tone::Normal),
+        Link::Paired => ("Not connected", Tone::Normal),
+        Link::Connecting => ("Connecting…", Tone::Normal),
+        Link::Connected => ("Connected", Tone::Good),
+        Link::Failed => ("Couldn't connect", Tone::Bad),
+    }
+}
+
+/// A row for each device, the connected one first. Choosing one connects to
+/// it or lets it go, or, with `open`, shows what is known about it.
+fn device_rows(devices: &[bluetooth::Device], open: bool) -> Vec<Row> {
+    let (first, rest): (Vec<_>, Vec<_>) = devices.iter().partition(|d| d.link == Link::Connected);
+    first
+        .into_iter()
+        .chain(rest)
+        .map(|device| {
+            let action = if open {
+                Action::OpenLive(Live::Device(device.clone()))
+            } else {
+                Action::Radio(Radio::Link(device.id.clone()))
+            };
+            let (text, tone) = link_text(device.link);
+            let mut r = row(&device.name, text, open, None, None, action);
+            r.tone = tone;
+            r
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -559,8 +883,8 @@ mod tests {
 
     fn list(app: &App) -> &ListPage {
         match app.page() {
-            Page::List(l) => l,
-            Page::NowPlaying | Page::Controls(_) => panic!("expected a list"),
+            Page::List(l) | Page::Controls(l) => l,
+            Page::NowPlaying => panic!("expected a list"),
         }
     }
 
@@ -891,54 +1215,63 @@ mod tests {
     fn the_panel_opens_over_any_screen_and_works_with_the_buttons() {
         use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FakeBluetooth};
         let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
-        assert_eq!(app.controls_focus(), None);
 
         // Over Home.
         assert_eq!(app.open_controls(), Effect::Pushed);
         assert_eq!(app.open_controls(), Effect::None, "it is already down");
         assert_eq!(app.depth(), 2);
         assert_eq!(app.context(), Context::List);
-        assert_eq!(app.controls_focus(), Some(0));
-        assert_eq!(app.controls_len(), 1, "only the switch while it is off");
-        assert_eq!(app.handle(Command::Down), Effect::None);
+        assert_eq!(list(&app).focus, 0);
+        assert_eq!(list(&app).pinned, 2, "the switch and the way in");
+        assert_eq!(list(&app).rows.len(), 2, "no devices while it is off");
+        assert_eq!(list(&app).rows[1].value, "Off");
 
         // Select on the switch turns Bluetooth on.
         assert_eq!(app.handle(Command::Select), Effect::Changed);
         assert_eq!(app.bluetooth().power, Power::TurningOn);
         app.tick(FAKE_POWER_ON_MS);
         assert_eq!(app.bluetooth().power, Power::On);
-        assert_eq!(app.controls_len(), 3, "the two remembered devices");
 
-        // Down to the first device and connect to it.
-        assert_eq!(app.handle(Command::Down), Effect::Changed);
-        assert_eq!(app.controls_focus(), Some(1));
-        app.handle(Command::Select);
-        assert_eq!(app.bluetooth().devices[0].link, Link::Connecting);
+        // The devices are under it, to be connected to from here. The one
+        // that is connected is at the top, and the tile names it.
+        assert_eq!(
+            rows(&app)[2..],
+            pairs(&[
+                ("Kitchen Speaker", "Not connected"),
+                ("Old Earbuds", "Not connected"),
+                ("Searching…", ""),
+            ])
+        );
+        app.tick(1_500);
+        focus_on(&mut app, "Studio Headphones");
+        assert_eq!(list(&app).focus, 4);
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
         app.tick(FAKE_CONNECT_MS);
-        assert_eq!(app.bluetooth().connected().unwrap().name, "Kitchen Speaker");
-        // Select again lets it go.
-        app.handle(Command::Select);
-        assert!(app.bluetooth().connected().is_none());
+        assert_eq!(
+            rows(&app)[1..4],
+            pairs(&[
+                ("Bluetooth", "Studio Headphones"),
+                ("Studio Headphones", "Connected"),
+                ("Kitchen Speaker", "Not connected"),
+            ])
+        );
+        assert_eq!(list(&app).focus, 2, "the focus went up with it");
 
         // The volume keys still work with the panel down.
         let before = app.player_state().volume;
         app.handle(Command::VolumeUp);
         assert_eq!(app.player_state().volume, before + 1);
 
-        // Turning it off empties the list; the focus is never left past its end.
-        app.handle(Command::Down);
-        assert_eq!(app.controls_focus(), Some(2));
-        assert_eq!(app.activate_control(0), Effect::Changed);
+        // The switch turns it off again, by touch.
+        assert_eq!(app.activate(0), Effect::Changed);
         assert_eq!(app.bluetooth().power, Power::Off);
-        assert_eq!(app.controls_len(), 1);
-        assert_eq!(app.controls_focus(), Some(0));
-        assert_eq!(app.activate_control(3), Effect::None, "no such item");
+        assert_eq!(list(&app).focus, 0);
+        assert_eq!(app.activate(2), Effect::None, "no such row any more");
 
         // Back puts the panel away, and Home is as it was.
         assert_eq!(app.handle(Command::Back), Effect::Popped);
         assert_eq!(app.depth(), 1);
         assert!(matches!(app.page(), Page::List(l) if l.title == "Today"));
-        assert_eq!(app.activate_control(0), Effect::None, "the panel is away");
 
         // Over Now Playing, and back to it.
         focus_on(&mut app, "Songs");
@@ -953,6 +1286,261 @@ mod tests {
         assert_eq!(app.depth(), depth);
     }
 
+    /// The titles of the page on top, with what each row says beside it.
+    fn rows(app: &App) -> Vec<(String, String)> {
+        list(app)
+            .rows
+            .iter()
+            .map(|r| {
+                let said = if r.value.is_empty() {
+                    r.subtitle.clone()
+                } else {
+                    r.value.clone()
+                };
+                (r.title.clone(), said)
+            })
+            .collect()
+    }
+
+    fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_bluetooth_page_lists_devices_as_they_are_found_and_connects_to_them() {
+        use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FAKE_SCAN_MS, FakeBluetooth};
+        let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
+        app.open_controls();
+        assert_eq!(app.activate(1), Effect::Pushed);
+        assert_eq!(app.depth(), 3);
+        assert!(list(&app).is_live());
+        assert_eq!(list(&app).title, "Bluetooth");
+        assert_eq!(app.open_controls(), Effect::None, "the panel is under it");
+
+        // Off: the switch, and the way to what is remembered.
+        assert_eq!(
+            rows(&app),
+            pairs(&[("Bluetooth", ""), ("Known Devices", "2")])
+        );
+        assert_eq!(list(&app).rows[0].switch, Some(Switch::Off));
+
+        // Select on the switch. The rows follow the radio by themselves.
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(list(&app).rows[0].switch, Some(Switch::TurningOn));
+        app.tick(FAKE_POWER_ON_MS);
+        assert_eq!(list(&app).rows[0].switch, Some(Switch::On));
+        assert_eq!(
+            rows(&app),
+            pairs(&[
+                ("Bluetooth", ""),
+                ("Kitchen Speaker", "Not connected"),
+                ("Old Earbuds", "Not connected"),
+                ("Searching…", ""),
+                ("Known Devices", "2"),
+            ])
+        );
+        // A device found while the focus is lower down does not move it
+        // off the row it was on.
+        focus_on(&mut app, "Known Devices");
+        app.tick(1_500);
+        assert_eq!(list(&app).rows.len(), 6);
+        assert_eq!(list(&app).rows[list(&app).focus].title, "Known Devices");
+        assert_eq!(list(&app).rows[3].title, "Studio Headphones");
+        assert_eq!(list(&app).rows[3].subtitle, "", "never connected to");
+
+        // Choosing a device connects to it; again lets it go.
+        focus_on(&mut app, "Studio Headphones");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(list(&app).rows[3].subtitle, "Connecting…");
+        app.tick(FAKE_CONNECT_MS);
+        // It goes to the top of the devices, and the focus with it.
+        assert_eq!(list(&app).rows[1].title, "Studio Headphones");
+        assert_eq!(list(&app).rows[1].subtitle, "Connected");
+        assert_eq!(list(&app).rows[1].tone, Tone::Good);
+        assert_eq!(list(&app).rows[list(&app).focus].title, "Studio Headphones");
+        assert_eq!(
+            app.bluetooth().connected().unwrap().name,
+            "Studio Headphones"
+        );
+        // It is remembered from now on.
+        assert_eq!(rows(&app).last().unwrap().1, "3");
+        app.handle(Command::Select);
+        assert!(app.bluetooth().connected().is_none());
+
+        // One that does not answer says so, in red.
+        assert_eq!(app.activate(2), Effect::Changed);
+        app.tick(FAKE_CONNECT_MS);
+        assert_eq!(list(&app).rows[2].subtitle, "Couldn't connect");
+        assert_eq!(list(&app).rows[2].tone, Tone::Bad);
+
+        // When the search is over it can be started again.
+        app.tick(FAKE_SCAN_MS);
+        assert!(!app.bluetooth().scanning);
+        let search = list(&app).rows.len() - 2;
+        assert_eq!(list(&app).rows[search].title, "Search Again");
+        assert_eq!(list(&app).rows[search].tone, Tone::Action);
+        assert_eq!(app.activate(search), Effect::Changed);
+        assert!(app.bluetooth().scanning);
+        assert_eq!(list(&app).rows[search].title, "Searching…");
+        assert_eq!(app.activate(search), Effect::Changed, "nothing to choose");
+        assert!(app.bluetooth().scanning);
+
+        // Back is the panel, and back again whatever was under it.
+        assert_eq!(app.back(), Effect::Popped);
+        assert!(matches!(app.page(), Page::Controls(_)));
+        assert_eq!(list(&app).focus, 1, "where it was left");
+        assert_eq!(app.back(), Effect::Popped);
+        assert_eq!(app.depth(), 1);
+    }
+
+    #[test]
+    fn known_devices_are_shown_with_what_is_known_of_each_and_can_be_forgotten() {
+        use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FakeBluetooth};
+        let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
+        app.open_controls();
+        app.activate(1);
+        focus_on(&mut app, "Known Devices");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).title, "Known Devices");
+        // They are known with the radio off.
+        assert_eq!(app.bluetooth().power, Power::Off);
+        assert_eq!(
+            rows(&app),
+            pairs(&[
+                ("Kitchen Speaker", "Not connected"),
+                ("Old Earbuds", "Not connected")
+            ])
+        );
+        assert!(list(&app).rows.iter().all(|r| r.chevron));
+
+        // One device. With the radio off there is nothing to connect to.
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).title, "Kitchen Speaker");
+        assert_eq!(
+            rows(&app),
+            pairs(&[
+                ("Status", "Bluetooth is off"),
+                ("Kind", "Speaker"),
+                ("Address", "00:00:00:00:00:01"),
+                ("Forget This Device", ""),
+            ])
+        );
+        assert_eq!(list(&app).rows[3].tone, Tone::Danger);
+        // A fact is not something to choose.
+        assert_eq!(app.activate(1), Effect::Changed);
+        assert_eq!(list(&app).title, "Kitchen Speaker");
+
+        // The radio comes on behind the page (from the panel, say), and the
+        // page follows: there is a Connect now.
+        app.bluetooth.set_power(true);
+        app.tick(FAKE_POWER_ON_MS);
+        assert_eq!(
+            rows(&app),
+            pairs(&[
+                ("Status", "Not connected"),
+                ("Kind", "Speaker"),
+                ("Address", "00:00:00:00:00:01"),
+                ("Connect", ""),
+                ("Forget This Device", ""),
+            ])
+        );
+        assert_eq!(list(&app).rows[3].tone, Tone::Action);
+        focus_on(&mut app, "Connect");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(
+            rows(&app)[0],
+            ("Status".to_string(), "Connecting…".to_string())
+        );
+        assert_eq!(rows(&app)[3].0, "Disconnect");
+        assert_eq!(list(&app).focus, 3, "the focus stays on the row");
+        app.tick(FAKE_CONNECT_MS);
+        assert_eq!(rows(&app)[0].1, "Connected");
+        assert_eq!(app.bluetooth().connected().unwrap().name, "Kitchen Speaker");
+
+        // Forgetting it lets it go and returns to the list, which no
+        // longer has it.
+        focus_on(&mut app, "Forget This Device");
+        let depth = app.depth();
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!(app.depth(), depth - 1);
+        assert_eq!(list(&app).title, "Known Devices");
+        assert_eq!(rows(&app), pairs(&[("Old Earbuds", "Not connected")]));
+        assert!(app.bluetooth().connected().is_none());
+        assert_eq!(app.bluetooth().known.len(), 1);
+
+        // The last one too: the list says there are none.
+        app.handle(Command::Select);
+        focus_on(&mut app, "Forget This Device");
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!(rows(&app), pairs(&[("No devices yet", "")]));
+        assert_eq!(list(&app).rows[0].tone, Tone::Muted);
+        assert_eq!(
+            app.handle(Command::Select),
+            Effect::Changed,
+            "nothing opens"
+        );
+        assert_eq!(list(&app).title, "Known Devices");
+        // And the page before it has caught up as well.
+        app.back();
+        assert_eq!(list(&app).title, "Bluetooth");
+        assert_eq!(
+            rows(&app).last().unwrap(),
+            &("Known Devices".to_string(), String::new())
+        );
+    }
+
+    #[test]
+    fn settings_and_the_panel_open_the_same_bluetooth_page() {
+        use crate::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, FakeBluetooth};
+        let mut app = app().with_bluetooth(Box::new(FakeBluetooth::new()));
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).title, "Settings");
+        assert_eq!(rows(&app)[0], ("Bluetooth".into(), "Off".into()));
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        let from_settings = list(&app).clone();
+        assert_eq!(from_settings.title, "Bluetooth");
+
+        // The panel over it: its tile leads back to the page that is there
+        // already, not to a second one over it.
+        assert_eq!(app.depth(), 3);
+        assert_eq!(app.open_controls(), Effect::Pushed);
+        assert_eq!(app.activate(1), Effect::Popped);
+        assert_eq!(app.depth(), 3);
+        assert_eq!(*list(&app), from_settings);
+        // Also from a page deeper in.
+        focus_on(&mut app, "Known Devices");
+        app.handle(Command::Select);
+        app.open_controls();
+        assert_eq!(app.depth(), 5);
+        assert_eq!(app.activate(1), Effect::Popped);
+        assert_eq!(app.depth(), 3);
+        assert_eq!(list(&app).title, "Bluetooth");
+
+        // Settings says how Bluetooth stands, and follows it from below.
+        app.activate(0);
+        app.tick(FAKE_POWER_ON_MS);
+        app.activate(1);
+        app.tick(FAKE_CONNECT_MS);
+        app.back();
+        assert_eq!(
+            rows(&app)[0],
+            ("Bluetooth".into(), "Kitchen Speaker".into())
+        );
+
+        // Opened from the panel over Home, it is the same page: the same
+        // rows, doing the same things.
+        app.activate(0);
+        let from_settings = list(&app).clone();
+        app.back();
+        app.back();
+        app.open_controls();
+        app.activate(1);
+        assert_eq!(*list(&app), from_settings);
+    }
+
     #[test]
     fn with_no_bluetooth_backend_the_switch_does_nothing() {
         let mut app = app();
@@ -961,7 +1549,12 @@ mod tests {
         app.handle(Command::Select);
         app.tick(5_000);
         assert_eq!(app.bluetooth().power, Power::Unavailable);
-        assert_eq!(app.controls_len(), 1);
+        // The page says so, and offers nothing.
+        assert_eq!(app.activate(1), Effect::Pushed);
+        assert_eq!(rows(&app), pairs(&[("Bluetooth", "Not available")]));
+        assert_eq!(list(&app).rows[0].switch, None);
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(app.bluetooth().power, Power::Unavailable);
     }
 
     #[test]
