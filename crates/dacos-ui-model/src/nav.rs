@@ -254,6 +254,8 @@ pub struct App {
     /// How bright the screen is, 0..=100. 0 is the dimmest it can still be
     /// read at, not dark.
     brightness: u8,
+    /// What About in Settings says DACOS is; nothing if it was not told.
+    version: String,
     /// The mix the current queue was started from, if any.
     queue_mix: Option<u8>,
     /// The radio's state that the live pages were last made from.
@@ -279,6 +281,7 @@ impl App {
             stack: Vec::new(),
             screen_on: true,
             brightness: 75,
+            version: String::new(),
             queue_mix: None,
             radio_seen: bluetooth::State::default(),
             clock_seen: None,
@@ -389,6 +392,12 @@ impl App {
     /// How the clock stands, if there is one.
     pub fn clock(&self) -> Option<&clock::State> {
         self.clock_seen.as_ref()
+    }
+
+    /// Tells the app which build it is, for Settings to say.
+    pub fn with_version(mut self, version: &str) -> App {
+        self.version = version.to_string();
+        self
     }
 
     /// Tells the app how bright the screen already is.
@@ -873,9 +882,12 @@ impl App {
                 rows.push(bluetooth_row(state));
                 rows.extend(clock.map(clock_row));
                 rows.extend(
-                    ["Output", "Adventurousness", "Buttons", "Display", "About"]
+                    ["Output", "Adventurousness", "Buttons", "Display"]
                         .map(|title| plain(title, Action::None)),
                 );
+                let mut about = plain("About", Action::None);
+                about.value = self.version.clone();
+                rows.push(about);
                 (Live::Settings, "Settings".to_string(), rows)
             }
             Live::Panel => {
@@ -2244,6 +2256,18 @@ mod tests {
         assert_eq!(list(&app).title, "Settings");
         assert_eq!(app.back(), Effect::Popped);
         assert!(matches!(app.page(), Page::Controls(_)));
+    }
+
+    #[test]
+    fn settings_says_which_build_this_is() {
+        let mut app = app().with_version("0.2.0+23");
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        let about = list(&app).rows.last().unwrap();
+        assert_eq!(
+            (about.title.as_str(), about.value.as_str()),
+            ("About", "0.2.0+23")
+        );
     }
 
     #[test]

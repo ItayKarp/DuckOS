@@ -671,6 +671,8 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             let covers = Sources::new(&shown, &index, &options.music);
             let mut app = App::new(shown, Box::new(player))
                 .with_brightness(brightness)
+                // Without the commit, which is for the log.
+                .with_version(env!("DACOS_VERSION").split(' ').next().unwrap_or(""))
                 .with_clock(Box::new(time));
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.

@@ -331,6 +331,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(catalog, Box::new(FakePlayer::new()))
         .with_clock(Box::new(FakeClock::new(now, utc_offset_s(now))))
         .with_brightness(100)
+        .with_version(env!("CARGO_PKG_VERSION"))
         .with_wifi(Box::new(FakeWifi::new()))
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;

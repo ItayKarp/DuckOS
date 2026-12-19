@@ -95,7 +95,8 @@ fn screens_match_their_golden_images() {
     // The radio is off until the end of the test, where the panel is shown.
     let app = App::new(catalog::demo(), Box::new(FakePlayer::new()))
         .with_bluetooth(Box::new(FakeBluetooth::new()))
-        .with_wifi(Box::new(FakeWifi::new()));
+        .with_wifi(Box::new(FakeWifi::new()))
+        .with_version("0.2.0+23");
     let mut ui = Ui::new(app).unwrap();
     ui.set_status("9:07", 82);
     ui.advance(16);
@@ -326,6 +327,12 @@ fn screens_match_their_golden_images() {
     ui.button(Button::Play, Press::Short);
     settle(&mut ui);
     check(&ui, "32_settings", &mut failures);
+    // At its end, which build this is.
+    for _ in 0..9 {
+        press(&mut ui, Button::Next);
+    }
+    settle(&mut ui);
+    check(&ui, "36_settings_the_build", &mut failures);
 
     assert!(
         failures.is_empty(),
