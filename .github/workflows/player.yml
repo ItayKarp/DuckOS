@@ -1,0 +1,96 @@
+# Builds DACOS for the player, the same way as on the Mac (os/build-mips.sh).
+#
+# - For a release: release.yml calls it, and the program is added to the
+#   release as a download.
+# - By hand (Actions, Player build, Run workflow): the program is kept with
+#   the run for two weeks. With a tag given, it is added to that release,
+#   for when the build failed after the release was made.
+name: Player build
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Add it to this release (for example v0.2.0). Empty: only build."
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build for the TempoTec V1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          # The whole history: the build number is counted from it.
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The linker, at the version and checksum used on the Mac's side.
+      - name: zig 0.17.0
+        run: |
+          echo "ziglang==0.17.0 --hash=sha256:97079827064a7492cce5541ceb438ae8003ce1e54e399676da2d62fb7a5dc08b" > "$RUNNER_TEMP/zig.txt"
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet --only-binary :all: --require-hashes -r "$RUNNER_TEMP/zig.txt"
+          mkdir -p "$RUNNER_TEMP/bin"
+          ln -s "$("$RUNNER_TEMP/zig/bin/python" -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')/zig" "$RUNNER_TEMP/bin/zig"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Rust, at the version the build script names
+        run: |
+          nightly=$(sed -n 's/^NIGHTLY=//p' os/build-mips.sh)
+          rustup toolchain install "$nightly" --profile minimal --component rust-src
+
+      - name: Build
+        run: os/build-mips.sh
+
+      # Started on an imitation of the player's processor. That it starts and
+      # says the right version is all this shows; sound and screen need the
+      # player.
+      - name: It starts, and is the version it should be
+        id: check
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq -y qemu-user libc6-mipsel-cross > /dev/null
+          program=target/mips/mipsel-unknown-linux-gnu/release/dacos
+          said=$(qemu-mipsel -L /usr/mipsel-linux-gnu "$program" version)
+          echo "$said"
+          version=$(echo "$said" | cut -d' ' -f2)
+          if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
+            echo "::error::built $version for the release $TAG"
+            exit 1
+          fi
+          case "$version" in
+            *edited* | *unknown*) echo "::error::not a build of a commit: $version"; exit 1 ;;
+          esac
+          name="dacos-$version-tempotec-v1"
+          mkdir out
+          cp "$program" "out/$name"
+          (cd out && sha256sum "$name" > "$name.sha256" && cat "$name.sha256")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Keep it with this run
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.check.outputs.name }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Add it to the release
+        if: inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" out/* --clobber --repo "$GITHUB_REPOSITORY"

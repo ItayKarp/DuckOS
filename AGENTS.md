@@ -21,7 +21,8 @@ type(scope): What changed, as a sentence
 5. **No attribution lines:** no `Co-authored-by`, no "Generated with".
 6. **Never edit a version by hand:** not in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `.release-please-manifest.json`, nor the header of `docs/PRD-status.md`. The release pull request does it.
 7. **A pull request's title follows the same form,** because squashing makes it the first line of the commit.
-8. **Do not merge the release pull request** ("chore(main): release X.Y.Z"). Merging it is the release, and that is the owner's decision.
+8. **Do not merge the release pull request** ("chore(main): release X.Y.Z"). Merging it is the release, and that is the owner's decision. When the owner has tried a build on the player and says it is good, offer the release; merge only on their yes.
+9. **Never raise the first number yourself.** It is a milestone with a checklist (`docs/versioning.md` §2). `Release-As:` goes into a commit only when the owner says which number.
 
 Commit only when the owner asks. The rules for people are in [README.md](README.md#commit-rules) and the reasons in [docs/versioning.md](docs/versioning.md). If you change the rules, change them in all four places: there, here, and in `CLAUDE.md`.
 

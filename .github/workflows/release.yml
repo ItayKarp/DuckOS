@@ -26,6 +26,9 @@ jobs:
   release:
     name: Release pull request and release
     runs-on: ubuntu-latest
+    outputs:
+      made: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
     steps:
       # The release app's token, when the app is set up (docs/versioning.md
       # §6). A pull request opened as the app starts other workflows, which
@@ -50,3 +53,30 @@ jobs:
         run: |
           echo "release made: ${{ steps.release.outputs.release_created || 'false' }}"
           echo "tag: ${{ steps.release.outputs.tag_name || 'none' }}"
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The first number of the version is the owner's to raise. This turns
+      # the run red when a commit would raise it; it cannot stop the merge.
+      - name: No commit raises the milestone by itself
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          next=$(gh pr list --label "autorelease: pending" --state open --json title -q '.[0].title // ""' | sed -n 's/.*release \([0-9][0-9.]*\)$/\1/p')
+          if [ -z "$next" ]; then echo "no release pull request is open"; exit 0; fi
+          last=$(jq -r '."."' .release-please-manifest.json)
+          released=$(git log -1 --first-parent -m --format=%H -- .release-please-manifest.json)
+          echo "last release $last, next $next"
+          git log --format=%B "$released..HEAD" | .github/milestone.sh "$last" "$next"
+
+  # The program for the player, added to the release as a download.
+  download:
+    name: Download for the player
+    needs: release
+    if: needs.release.outputs.made == 'true'
+    uses: ./.github/workflows/player.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}

@@ -35,9 +35,10 @@ fn main() -> ExitCode {
     let applet = std::env::args().nth(1);
     match applet.as_deref() {
         // Which DACOS this is: docs/versioning.md says what the numbers
-        // mean. The release workflow keeps the number in Cargo.toml.
+        // mean. The release workflow keeps the number in Cargo.toml, and
+        // build.rs adds which build after that release it is.
         Some("version" | "--version" | "-V") => {
-            println!("dacos {}", env!("CARGO_PKG_VERSION"));
+            println!("dacos {}", env!("DACOS_VERSION"));
             ExitCode::SUCCESS
         }
         Some("selftest") => {

@@ -8,25 +8,45 @@ Semantic versioning counts changes to a contract with other programs: a major nu
 
 The shape is kept, three numbers, because Cargo wants it and release-please works in it. The meaning is DACOS's own: each number answers a question the owner would ask before putting a new build on the player.
 
-## 2. What the three numbers mean
+## 2. What the numbers mean
 
-`GENERATION.ABILITY.FIX`, for example `0.4.2`.
+`MILESTONE.FEATURE.FIX+BUILD`, for example `0.2.0+23`: milestone 0, its second feature release, no fixes since, 23 commits later.
 
-| Number | It goes up when | Who decides |
+| Part | It goes up when | Who decides |
 |---|---|---|
-| **Generation** | DACOS lives on the player in a new way | The owner, by hand (§5) |
-| **Ability** | The owner can see, hear or do something they could not before | Any `feat` commit |
-| **Fix** | What was there works better: a fault gone, something faster | Any `fix` or `perf` commit |
+| **Milestone** | A checklist is finished, and the owner says so | The owner, by hand (§5) |
+| **Feature** | A release has something the owner can newly see, hear or do | Any `feat` commit since the last release |
+| **Fix** | A release only makes what was there work better: a fault gone, something faster | `fix` and `perf` commits, with no `feat` |
+| **Build** | Any commit; it starts again at each release | Counted when DACOS is built |
 
-### Generations
+The first three move **once for each release**, not once for each commit: ten features released together raise the feature number by one. After 0.9.0 comes 0.10.0; nothing turns into 1.0 by counting.
 
-| Generation | How DACOS lives on the player | Roadmap |
-|---|---|---|
-| **0** | A guest. One program, started by hand beside the stock system; nothing is installed | Stages 1 and 2 |
-| **1** | The player starts into DACOS by itself, from the card; the stock system is still in the flash, untouched | Stage 3 |
-| **2** | DACOS is the player's own system image | Stage 5 |
+### Milestones
 
-These are the plan as it stands, not a promise. The generation never moves by itself: no kind of commit raises it.
+Each is a list of questions with a yes or a no. No commit raises it.
+
+**0: trying it out.** DACOS is started by hand from a computer, beside the stock player.
+
+**1.0: the everyday player.** All of these are true (set with the owner on 2026-12-19):
+
+- [ ] it starts by itself when the player is turned on;
+- [ ] you can move around inside a song;
+- [ ] the screen turns off and wakes properly;
+- [ ] music and Bluetooth survive a full day without a restart;
+- [ ] the owner has used it for a week without going back to the stock player.
+
+**2.0: the player's own system.** DACOS has replaced the stock software completely (Stage 5 of the roadmap). Its list is written when 1.0 is out.
+
+### Builds
+
+| It says | It is |
+|---|---|
+| `0.2.0` | The release itself |
+| `0.2.0+23` | 23 commits after it |
+| `0.2.0+23.edited` | That, with changes to the code not committed |
+| `0.2.0+unknown` | Built without the repository's history |
+
+`dacos version` prints it with the commit it was made from, and so does the first line of every `dacos run` log: `dacos 0.2.0+23 (19da170)`. The count is made by `crates/dacos/build.rs`, from the commit that last changed `.release-please-manifest.json`, which is the last release. It is in no file and on GitHub only in the name of a build made by hand.
 
 ### A change that asks something of the owner
 
@@ -37,7 +57,7 @@ The nearest thing DACOS has to a "breaking change" is one after which **the owne
 - the way DACOS is put on the player or started has changed;
 - the stock system is touched in a new way.
 
-Such a commit is marked with `!` (§3). While the generation is 0 it raises the **ability** number, and the release notes list it first, under "BREAKING CHANGES", with what the owner has to do. From generation 1 on, release-please would raise the generation for it; whether that is wanted is to be decided when generation 1 is reached.
+Such a commit is marked with `!` (§3). While the milestone is 0 it raises the **feature** number, and the release notes list it first, under "BREAKING CHANGES", with what the owner has to do. From 1.0 on, release-please would raise the milestone for it, which is not wanted: the workflow then turns red (`.github/milestone.sh`), and a commit with `Release-As:` and the right number (§5) puts it straight. It cannot stop the pull request from being merged, so look before merging.
 
 A moved button, a new gesture or a changed look is not this. It is a `feat` or a `fix`.
 
@@ -53,7 +73,7 @@ and nothing else changes: the body is free, and there are no attribution lines.
 
 | Type | For | Moves | In the release notes |
 |---|---|---|---|
-| `feat` | Something the owner can newly see, hear or do | Ability | New |
+| `feat` | Something the owner can newly see, hear or do | Feature | New |
 | `fix` | A fault put right | Fix | Fixed |
 | `perf` | The same thing, faster or lighter | Fix | Faster |
 | `docs` | The documents only | nothing | not shown |
@@ -78,7 +98,19 @@ Nothing is released until the pull request is merged, so a release is always the
 
 `dacos version` prints the number a build was made from, and `dacos run` writes it as the first line of its log.
 
-A release is a tag and its notes. It does not yet carry a `dacos` built for the player: that build needs a pinned nightly and its own linker (`os/build-mips.sh`) and is made on the Mac.
+### When
+
+**When the owner has tried a build on the player and says it is good, it is released.** So every release is something that was approved on the real thing, and the number moves at the end of every round of work. Whoever works on DACOS offers the release then, and merges only on the owner's yes.
+
+Changes the owner would not notice wait for the next one.
+
+### The download
+
+Once a release is made, GitHub builds DACOS for the player (`.github/workflows/player.yml`, the same `os/build-mips.sh` as on the Mac) and adds two files to it: `dacos-0.2.0-tempotec-v1`, the program, and its checksum. The build is started on an imitation of the player's processor and must say the version of the release; that it draws and plays is only known from the player.
+
+- It is the program and not an installer: it is copied to the card and started from a computer, until DACOS starts by itself (1.0).
+- If the build fails, the release stays, without a download. Run "Player build" by hand under Actions with the release's tag to add it.
+- Run without a tag it builds any branch and keeps the program for two weeks.
 
 ## 5. Choosing a number by hand
 
@@ -88,7 +120,7 @@ To make the next release a given number, whatever the commits say, put this line
 Release-As: 1.0.0
 ```
 
-That is how a generation begins.
+That is how a milestone begins: the owner says "this is 1.0", the line is committed, and the release pull request changes to that number.
 
 ## 6. What the workflow needs on GitHub
 

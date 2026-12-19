@@ -27,9 +27,9 @@ type(scope): What changed, as a sentence
 
 | Type | For | Moves | In the release notes |
 |---|---|---|---|
-| `feat` | Something the owner can newly see, hear or do | 0.**X**.0 | New |
-| `fix` | A fault put right | 0.0.**X** | Fixed |
-| `perf` | The same thing, faster or lighter | 0.0.**X** | Faster |
+| `feat` | Something the owner can newly see, hear or do | 0.**X**.0 (feature) | New |
+| `fix` | A fault put right | 0.0.**X** (fix) | Fixed |
+| `perf` | The same thing, faster or lighter | 0.0.**X** (fix) | Faster |
 | `docs`, `test`, `refactor`, `build`, `ci`, `chore` | What the owner would not notice | nothing | not shown |
 
 1. **The type is in small letters, with a colon and a space after it.** `feat: ...`, not `Feat ...` or `feature: ...`.
@@ -59,6 +59,10 @@ type(scope): What changed, as a sentence
 
 ### How a release happens
 
-Every push to `main` brings one open pull request up to date, "chore(main): release X.Y.Z". **Merging it is the release:** the version is tagged and the notes are published. Until then changes collect in it. To choose a number by hand, end a commit's body with `Release-As: 1.0.0`.
+Every push to `main` brings one open pull request up to date, "chore(main): release X.Y.Z". **Merging it is the release:** the version is tagged and the notes are published. Until then changes collect in it, and a number goes up once for all of them. GitHub then builds DACOS for the player and adds it to the release as a download.
+
+A release is made when the owner has tried a build on the player and says it is good. Between releases every build still has a number of its own: `0.2.0+23` is 23 commits after 0.2.0 (`dacos version`).
+
+The first number is a milestone, with a checklist. No commit raises it: the owner says so, and a commit's body ends with `Release-As: 1.0.0`.
 
 Why the numbers mean what they do, and how the workflow is set up: [docs/versioning.md](docs/versioning.md).
