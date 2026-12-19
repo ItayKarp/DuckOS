@@ -33,6 +33,12 @@ const APPLETS: &[(&str, &str)] = &[
 fn main() -> ExitCode {
     let applet = std::env::args().nth(1);
     match applet.as_deref() {
+        // Which DACOS this is: docs/versioning.md says what the numbers
+        // mean. The release workflow keeps the number in Cargo.toml.
+        Some("version" | "--version" | "-V") => {
+            println!("dacos {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Some("selftest") => {
             let raw = std::env::args().skip(2).collect::<Vec<_>>();
             let save = match raw.as_slice() {

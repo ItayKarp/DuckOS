@@ -511,6 +511,9 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    // So that a log from the player says which DACOS wrote it.
+    println!("dacos    {}", env!("CARGO_PKG_VERSION"));
+
     // Before any other thread exists: it changes the environment.
     if let Err(why) = dacos_ui::install_fonts() {
         println!("fonts    {why} (Hebrew titles will be blank)");

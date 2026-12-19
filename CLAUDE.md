@@ -19,6 +19,15 @@ If the design itself changes, change the design doc too (`docs/PRD.md`, `docs/so
 
 No `Co-authored-by` or other assistant attribution lines in commit messages. Commit only when asked.
 
+The first line of a commit says what kind of change it is, because the version number and the release notes are made from it (`docs/versioning.md`):
+
+- `feat: ...` for something the owner can newly see, hear or do;
+- `fix: ...` for a fault put right, `perf: ...` for the same thing made faster or lighter;
+- `docs`, `test`, `refactor`, `build`, `ci`, `chore` for changes the owner would not notice;
+- a scope in brackets where it helps (`fix(bt): ...`), and `!` (`feat(events)!: ...`) with a `BREAKING CHANGE: ` line in the body when the owner has to do something or loses something after the change.
+
+Do not change the version by hand in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` or the tracker's header: the release pull request does that.
+
 ## Personal data
 
 Listening-history exports and anything derived from them go in `data/`, which git ignores. Never commit them.

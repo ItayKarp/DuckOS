@@ -1,0 +1,52 @@
+# Keeps the release pull request up to date, and makes the release when that
+# pull request is merged. What the numbers mean, and how a commit is written
+# so that the right one moves: docs/versioning.md.
+#
+# Settings: release-please-config.json (how), .release-please-manifest.json
+# (the last version released).
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+# One at a time: two runs working on the same pull request undo each other.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+# What the workflow's own token may do. It is used only while the release
+# app below is not set up.
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  release:
+    name: Release pull request and release
+    runs-on: ubuntu-latest
+    steps:
+      # The release app's token, when the app is set up (docs/versioning.md
+      # §6). A pull request opened as the app starts other workflows, which
+      # one opened with the workflow's own token does not.
+      - name: Token of the release app
+        id: app
+        if: vars.RELEASE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: release-please
+        id: release
+        uses: googleapis/release-please-action@v5
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - name: What happened
+        run: |
+          echo "release made: ${{ steps.release.outputs.release_created || 'false' }}"
+          echo "tag: ${{ steps.release.outputs.tag_name || 'none' }}"
