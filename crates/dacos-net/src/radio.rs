@@ -502,7 +502,7 @@ impl Worker {
         if let Err(why) = self.system.turn_off() {
             println!("  Wi-Fi did not go off: {why}");
         }
-        while self.answers() {
+        while Control::answers(&self.config.control, &self.config.folder) {
             if begun.elapsed() > GO {
                 return false;
             }
@@ -510,13 +510,6 @@ impl Worker {
         }
         println!("  Wi-Fi: off after {} ms", begun.elapsed().as_millis());
         true
-    }
-
-    /// There is a `wpa_supplicant` at the other end.
-    fn answers(&self) -> bool {
-        Control::connect(&self.config.control, &self.config.folder)
-            .and_then(|control| control.ask("PING"))
-            .is_ok()
     }
 
     /// The radio is off, or `wpa_supplicant` has stopped answering.

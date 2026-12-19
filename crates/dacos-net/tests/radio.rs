@@ -151,6 +151,8 @@ struct Trouble {
     /// answering after it was told to go.
     slow: Duration,
     lingers: Duration,
+    /// And it does not answer while it goes, though its socket is there.
+    silently: bool,
 }
 
 impl Around {
@@ -177,6 +179,9 @@ impl Around {
                     continue;
                 };
                 let from = from.as_pathname().unwrap().to_path_buf();
+                if told_to_go.is_some() && trouble.lock().unwrap().silently {
+                    continue;
+                }
                 let asked = std::str::from_utf8(&asked[..length]).unwrap();
                 let mut told = Vec::new();
                 let mut air = air.lock().unwrap();
@@ -464,13 +469,22 @@ fn the_switch_answers_at_once_and_only_the_last_of_many_taps_counts() {
     // Off and on again, faster than the old one goes.
     wifi.set_power(true);
     until(&mut wifi, "on", |s| s.networks.len() == 3);
+    // It is not waited for longer than it takes: the real one once made the
+    // radio come on three seconds late.
+    trouble.lock().unwrap().silently = true;
     wifi.set_power(false);
     until(&mut wifi, "off under way", |_| switched(&air).len() == 4);
+    let start = Instant::now();
     wifi.set_power(true);
     until(&mut wifi, "on again", |s| {
         assert!(s.power.is_on());
         s.networks.len() == 3
     });
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
     assert_eq!(switched(&air), ["on", "off", "on", "off", "on"]);
 }
 

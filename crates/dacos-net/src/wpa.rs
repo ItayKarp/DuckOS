@@ -2,7 +2,7 @@
 //! of text and answers with another, and tells those who ask to be told when
 //! something happens.
 
-use std::io;
+use std::io::{self, ErrorKind};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,6 +13,7 @@ use dacos_ui_model::wifi::Lock;
 /// The longest answer it gives.
 const ANSWER: usize = 4096;
 const WAIT: Duration = Duration::from_secs(3);
+const SHORT_WAIT: Duration = Duration::from_millis(150);
 
 /// One connection: either for asking, or for being told.
 pub struct Control {
@@ -35,6 +36,20 @@ impl Control {
         control.socket.set_read_timeout(Some(WAIT))?;
         control.socket.set_write_timeout(Some(WAIT))?;
         Ok(control)
+    }
+
+    /// Whether anybody is at the other end. One that is on its way out may
+    /// take the question and not answer it any more: it is there as long as
+    /// its socket is, so this waits only shortly and says yes.
+    pub fn answers(path: &Path, folder: &Path) -> bool {
+        let asked = Control::connect(path, folder).and_then(|control| {
+            control.socket.set_read_timeout(Some(SHORT_WAIT))?;
+            control.ask("PING")
+        });
+        match asked {
+            Ok(_) => true,
+            Err(why) => matches!(why.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut),
+        }
     }
 
     /// Asks for something and gives the answer.
