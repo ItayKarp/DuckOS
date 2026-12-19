@@ -23,7 +23,7 @@ pub(crate) const DISTANCE: f32 = 40.0;
 
 /// How much further along than across. At 2 the finger may stray up to 27°
 /// from the line; a diagonal drag is no swipe at all.
-const STRAIGHTNESS: f32 = 2.0;
+pub(crate) const STRAIGHTNESS: f32 = 2.0;
 
 #[derive(Debug, Default)]
 pub(crate) struct Recognizer {

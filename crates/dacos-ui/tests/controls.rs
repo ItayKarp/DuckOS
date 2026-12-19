@@ -8,7 +8,7 @@
 
 use dacos_ui::{PULL_BAND, TRANSITION_MS, Touch, Ui};
 use dacos_ui_model::bluetooth::{FAKE_CONNECT_MS, FAKE_POWER_ON_MS, Link, Power};
-use dacos_ui_model::{App, Button, FakeBluetooth, FakePlayer, Page, Press, catalog};
+use dacos_ui_model::{App, Button, Command, FakeBluetooth, FakePlayer, Page, Press, catalog};
 
 /// Lets a transition, or a list that was flicked, come to rest.
 fn settle(ui: &mut Ui) {
@@ -50,6 +50,13 @@ fn swipe(ui: &mut Ui, from: (f32, f32), to: (f32, f32)) {
     }
     ui.touch(Touch::Up, to.0, to.1);
     settle(ui);
+}
+
+/// The same picture, but for a few pixels on the slanted edge of an icon:
+/// the toolkit does not always draw those alike when it draws only a part
+/// of the screen again.
+fn same(a: &[u16], b: &[u16]) -> bool {
+    a.iter().zip(b).filter(|(a, b)| a != b).count() <= 8
 }
 
 fn panel_down(ui: &Ui) -> bool {
@@ -111,19 +118,43 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     swipe(&mut ui, (120.0, PULL_BAND + 2.0), (122.0, 160.0));
     assert!(!panel_down(&ui));
 
-    // From the top edge it pulls the panel down, under the finger, once it
-    // has gone far enough.
+    // From the top edge it takes the panel along, once it is no tap.
+    let home = ui.frame().to_vec();
     ui.touch(Touch::Down, 120.0, 6.0);
     ui.advance(16);
-    ui.touch(Touch::Move, 120.0, 30.0);
+    ui.touch(Touch::Move, 120.0, 12.0);
     ui.advance(16);
-    assert!(!panel_down(&ui), "24 pixels is not yet a swipe");
-    ui.touch(Touch::Move, 122.0, 52.0);
-    assert!(panel_down(&ui), "46 pixels is");
+    assert!(!panel_down(&ui), "6 pixels may yet be a tap");
+    ui.touch(Touch::Move, 121.0, 40.0);
+    assert!(panel_down(&ui), "34 pixels has hold of it");
+    assert!(ui.advance(16));
+    let a_little = ui.frame().to_vec();
+    assert!(a_little != home);
+    // It is where the finger is: still while that rests, further when it
+    // goes on, and back to the same place when it comes back.
+    assert!(!ui.advance(16), "a finger at rest needs no new frame");
+    assert!(!ui.is_animating());
+    ui.touch(Touch::Move, 122.0, 120.0);
+    assert!(ui.advance(16));
+    assert!(ui.frame() != a_little);
+    ui.touch(Touch::Move, 122.0, 40.0);
+    assert!(ui.advance(16));
+    assert!(same(ui.frame(), &a_little));
+    // Let go there it goes back up, and Home is as it was.
+    ui.advance(200);
+    ui.touch(Touch::Up, 122.0, 40.0);
+    assert!(ui.is_animating());
+    settle(&mut ui);
+    assert!(!panel_down(&ui), "that was no more than a peek");
+    assert_eq!(ui.app().depth(), 1);
+    assert!(same(ui.frame(), &home));
+    // Let go further down, it goes the rest of the way by itself.
+    ui.touch(Touch::Down, 120.0, 6.0);
     ui.advance(16);
-    assert!(ui.is_animating(), "the panel comes down");
-    ui.touch(Touch::Move, 124.0, 200.0);
-    ui.touch(Touch::Up, 124.0, 200.0);
+    ui.touch(Touch::Move, 124.0, 120.0);
+    ui.advance(200);
+    ui.touch(Touch::Up, 124.0, 120.0);
+    assert!(ui.is_animating());
     settle(&mut ui);
     assert!(panel_down(&ui));
     assert_eq!(ui.app().depth(), 2);
@@ -291,12 +322,52 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert_eq!(title(&ui), "Bluetooth");
     swipe(&mut ui, (30.0, 200.0), (170.0, 203.0));
     assert!(panel_down(&ui));
+    // Taken up a little way and let go, it falls back into its place.
+    let in_place = ui.frame().to_vec();
+    ui.touch(Touch::Down, HANDLE.0, HANDLE.1);
+    ui.advance(16);
+    ui.touch(Touch::Move, HANDLE.0, HANDLE.1 - 40.0);
+    assert!(ui.advance(16));
+    assert!(ui.frame() != in_place);
+    ui.advance(200);
+    ui.touch(Touch::Up, HANDLE.0, HANDLE.1 - 40.0);
+    settle(&mut ui);
+    assert!(panel_down(&ui));
+    assert!(same(ui.frame(), &in_place));
     swipe(&mut ui, (HANDLE.0, HANDLE.1), (118.0, 220.0));
     assert!(!panel_down(&ui), "up from the handle");
     assert_eq!(ui.app().depth(), 1);
 
     // A tap on the handle does it too.
     swipe(&mut ui, (120.0, 4.0), (120.0, 90.0));
+    assert!(panel_down(&ui));
+    tap(&mut ui, HANDLE.0, HANDLE.1);
+    assert!(!panel_down(&ui));
+
+    // Back while a finger still holds the panel puts it away, and the
+    // finger then holds nothing. Pulled again before it has gone, it turns
+    // round; and the screen can be switched off in the middle of it all.
+    ui.touch(Touch::Down, 120.0, 4.0);
+    ui.advance(16);
+    ui.touch(Touch::Move, 120.0, 140.0);
+    ui.advance(16);
+    assert!(panel_down(&ui));
+    ui.button(Button::Play, Press::Long);
+    assert!(!panel_down(&ui));
+    ui.advance(32);
+    ui.touch(Touch::Move, 120.0, 200.0);
+    ui.touch(Touch::Up, 120.0, 200.0);
+    assert!(ui.is_animating());
+    ui.touch(Touch::Down, 120.0, 4.0);
+    ui.touch(Touch::Move, 120.0, 100.0);
+    assert!(panel_down(&ui));
+    ui.advance(16);
+    ui.command(Command::ToggleScreen);
+    ui.advance(16);
+    assert!(ui.frame().iter().all(|&p| p == 0), "black, not a blend");
+    ui.touch(Touch::Up, 120.0, 100.0);
+    ui.command(Command::ToggleScreen);
+    settle(&mut ui);
     assert!(panel_down(&ui));
     tap(&mut ui, HANDLE.0, HANDLE.1);
     assert!(!panel_down(&ui));

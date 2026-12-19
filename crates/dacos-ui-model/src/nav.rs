@@ -401,12 +401,17 @@ impl App {
     /// Pulls the panel down over whatever screen is showing. Not over a
     /// page that was opened from the panel: it is already down, under it.
     pub fn open_controls(&mut self) -> Effect {
-        if self.stack.iter().any(|p| matches!(p, Page::Controls(_))) {
+        if self.controls_open() {
             return Effect::None;
         }
         let panel = self.live_page(Live::Panel);
         self.stack.push(Page::Controls(panel));
         Effect::Pushed
+    }
+
+    /// The panel is down: on screen, or under a page that was opened from it.
+    pub fn controls_open(&self) -> bool {
+        self.stack.iter().any(|p| matches!(p, Page::Controls(_)))
     }
 
     /// Opens a live page, of which there is only ever one on the stack. If

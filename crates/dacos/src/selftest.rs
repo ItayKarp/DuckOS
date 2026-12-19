@@ -10,7 +10,7 @@
 //!   renderer, run-time text) starts and runs on the player's processor;
 //! * first real numbers for the budgets that so far are arithmetic: the daily
 //!   job, a full redraw, a transition frame, a list step, peak memory;
-//! * checksums of the mixes and of two frames, to compare with the same run
+//! * checksums of the mixes and of three frames, to compare with the same run
 //!   on the Mac. Equal frame checksums mean the simulator shows the player's
 //!   exact pixels. The mixes can differ in a tie, because float maths goes
 //!   through each platform's maths library.
@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, build, catalog, demo};
-use dacos_ui::{HEIGHT, TRANSITION_MS, Ui, WIDTH};
+use dacos_ui::{HEIGHT, TRANSITION_MS, Touch, Ui, WIDTH};
 use dacos_ui_model::{App, Button, FakePlayer, Press};
 
 /// A fixed instant, so every run sees the same listening history.
@@ -46,6 +46,12 @@ pub struct Report {
     /// Moving the focus one row in a 50-row list and redrawing: (mean, slowest).
     pub list_step_ms: (f64, f64),
     pub mix_checksum: u64,
+    /// Taking hold of the panel: the screen is blurred, the panel drawn and
+    /// the first frame of the two made.
+    pub panel_first_ms: f64,
+    /// Every frame after that, as a finger pulls it down: (mean, slowest).
+    pub panel_frame_ms: (f64, f64),
+    pub panel_checksum: u64,
     /// Peak resident memory of this process, where the system reports it.
     pub peak_memory_kb: Option<u64>,
 }
@@ -137,6 +143,28 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
     }
     let mix_checksum = checksum(ui.frame().iter().copied());
 
+    // Pull the panel down over it with a finger, eight pixels a frame.
+    let mut pulled = Vec::new();
+    ui.touch(Touch::Down, 120.0, 4.0);
+    ui.advance(FRAME_MS);
+    for step in 2..=20 {
+        let start = Instant::now();
+        ui.touch(Touch::Move, 120.0, 4.0 + 8.0 * step as f32);
+        ui.advance(FRAME_MS);
+        pulled.push(ms_since(start));
+    }
+    let panel_first_ms = pulled.remove(0);
+    ui.touch(Touch::Up, 120.0, 164.0);
+    for _ in 0..(TRANSITION_MS as u32 / FRAME_MS + 2) {
+        let start = Instant::now();
+        ui.advance(FRAME_MS);
+        pulled.push(ms_since(start));
+    }
+    if ui.is_animating() {
+        return Err("the panel did not come to rest".to_string());
+    }
+    let panel_checksum = checksum(ui.frame().iter().copied());
+
     Ok(Report {
         target: format!(
             "{} {}, {}-bit, {}-endian",
@@ -160,6 +188,9 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
         transition_frames: transition.len(),
         list_step_ms: mean_and_max(&steps),
         mix_checksum,
+        panel_first_ms,
+        panel_frame_ms: mean_and_max(&pulled),
+        panel_checksum,
         peak_memory_kb: peak_memory_kb(),
     })
 }
@@ -195,7 +226,7 @@ impl Report {
         let (mean, slowest) = self.transition_frame_ms;
         let _ = writeln!(
             out,
-            "  slide, per frame       {mean:>9.1} ms  mean of {}, slowest {slowest:.1}  (33 ms is 30 frames a second)",
+            "  slide, per frame       {mean:>9.2} ms  mean of {}, slowest {slowest:.1}  (33 ms is 30 frames a second)",
             self.transition_frames
         );
         let (mean, slowest) = self.list_step_ms;
@@ -203,8 +234,23 @@ impl Report {
             out,
             "  list step + redraw     {mean:>9.1} ms  mean of 30, slowest {slowest:.1}  (budget: 33 ms)"
         );
+        let _ = writeln!(
+            out,
+            "  panel, taking hold     {:>9.2} ms  (the blur, and the panel drawn once)",
+            self.panel_first_ms
+        );
+        let (mean, slowest) = self.panel_frame_ms;
+        let _ = writeln!(
+            out,
+            "  panel, per frame       {mean:>9.2} ms  slowest {slowest:.2}  (33 ms is 30 frames a second)"
+        );
         let _ = writeln!(out, "  home frame checksum     {:016x}", self.home_checksum);
         let _ = writeln!(out, "  mix frame checksum      {:016x}", self.mix_checksum);
+        let _ = writeln!(
+            out,
+            "  panel frame checksum    {:016x}",
+            self.panel_checksum
+        );
         let _ = writeln!(out);
         match self.peak_memory_kb {
             Some(kb) => {
@@ -221,7 +267,7 @@ impl Report {
         let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "Compare the three checksums with the same command run on the Mac."
+            "Compare the four checksums with the same command run on the Mac."
         );
         out
     }
@@ -244,6 +290,7 @@ mod tests {
         assert!(report.daily_job_ms > 0.0 && report.first_frame_ms > 0.0);
         assert_eq!(report.transition_frames, 22);
         assert_ne!(report.home_checksum, report.mix_checksum);
+        assert_ne!(report.panel_checksum, report.mix_checksum);
 
         // The saved frame is the frame that was checksummed.
         let bytes = std::fs::read(&raw).unwrap();
@@ -263,6 +310,7 @@ mod tests {
             "daily job",
             "home frame checksum",
             "list step",
+            "panel, per frame",
             "Peak memory",
         ] {
             assert!(text.contains(needle), "{needle}");

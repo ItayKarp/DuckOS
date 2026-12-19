@@ -53,11 +53,15 @@ fn rgb(ui: &Ui) -> Vec<u8> {
 
 /// The first and last column that the title of row `row` of the list has
 /// ink in. Rows here are 54 pixels high under a 56-pixel header, the title
-/// is in the 22 pixels from 8 down, and its box starts right of the art.
+/// is in the 22 pixels from 8 down, and its box starts right of the art and
+/// ends at 228, short of the round end of the focus bar.
 fn title_ink(frame: &[u16], row: usize) -> (usize, usize) {
     let top = 56 + 54 * row + 8;
-    let inked = |x: usize| (top..top + 22).any(|y| frame[y * WIDTH + x] != frame[y * WIDTH + 52]);
-    let columns: Vec<usize> = (58..WIDTH).filter(|&x| inked(x)).collect();
+    // The focus bar's own colour is not quite the same all the way across,
+    // so ink is what differs from it clearly.
+    let green = |x: usize, y: usize| i32::from(rgb565_to_rgb888(frame[y * WIDTH + x])[1]);
+    let inked = |x: usize| (top..top + 22).any(|y| (green(x, y) - green(52, y)).abs() > 24);
+    let columns: Vec<usize> = (58..232).filter(|&x| inked(x)).collect();
     (columns[0], *columns.last().unwrap())
 }
 

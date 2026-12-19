@@ -51,7 +51,9 @@ export global Theme {
     out property <length> status-h: 20px;
     out property <length> nav-h: 36px;
     out property <length> large-title-h: 46px;
-    out property <length> mini-h: 48px;
+    // The mini player's band: a capsule of glass with a gap around it.
+    out property <length> mini-h: 54px;
+    out property <length> mini-gap: 6px;
     out property <length> thumb: 36px;
 
     // The widths of the boxes that hold text from tags. They are here, not
@@ -63,10 +65,30 @@ export global Theme {
     out property <length> page-text-w: self.screen-w - 2 * self.margin;
     out property <length> nav-text-w: self.screen-w - 88px;
 
-    // The pull-down panel.
-    out property <color> tile: #2c2c2e;
-    out property <color> tile-pressed: #3a3a3c;
     out property <color> danger: #ff453a;
+
+    // Now Playing, below the status bar. Rust needs these to paint the glow
+    // around the art and the two glass blocks (see `glass.rs`).
+    out property <length> now-art: 132px;
+    out property <length> now-art-x: (self.screen-w - self.now-art) / 2;
+    out property <length> now-art-y: 27px;
+    // The controls: three blocks as wide together as the text above them.
+    // The skip blocks are square.
+    out property <length> now-blocks-y: 235px;
+    out property <length> now-block: 54px;
+    out property <length> now-block-gap: 8px;
+    out property <length> now-block-radius: 17px;
+    // The progress bar, with room for a time on either side of it.
+    out property <length> now-time-w: 40px;
+    out property <length> now-bar-w: self.screen-w - 2 * self.margin - 2 * self.now-time-w;
+
+    // The pull-down panel: cards of clear glass on the frosted screen.
+    // `glass.rs` paints both, so that they are free of colour bands.
+    out property <length> card-x: 6px;
+    out property <length> card-radius: 18px;
+    // How much further in than on a page the rows on a card are.
+    out property <length> card-pad: 8px;
+    out property <length> tile-y: 8px;
     out property <length> tile-h: 56px;
     out property <length> tile-text-x: 56px;
     out property <length> tile-text-w: self.screen-w - 2 * self.margin - self.tile-text-x - 28px;
@@ -84,6 +106,37 @@ export global Theme {
     pure public function row-text-w(has-art: bool, chevron: bool) -> length {
         self.screen-w - self.row-text-x(has-art) - (chevron ? 27px : self.margin)
     }
+}
+
+// A piece of clear glass: light from above on its upper part, and a thin
+// bright rim. What lies behind shows through, so it is put on something
+// soft: the frosted screen, a glow, a plain colour.
+component Glass inherits Rectangle {
+    in property <bool> pressed;
+    // Coloured glass; by default it has no colour of its own.
+    in property <color> tint: #ffffff;
+    in property <float> strength: 1;
+    border-width: 1px;
+    border-color: #ffffff30;
+    background: @linear-gradient(180deg, root.tint.with-alpha((root.pressed ? 0.38 : 0.24) * root.strength) 0%, root.tint.with-alpha((root.pressed ? 0.28 : 0.13) * root.strength) 55%, root.tint.with-alpha((root.pressed ? 0.30 : 0.15) * root.strength) 100%);
+
+    // Where the light catches the upper edge.
+    Rectangle {
+        x: root.border-radius;
+        y: 0px;
+        width: parent.width - 2 * root.border-radius;
+        height: 1px;
+        background: @linear-gradient(90deg, #ffffff00 0%, #ffffff70 35%, #ffffff70 65%, #ffffff00 100%);
+    }
+}
+
+// A cover until there is real art: the album's colour, lit from above.
+component Cover inherits Rectangle {
+    in property <color> tint;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: #ffffff30;
+    background: @linear-gradient(160deg, root.tint.brighter(0.5) 0%, root.tint 45%, root.tint.darker(0.5) 100%);
 }
 
 component Chevron inherits Path {
@@ -120,27 +173,44 @@ component DownChevron inherits Path {
     stroke-width: 2px;
 }
 
+// The player's icons have rounded corners, like the blocks they stand in.
 component PlayIcon inherits Path {
     in property <color> ink: Theme.label;
     viewbox-width: 24;
     viewbox-height: 24;
-    commands: "M 7 4 L 20 12 L 7 20 Z";
+    commands: "M 6 5.6 Q 6 2.4 8.8 4 L 19.4 10.2 Q 22.2 12 19.4 13.8 L 8.8 20 Q 6 21.6 6 18.4 Z";
     fill: ink;
 }
 
-component PauseIcon inherits Path {
+component PauseIcon inherits Rectangle {
     in property <color> ink: Theme.label;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    commands: "M 6 4 L 10 4 L 10 20 L 6 20 Z M 14 4 L 18 4 L 18 20 L 14 20 Z";
-    fill: ink;
+    // Whole pixels, so that the two bars are equally sharp.
+    property <length> bar: round(self.width / 1px * 0.26) * 1px;
+    property <length> inset: round(self.width / 1px * 0.14) * 1px;
+    Rectangle {
+        x: root.inset;
+        y: root.inset;
+        width: root.bar;
+        height: parent.height - 2 * root.inset;
+        border-radius: root.bar * 0.4;
+        background: root.ink;
+    }
+    Rectangle {
+        x: parent.width - root.inset - self.width;
+        y: root.inset;
+        width: root.bar;
+        height: parent.height - 2 * root.inset;
+        border-radius: root.bar * 0.4;
+        background: root.ink;
+    }
 }
 
+// To the next track: a triangle against a bar.
 component NextIcon inherits Path {
     in property <color> ink: Theme.label;
     viewbox-width: 24;
     viewbox-height: 24;
-    commands: "M 3 5 L 13 12 L 3 19 Z M 13 5 L 21 12 L 13 19 Z";
+    commands: "M 4 6.4 Q 4 3.6 6.4 5.1 L 14.8 10.4 Q 17 12 14.8 13.6 L 6.4 18.9 Q 4 20.4 4 17.6 Z M 18 6 Q 18 4.6 19.3 4.6 Q 20.6 4.6 20.6 6 L 20.6 18 Q 20.6 19.4 19.3 19.4 Q 18 19.4 18 18 Z";
     fill: ink;
 }
 
@@ -148,7 +218,7 @@ component PreviousIcon inherits Path {
     in property <color> ink: Theme.label;
     viewbox-width: 24;
     viewbox-height: 24;
-    commands: "M 21 5 L 11 12 L 21 19 Z M 11 5 L 3 12 L 11 19 Z";
+    commands: "M 20 6.4 Q 20 3.6 17.6 5.1 L 9.2 10.4 Q 7 12 9.2 13.6 L 17.6 18.9 Q 20 20.4 20 17.6 Z M 6 6 Q 6 4.6 4.7 4.6 Q 3.4 4.6 3.4 6 L 3.4 18 Q 3.4 19.4 4.7 19.4 Q 6 19.4 6 18 Z";
     fill: ink;
 }
 
@@ -316,24 +386,38 @@ component ListRow inherits Rectangle {
     in property <bool> focused;
     callback tapped();
 
-    property <length> text-x: Theme.row-text-x(data.has-art);
-    property <length> text-w: Theme.row-text-w(data.has-art, data.chevron) - data.trail;
+    // How much further in from both sides than usual the contents are.
+    in property <length> pad;
+    property <length> text-x: Theme.row-text-x(data.has-art) + root.pad;
+    property <length> text-w: Theme.row-text-w(data.has-art, data.chevron) - 2 * root.pad - data.trail;
     property <bool> two-line: data.subtitle != "";
     property <color> ink: self.focused ? Theme.on-accent : data.playing || data.tone == 1 ? Theme.accent : data.tone == 2 ? Theme.danger : data.tone == 5 ? Theme.label-3 : Theme.label;
     property <color> ink-2: self.focused ? Theme.on-accent-2 : data.tone == 3 ? Theme.accent : data.tone == 4 ? Theme.danger : Theme.label-2;
     // Where the row's right end is, inside its margin or its chevron.
-    property <length> right-end: self.width - (data.chevron ? 27px : Theme.margin);
+    property <length> right-end: self.width - root.pad - (data.chevron ? 27px : Theme.margin);
 
-    // Feedback is drawn on touch-down, not on release.
-    background: self.focused ? Theme.accent : touch.pressed ? Theme.bg-pressed : transparent;
+    // How far the focus bar stays clear of the sides.
+    in property <length> bar-inset: 4px;
 
-    if data.has-art: Rectangle {
-        x: Theme.margin;
+    // The focus bar, and the feedback to a finger: drawn on touch-down, not
+    // on release.
+    if root.focused || touch.pressed: Rectangle {
+        x: root.bar-inset;
+        y: 1px;
+        width: parent.width - 2 * root.bar-inset;
+        height: parent.height - 3px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.focused ? #ffffff59 : #ffffff1f;
+        background: root.focused ? @linear-gradient(180deg, Theme.accent.brighter(0.28) 0%, Theme.accent 50%, Theme.accent.darker(0.10) 100%) : @linear-gradient(180deg, #ffffff33 0%, #ffffff1f 100%);
+    }
+
+    if data.has-art: Cover {
+        x: Theme.margin + root.pad;
         y: (parent.height - self.height) / 2;
         width: Theme.thumb;
         height: Theme.thumb;
-        border-radius: 6px;
-        background: @linear-gradient(160deg, data.art.brighter(0.25) 0%, data.art.darker(0.35) 100%);
+        tint: data.art;
     }
 
     Text {
@@ -364,7 +448,7 @@ component ListRow inherits Rectangle {
     }
 
     if data.chevron: Chevron {
-        x: parent.width - Theme.margin - self.width;
+        x: parent.width - root.pad - Theme.margin - self.width;
         y: (parent.height - self.height) / 2;
         ink: root.focused ? Theme.on-accent-2 : Theme.label-3;
     }
@@ -395,7 +479,7 @@ component ListRow inherits Rectangle {
             width: 20px;
             height: 20px;
             border-radius: 10px;
-            background: #ffffff;
+            background: @linear-gradient(180deg, #ffffff 0%, #dcdce2 100%);
         }
     }
 
@@ -405,7 +489,7 @@ component ListRow inherits Rectangle {
         y: parent.height - 1px;
         width: parent.width - root.text-x;
         height: 1px;
-        background: root.focused ? transparent : Theme.separator;
+        background: root.focused || touch.pressed ? transparent : Theme.separator;
     }
 
     touch := TouchArea {
@@ -426,13 +510,7 @@ component MiniPlayer inherits Rectangle {
     callback toggle();
 
     height: Theme.mini-h;
-    background: open-area.pressed ? Theme.bg-pressed : Theme.bg-elevated;
-
-    Rectangle {
-        y: 0px;
-        height: 1px;
-        background: Theme.separator;
-    }
+    background: Theme.bg;
 
     open-area := TouchArea {
         clicked => {
@@ -440,18 +518,29 @@ component MiniPlayer inherits Rectangle {
         }
     }
 
-    Rectangle {
+    // Glass in the colour of what is playing.
+    Glass {
+        x: Theme.mini-gap;
+        y: 2px;
+        width: parent.width - 2 * Theme.mini-gap;
+        height: parent.height - 8px;
+        border-radius: 14px;
+        pressed: open-area.pressed;
+        tint: root.tint.brighter(0.2);
+        strength: 2;
+    }
+
+    Cover {
         x: Theme.margin;
-        y: (parent.height - self.height) / 2;
+        y: 7px;
         width: Theme.thumb;
         height: Theme.thumb;
-        border-radius: 6px;
-        background: @linear-gradient(160deg, root.tint.brighter(0.25) 0%, root.tint.darker(0.35) 100%);
+        tint: root.tint;
     }
 
     Text {
         x: Theme.mini-text-x;
-        y: 7px;
+        y: 8px;
         width: Theme.mini-text-w;
         height: 19px;
         vertical-alignment: center;
@@ -465,7 +554,7 @@ component MiniPlayer inherits Rectangle {
 
     Text {
         x: Theme.mini-text-x;
-        y: 26px;
+        y: 27px;
         width: Theme.mini-text-w;
         height: 15px;
         vertical-alignment: center;
@@ -477,9 +566,12 @@ component MiniPlayer inherits Rectangle {
     }
 
     Rectangle {
-        x: parent.width - 48px;
-        width: 48px;
-        background: toggle-area.pressed ? Theme.bg-pressed : transparent;
+        x: parent.width - 50px;
+        y: 4px;
+        width: 42px;
+        height: 42px;
+        border-radius: 12px;
+        background: toggle-area.pressed ? #ffffff33 : transparent;
         if root.playing: PauseIcon {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -515,6 +607,8 @@ component RowList inherits Flickable {
     in property <int> pinned;
     in property <int> focus-index: -1;
     in property <length> row-height: 44px;
+    in property <length> bar-inset: 4px;
+    in property <length> pad;
     callback row-tapped(int);
 
     content-width: self.width;
@@ -526,6 +620,8 @@ component RowList inherits Flickable {
         width: root.width;
         height: root.row-height;
         data: row;
+        bar-inset: root.bar-inset;
+        pad: root.pad;
         focused: row.index == root.focus-index;
         tapped => {
             root.row-tapped(row.index);
@@ -619,6 +715,52 @@ component ListScreen inherits Rectangle {
     }
 }
 
+// One of Now Playing's controls: a rounded block with an icon in its middle.
+// The touch area is larger than the block: it reaches half way to the next
+// one, up a little and down to the edge of the screen.
+component BlockArea inherits Rectangle {
+    in property <length> block-x;
+    in property <length> block-w: Theme.now-block;
+    // The block's own colour; a block without one is glass painted elsewhere.
+    in property <color> solid: transparent;
+    callback clicked();
+
+    y: Theme.now-blocks-y - 4px;
+    height: Theme.now-block + 16px;
+
+    area := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    // Pressed, the solid block gives a little; a glass one lights up.
+    property <bool> is-solid: root.solid.alpha > 0;
+    property <length> give: area.pressed && root.is-solid ? 2px : 0px;
+    Rectangle {
+        x: root.block-x + root.give;
+        y: 4px + root.give;
+        width: root.block-w - 2 * root.give;
+        height: Theme.now-block - 2 * root.give;
+        border-radius: Theme.now-block-radius;
+        background: root.is-solid ? (area.pressed ? root.solid.darker(0.15) : root.solid) : area.pressed ? #ffffff30 : transparent;
+    }
+
+    Rectangle {
+        x: root.block-x;
+        y: 4px;
+        width: root.block-w;
+        height: Theme.now-block;
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                alignment: center;
+                @children
+            }
+        }
+    }
+}
+
 component NowPlayingScreen inherits Rectangle {
     in property <string> title;
     // Artist and album on one line.
@@ -636,11 +778,17 @@ component NowPlayingScreen inherits Rectangle {
     callback next();
     callback previous();
 
-    property <length> art-size: 148px;
-    property <length> track-w: self.width - 2 * Theme.margin;
+    in property <image> glow;
 
-    // Stand-in for the blurred, darkened album art that real artwork will get.
-    background: @linear-gradient(180deg, root.tint.darker(1.2) 0%, #000000 78%);
+    // A glow in the album's colour, where real artwork will put itself,
+    // blurred and darkened. It lies under the status bar too.
+    Image {
+        x: 0px;
+        y: -Theme.status-h;
+        width: 240px;
+        height: 320px;
+        source: root.glow;
+    }
 
     Rectangle {
         height: 30px;
@@ -670,11 +818,11 @@ component NowPlayingScreen inherits Rectangle {
     }
 
     Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: 30px;
-        width: root.art-size;
-        height: root.art-size;
-        border-radius: 8px;
+        x: Theme.now-art-x;
+        y: Theme.now-art-y;
+        width: Theme.now-art;
+        height: Theme.now-art;
+        border-radius: 14px;
         background: @linear-gradient(155deg, root.tint.brighter(0.35) 0%, root.tint.darker(0.5) 100%);
         clip: true;
         // A plain motif so the placeholder art reads as a record sleeve.
@@ -686,25 +834,31 @@ component NowPlayingScreen inherits Rectangle {
             border-radius: self.width / 2;
             background: root.tint.darker(0.9).with-alpha(0.35);
         }
+        // The light on its edge.
+        Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: #ffffff40;
+        }
     }
 
     Text {
         x: Theme.margin;
-        y: 184px;
+        y: 167px;
         width: Theme.page-text-w;
-        height: 22px;
+        height: 23px;
         vertical-alignment: center;
         text: root.title;
         horizontal-alignment: root.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: 17px;
-        font-weight: 600;
+        font-size: 18px;
+        font-weight: 700;
         color: Theme.label;
         overflow: elide;
     }
 
     Text {
         x: Theme.margin;
-        y: 206px;
+        y: 189px;
         width: Theme.page-text-w;
         height: 17px;
         vertical-alignment: center;
@@ -715,24 +869,11 @@ component NowPlayingScreen inherits Rectangle {
         overflow: elide;
     }
 
-    Rectangle {
-        x: Theme.margin;
-        y: 231px;
-        width: root.track-w;
-        height: 4px;
-        border-radius: 2px;
-        background: #ffffff33;
-        Rectangle {
-            x: 0px;
-            width: clamp(root.progress-px, 0px, parent.width);
-            border-radius: 2px;
-            background: Theme.label;
-        }
-    }
-
+    // The time gone, the bar, and the time left, on one line.
     Text {
         x: Theme.margin;
-        y: 237px;
+        y: 213px;
+        width: Theme.now-time-w;
         height: 14px;
         vertical-alignment: center;
         text: root.elapsed;
@@ -741,10 +882,28 @@ component NowPlayingScreen inherits Rectangle {
         color: Theme.label-2;
     }
 
+    Rectangle {
+        x: Theme.margin + Theme.now-time-w;
+        y: 217px;
+        width: Theme.now-bar-w;
+        height: 6px;
+        border-radius: 3px;
+        background: #ffffff2e;
+        // Never less than a round dot.
+        Rectangle {
+            x: 0px;
+            width: clamp(root.progress-px, 6px, parent.width);
+            border-radius: 3px;
+            background: Theme.label;
+        }
+    }
+
     Text {
         x: parent.width - Theme.margin - self.width;
-        y: 237px;
+        y: 213px;
+        width: Theme.now-time-w;
         height: 14px;
+        horizontal-alignment: right;
         vertical-alignment: center;
         text: root.remaining;
         font-size: 12px;
@@ -766,72 +925,53 @@ component NowPlayingScreen inherits Rectangle {
         }
     }
 
-    // Transport: 56 px hit areas, play/pause largest.
-    HorizontalLayout {
+    // The controls. The two skip blocks' glass is part of the glow picture;
+    // only the light of a press is drawn here. The play block is solid, in
+    // a pale tone of the album's colour: the one thing to find at a glance.
+    prev-area := BlockArea {
         x: 0px;
-        y: 246px;
-        width: parent.width;
-        height: 54px;
-        alignment: center;
-        spacing: 12px;
-
-        Rectangle {
-            width: 56px;
-            border-radius: 28px;
-            background: prev-area.pressed ? #ffffff22 : transparent;
-            PreviousIcon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 26px;
-                height: 26px;
-            }
-
-            prev-area := TouchArea {
-                clicked => {
-                    root.previous();
-                }
-            }
+        block-x: Theme.margin;
+        width: Theme.margin + Theme.now-block + Theme.now-block-gap / 2;
+        clicked => {
+            root.previous();
         }
-
-        Rectangle {
-            width: 56px;
-            border-radius: 28px;
-            background: toggle-area.pressed ? #ffffff22 : transparent;
-            if root.playing: PauseIcon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 34px;
-                height: 34px;
-            }
-            if !root.playing: PlayIcon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 34px;
-                height: 34px;
-            }
-            toggle-area := TouchArea {
-                clicked => {
-                    root.toggle();
-                }
-            }
+        PreviousIcon {
+            width: 22px;
+            height: 22px;
         }
+    }
 
-        Rectangle {
-            width: 56px;
-            border-radius: 28px;
-            background: next-area.pressed ? #ffffff22 : transparent;
-            NextIcon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 26px;
-                height: 26px;
-            }
+    toggle-area := BlockArea {
+        x: prev-area.width;
+        block-x: Theme.now-block-gap / 2;
+        block-w: self.width - Theme.now-block-gap;
+        width: parent.width - 2 * prev-area.width;
+        solid: root.tint.mix(#ffffff, 0.3);
+        clicked => {
+            root.toggle();
+        }
+        if root.playing: PauseIcon {
+            width: 24px;
+            height: 24px;
+            ink: #0b0b0f;
+        }
+        if !root.playing: PlayIcon {
+            width: 24px;
+            height: 24px;
+            ink: #0b0b0f;
+        }
+    }
 
-            next-area := TouchArea {
-                clicked => {
-                    root.next();
-                }
-            }
+    BlockArea {
+        x: parent.width - self.width;
+        block-x: Theme.now-block-gap / 2;
+        width: prev-area.width;
+        clicked => {
+            root.next();
+        }
+        NextIcon {
+            width: 22px;
+            height: 22px;
         }
     }
 }
@@ -853,18 +993,26 @@ component ControlsScreen inherits Rectangle {
     in property <int> focus-index: -1;
     in property <length> row-height: 44px;
     in-out property <length> viewport-y <=> flick.content-y;
+    // The screen it was pulled down over, through frosted glass.
+    in property <image> glass;
     callback row-tapped(int);
     callback close();
 
-    background: Theme.bg-elevated;
+    Image {
+        x: 0px;
+        y: -Theme.status-h;
+        width: 240px;
+        height: 320px;
+        source: root.glass;
+    }
 
     tile := Rectangle {
-        x: Theme.margin;
-        y: 8px;
-        width: parent.width - 2 * Theme.margin;
+        x: Theme.card-x;
+        y: Theme.tile-y;
+        width: parent.width - 2 * Theme.card-x;
         height: Theme.tile-h;
-        border-radius: 14px;
-        background: open-area.pressed ? Theme.tile-pressed : Theme.tile;
+        border-radius: Theme.card-radius;
+        background: open-area.pressed ? #ffffff24 : transparent;
         border-width: root.focus-index == 1 ? 2px : 0px;
         border-color: Theme.accent;
 
@@ -918,9 +1066,9 @@ component ControlsScreen inherits Rectangle {
                 width: 36px;
                 height: 36px;
                 border-radius: 18px;
-                background: root.power == 3 ? Theme.accent : root.power == 2 ? Theme.accent.with-alpha(0.45) : switch-area.pressed ? #636366 : #48484a;
-                border-width: root.focus-index == 0 ? 2px : 0px;
-                border-color: Theme.label;
+                background: root.power == 3 ? @linear-gradient(180deg, Theme.accent.brighter(0.3) 0%, Theme.accent 55%, Theme.accent.darker(0.12) 100%) : root.power == 2 ? @linear-gradient(180deg, Theme.accent.with-alpha(0.55) 0%, Theme.accent.with-alpha(0.4) 100%) : switch-area.pressed ? @linear-gradient(180deg, #ffffff66 0%, #ffffff4d 100%) : @linear-gradient(180deg, #ffffff40 0%, #ffffff26 100%);
+                border-width: root.focus-index == 0 ? 2px : 1px;
+                border-color: root.focus-index == 0 ? Theme.label : #ffffff40;
                 BluetoothIcon {
                     x: (parent.width - self.width) / 2;
                     y: (parent.height - self.height) / 2;
@@ -936,18 +1084,31 @@ component ControlsScreen inherits Rectangle {
         }
     }
 
-    flick := RowList {
-        x: 0px;
-        y: Theme.panel-list-y;
-        width: parent.width;
-        height: parent.height - Theme.panel-list-y - Theme.grab-h;
-        rows: root.rows;
-        row-count: root.row-count;
-        pinned: root.pinned;
-        focus-index: root.focus-index;
-        row-height: root.row-height;
-        row-tapped(i) => {
-            root.row-tapped(i);
+    // The list lies on a card of its own, as tall as its rows need.
+    property <length> list-h: root.height - Theme.panel-list-y - Theme.grab-h;
+
+    // A window as wide as the card, so that the rows' lines end at its edge.
+    Rectangle {
+        x: Theme.card-x + 1px;
+        y: Theme.panel-list-y + 1px;
+        width: parent.width - 2 * Theme.card-x - 2px;
+        height: root.list-h - 2px;
+        clip: true;
+        flick := RowList {
+            x: -Theme.card-x - 1px;
+            y: -1px;
+            width: root.width;
+            height: root.list-h;
+            bar-inset: Theme.card-x + 4px;
+            pad: Theme.card-pad;
+            rows: root.rows;
+            row-count: root.row-count;
+            pinned: root.pinned;
+            focus-index: root.focus-index;
+            row-height: root.row-height;
+            row-tapped(i) => {
+                root.row-tapped(i);
+            }
         }
     }
 
@@ -959,7 +1120,7 @@ component ControlsScreen inherits Rectangle {
         wrap: word-wrap;
         text: root.hint;
         font-size: 12px;
-        color: Theme.label-3;
+        color: Theme.label-2;
     }
 
     // The handle: tap it, or swipe up from it, to put the panel away.
@@ -968,7 +1129,6 @@ component ControlsScreen inherits Rectangle {
         y: parent.height - Theme.grab-h;
         width: parent.width;
         height: Theme.grab-h;
-        background: Theme.bg-elevated;
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
@@ -1006,6 +1166,10 @@ export component AppWindow inherits Window {
     in property <string> bt-subtitle;
     in property <bool> bt-subtitle-rtl;
     in property <string> bt-hint;
+    // Pictures made in Rust: the glass the panel lies on, and the glow
+    // behind Now Playing. Empty while nothing needs them.
+    in property <image> panel-glass;
+    in property <image> now-glow;
     // For the status bar: 0 off, 1 on, 2 connected.
     in property <int> bt-status;
 
@@ -1119,6 +1283,7 @@ export component AppWindow inherits Window {
         title-rtl: root.track-title-rtl;
         byline-rtl: root.now-byline-rtl;
         tint: root.track-tint;
+        glow: root.now-glow;
         playing: root.playing;
         progress-px: root.progress-px;
         elapsed: root.elapsed;
@@ -1147,6 +1312,7 @@ export component AppWindow inherits Window {
         subtitle: root.bt-subtitle;
         subtitle-rtl: root.bt-subtitle-rtl;
         hint: root.bt-hint;
+        glass: root.panel-glass;
         rows: root.list-rows;
         row-count: root.list-row-count;
         pinned: root.list-pinned;
@@ -1169,7 +1335,7 @@ export component AppWindow inherits Window {
         battery: root.battery;
         playing: root.playing;
         bluetooth: root.bt-status;
-        background: root.screen == 1 ? transparent : root.screen == 2 ? Theme.bg-elevated : Theme.bg;
+        background: root.screen == 0 ? Theme.bg : transparent;
         opacity: root.volume-visible ? 0 : 1;
         animate opacity { duration: 150ms; }
     }

@@ -176,58 +176,84 @@ fn mix(a: u16, b: u16, weight: u32) -> u16 {
     (mixed | mixed >> 16) as u16
 }
 
-/// Writes one frame of a panel coming down from the top over a screen, or
-/// going back up off it.
+/// How far above its place the panel's content starts, in rows.
+pub const PANEL_RISE: f32 = 72.0;
+
+/// Writes one frame of the glass panel over the screen it covers.
 ///
-/// * `falling`: `to` is the panel. It comes down from under the status bar,
-///   its bottom edge leading, over `from`, which stays where it is.
-/// * otherwise: `from` is the panel. It goes back up, uncovering `to`.
-/// * `progress` runs from 0.0 (all `from`) to 1.0 (all `to`).
-/// * The top `fixed_rows` rows (the status bar) do not travel: they fade
-///   from one screen's to the other's, as with [`sheet`].
+/// * `under` is the screen, `glass` the same screen frosted, and `panel` the
+///   finished panel, which is drawn on that glass.
+/// * `shown` is how far down the panel is: 0.0 is the bare screen, 1.0 the
+///   panel in its place. A little over 1.0 pulls the content lower still,
+///   which is the give it has at the end of a pull.
+/// * The top `fixed_rows` rows (the status bar) fade but do not travel.
 ///
-/// All three buffers are `width` pixels wide and the same length.
-pub fn curtain(
+/// The screen frosts over first, and the content comes down onto it, fading
+/// in when the screen's own text is all but gone, so that the two are never
+/// read through each other. It travels together with the glass it was drawn
+/// on: that is so soft that nobody can see it move, and moving whole rows is
+/// what makes this one mix a pixel, for a moment two, and nothing more.
+///
+/// All buffers are `width` pixels wide and the same length.
+pub fn glass_panel(
     out: &mut [u16],
-    from: &[u16],
-    to: &[u16],
+    under: &[u16],
+    glass: &[u16],
+    panel: &[u16],
     width: usize,
-    falling: bool,
-    progress: f32,
+    shown: f32,
     fixed_rows: usize,
 ) {
-    debug_assert!(out.len() == from.len() && out.len() == to.len());
-    let progress = progress.clamp(0.0, 1.0);
+    debug_assert!(out.len() == under.len() && out.len() == glass.len());
+    debug_assert!(out.len() == panel.len());
+    const FROSTED_AT: f32 = 0.35;
+    const CONTENT: std::ops::Range<f32> = 0.3..0.9;
+    /// Content that is still under the status bar fades out towards it.
+    const FEATHER: usize = 24;
     let height = out.len() / width;
-    let fixed_rows = fixed_rows.min(height);
-    let travel = height - fixed_rows;
-    let shift = (((progress * travel as f32) + 0.5) as usize).min(travel);
-    // The row just below the panel's bottom edge, and which screen is the
-    // panel.
-    let (edge, panel, under) = if falling {
-        (fixed_rows + shift, to, from)
-    } else {
-        (height - shift, from, to)
-    };
-
-    let weight = ((progress * 32.0) + 0.5) as u32;
-    let fixed = fixed_rows * width;
-    for ((out, &from), &to) in out[..fixed]
-        .iter_mut()
-        .zip(&from[..fixed])
-        .zip(&to[..fixed])
-    {
-        *out = mix(from, to, weight);
-    }
-    for (y, out) in out.chunks_exact_mut(width).enumerate().skip(fixed_rows) {
-        let source = if y < edge {
-            // The panel's last row is the one just above the edge.
-            let row = height - (edge - y);
-            &panel[row * width..(row + 1) * width]
+    let part = |of: f32, whole: f32| ((of / whole).clamp(0.0, 1.0) * 32.0 + 0.5) as u32;
+    let frosted = part(shown, FROSTED_AT);
+    let content_at_rest = part(shown - CONTENT.start, CONTENT.end - CONTENT.start);
+    let lift = ((1.0 - shown) * PANEL_RISE).round() as i32;
+    let feather = (2 * lift.max(0) as usize).min(FEATHER);
+    for (y, out) in out.chunks_exact_mut(width).enumerate() {
+        let row = |y: usize| y * width..(y + 1) * width;
+        let (from, content) = if y < fixed_rows {
+            (y, content_at_rest)
         } else {
-            &under[y * width..(y + 1) * width]
+            let below_bar = y - fixed_rows;
+            let content = if below_bar < feather {
+                content_at_rest * below_bar as u32 / feather as u32
+            } else {
+                content_at_rest
+            };
+            // Past either end of the panel its outermost four rows, which
+            // are plain glass, are repeated: four, because that is how often
+            // the glass's dither repeats.
+            let from = y as i32 + lift;
+            let from = if from >= height as i32 {
+                height - 4 + from as usize % 4
+            } else if from < fixed_rows as i32 {
+                fixed_rows + from.rem_euclid(4) as usize
+            } else {
+                from as usize
+            };
+            (from, content)
         };
-        out.copy_from_slice(source);
+        let under = &under[row(y)];
+        let glass = &glass[row(y)];
+        let panel = &panel[row(from)];
+        match (frosted, content) {
+            (0, 0) => out.copy_from_slice(under),
+            (_, 32) => out.copy_from_slice(panel),
+            (_, 0) => dissolve_by(out, under, glass, frosted),
+            (32, _) => dissolve_by(out, glass, panel, content),
+            _ => {
+                for (((out, &u), &g), &p) in out.iter_mut().zip(under).zip(glass).zip(panel) {
+                    *out = mix(mix(u, g, frosted), p, content);
+                }
+            }
+        }
     }
 }
 
@@ -238,6 +264,11 @@ pub fn curtain(
 pub fn dissolve(out: &mut [u16], from: &[u16], to: &[u16], progress: f32) {
     debug_assert!(out.len() == from.len() && out.len() == to.len());
     let weight = ((progress.clamp(0.0, 1.0) * 32.0) + 0.5) as u32;
+    dissolve_by(out, from, to, weight);
+}
+
+/// The same, with `weight` parts of `to` in 32.
+fn dissolve_by(out: &mut [u16], from: &[u16], to: &[u16], weight: u32) {
     for ((out, &from), &to) in out.iter_mut().zip(from).zip(to) {
         *out = mix(from, to, weight);
     }
@@ -452,27 +483,33 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_comes_down_from_the_top_bottom_edge_first() {
-        // Four pixels wide, six rows; the first row is the status bar. Each
-        // row of the panel holds its own row number, the screen under it 100.
-        let (w, h) = (4, 6);
-        let under = vec![100u16; w * h];
+    fn the_glass_panel_starts_as_the_screen_and_ends_in_its_place() {
+        // Four pixels wide, 100 rows; the panel's rows hold their own number.
+        let (w, h) = (4, 100);
+        let under = vec![0x0000u16; w * h];
+        let glass = vec![0x2104u16; w * h];
         let panel: Vec<u16> = (0..h).flat_map(|y| [y as u16; 4]).collect();
         let mut out = vec![0u16; w * h];
-        let rows = |out: &[u16]| out.chunks(w).map(|r| r[0]).collect::<Vec<u16>>();
 
-        curtain(&mut out, &under, &panel, w, true, 0.0, 1);
-        assert_eq!(rows(&out)[1..], [100, 100, 100, 100, 100]);
-        // Two of five rows down: the panel's last two rows show at the top.
-        curtain(&mut out, &under, &panel, w, true, 0.4, 1);
-        assert_eq!(rows(&out)[1..], [4, 5, 100, 100, 100]);
-        curtain(&mut out, &under, &panel, w, true, 1.0, 1);
-        assert_eq!(rows(&out)[1..], [1, 2, 3, 4, 5]);
-
-        // Going back up is the same film run backwards.
-        curtain(&mut out, &panel, &under, w, false, 0.6, 1);
-        assert_eq!(rows(&out)[1..], [4, 5, 100, 100, 100]);
-        curtain(&mut out, &panel, &under, w, false, 1.0, 1);
-        assert_eq!(rows(&out)[1..], [100, 100, 100, 100, 100]);
+        glass_panel(&mut out, &under, &glass, &panel, w, 0.0, 1);
+        assert_eq!(out, under);
+        glass_panel(&mut out, &under, &glass, &panel, w, 1.0, 1);
+        assert_eq!(out, panel);
+        // A little way down the screen only frosts over: no content yet.
+        glass_panel(&mut out, &under, &glass, &panel, w, 0.175, 1);
+        assert!(out.iter().all(|&p| p == mix(0x0000, 0x2104, 16)));
+        // Half way it is all glass, the content lies 36 rows above its
+        // place, fading towards the status bar, whose row stays put.
+        glass_panel(&mut out, &under, &glass, &panel, w, 0.5, 1);
+        assert_eq!(out[0], mix(0x2104, 0, 11));
+        assert_eq!(out[w], 0x2104, "right under the bar there is none of it");
+        assert_eq!(out[40 * w], mix(0x2104, 76, 11));
+        // Below its end its last four rows are repeated.
+        assert_eq!(out[70 * w], mix(0x2104, 98, 11));
+        // Pulled past its place, the content is lower by the same rule.
+        glass_panel(&mut out, &under, &glass, &panel, w, 1.125, 1);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[50 * w], 41);
+        assert!((1..5).contains(&out[2 * w]), "its first rows fill the top");
     }
 }

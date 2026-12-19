@@ -201,18 +201,23 @@ fn screens_match_their_golden_images() {
     ui.command(Command::ToggleScreen);
     ui.advance(16);
 
-    // The panel, pulled down from the top edge over Home. It comes down
-    // bottom edge first, over the list, which stays where it is.
+    // The panel, pulled down from the top edge over Home, which frosts over
+    // under the finger as the panel comes down onto it.
     ui.advance(dacos_ui::VOLUME_BAR_MS as u32 + 200);
     ui.advance(16);
     ui.touch(Touch::Down, 120.0, 6.0);
     ui.advance(16);
     ui.touch(Touch::Move, 121.0, 30.0);
     ui.advance(16);
-    ui.touch(Touch::Move, 122.0, 60.0);
+    ui.touch(Touch::Move, 122.0, 46.0);
     assert!(matches!(ui.app().page(), Page::Controls(_)));
-    ui.touch(Touch::Up, 122.0, 60.0);
-    ui.advance(100);
+    ui.advance(16);
+    check(&ui, "33_panel_held_a_quarter_down", &mut failures);
+    ui.touch(Touch::Move, 122.0, 86.0);
+    ui.advance(16);
+    check(&ui, "34_panel_held_half_down", &mut failures);
+    ui.touch(Touch::Up, 122.0, 86.0);
+    ui.advance(40);
     assert!(ui.is_animating());
     check(&ui, "18_panel_coming_down", &mut failures);
     settle(&mut ui);
@@ -278,6 +283,8 @@ fn screens_match_their_golden_images() {
     ui.touch(Touch::Down, 120.0, 310.0);
     ui.advance(16);
     ui.touch(Touch::Up, 120.0, 310.0);
+    ui.advance(90);
+    check(&ui, "35_panel_going_up", &mut failures);
     settle(&mut ui);
     assert_eq!(ui.app().depth(), 1);
     check(&ui, "28_home_bluetooth_connected", &mut failures);

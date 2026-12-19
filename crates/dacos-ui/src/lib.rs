@@ -16,6 +16,8 @@ mod compositor;
 
 mod fit;
 mod gesture;
+mod glass;
+mod pull;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -29,7 +31,7 @@ use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
 
 pub use boot::Boot;
-pub use compositor::{curtain, dissolve, ease_out_cubic, pan, sheet, slide};
+pub use compositor::{dissolve, ease_out_cubic, glass_panel, pan, sheet, slide};
 
 slint::include_modules!();
 
@@ -130,7 +132,6 @@ enum Request {
     /// the way the finger went.
     SwipeNext,
     SwipePrevious,
-    OpenControls,
 }
 
 /// How one screen gives way to the next.
@@ -144,10 +145,6 @@ enum Motion {
     Rise,
     /// Now Playing drops away to the bottom, uncovering the list.
     Fall,
-    /// The panel comes down from the top, over whatever was showing.
-    Drop,
-    /// The panel goes back up.
-    Lift,
     /// The screen shows through whatever the panel held before the
     /// interface: the end of the start-up film.
     Appear,
@@ -175,6 +172,16 @@ struct Transition {
     start_ms: u64,
 }
 
+/// What the panel lies on, kept while it is down.
+struct Backdrop {
+    /// The screen it was pulled down over, as it was then.
+    under: Vec<u16>,
+    /// That screen through frosted glass.
+    frost: glass::Frost,
+    /// The cards the picture on the panel was last painted with.
+    cards: Vec<glass::Card>,
+}
+
 pub struct Ui {
     app: App,
     view: AppWindow,
@@ -196,6 +203,11 @@ pub struct Ui {
     /// frame cost about a millisecond on the player.
     out: Vec<u16>,
     transition: Option<Transition>,
+    /// The panel is on its way down or up, or held by a finger.
+    pull: Option<pull::Pull>,
+    backdrop: Option<Backdrop>,
+    /// The colour Now Playing's glow was last made in, while it is open.
+    shown_glow: Option<Tint>,
     /// The button focus bar is visible. It hides when the screen is touched.
     show_focus: bool,
     /// Sizes read once from the Slint theme, so they are defined in one place.
@@ -228,7 +240,6 @@ struct Metrics {
     nav_h: f32,
     large_title_h: f32,
     mini_h: f32,
-    margin: f32,
     /// The width of a list row's text, by [has art][has chevron].
     row_text_w: [[f32; 2]; 2],
     mini_text_w: f32,
@@ -239,10 +250,19 @@ struct Metrics {
     switch_w: f32,
     /// Between a row's title and the value or switch at its right end.
     trail_gap: f32,
+    /// The width of Now Playing's progress bar.
+    now_bar_w: f32,
     /// Where the panel's list starts, below the status bar, and the height
     /// of the handle under it.
     panel_list_y: f32,
     grab_h: f32,
+    /// The panel's cards: how far from the sides, how round, how far in the
+    /// rows on them are; and where the tile is and how tall.
+    card_x: f32,
+    card_radius: f32,
+    card_pad: f32,
+    tile_y: f32,
+    tile_h: f32,
 }
 
 // How each piece of text from tags is drawn. These repeat what `app.slint`
@@ -258,7 +278,7 @@ const LARGE_TITLE: fit::Style = fit::Style {
 const NAV_TITLE: fit::Style = fit::Style::new(17.0, 600);
 const MINI_TITLE: fit::Style = fit::Style::new(15.0, 600);
 const MINI_ARTIST: fit::Style = fit::Style::new(12.0, 400);
-const NOW_TITLE: fit::Style = fit::Style::new(17.0, 600);
+const NOW_TITLE: fit::Style = fit::Style::new(18.0, 700);
 const NOW_BYLINE: fit::Style = fit::Style::new(13.0, 400);
 const NOW_HEADER: fit::Style = fit::Style::new(12.0, 600);
 const TILE_SUBTITLE: fit::Style = fit::Style::new(12.0, 400);
@@ -361,7 +381,6 @@ impl Ui {
             nav_h: theme.get_nav_h(),
             large_title_h: theme.get_large_title_h(),
             mini_h: theme.get_mini_h(),
-            margin: theme.get_margin(),
             row_text_w: [false, true]
                 .map(|art| [false, true].map(|chevron| theme.invoke_row_text_w(art, chevron))),
             mini_text_w: theme.get_mini_text_w(),
@@ -370,8 +389,14 @@ impl Ui {
             tile_text_w: theme.get_tile_text_w(),
             switch_w: theme.get_switch_w(),
             trail_gap: theme.get_trail_gap(),
+            now_bar_w: theme.get_now_bar_w(),
             panel_list_y: theme.get_panel_list_y(),
             grab_h: theme.get_grab_h(),
+            card_x: theme.get_card_x(),
+            card_radius: theme.get_card_radius(),
+            card_pad: theme.get_card_pad(),
+            tile_y: theme.get_tile_y(),
+            tile_h: theme.get_tile_h(),
         };
 
         let mut ui = Ui {
@@ -387,6 +412,9 @@ impl Ui {
             scene: vec![Rgb565Pixel(0); WIDTH * HEIGHT],
             out: vec![0; WIDTH * HEIGHT],
             transition: None,
+            pull: None,
+            backdrop: None,
+            shown_glow: None,
             show_focus: true,
             metrics,
             fitter: fit::Fitter::default(),
@@ -418,7 +446,7 @@ impl Ui {
 
     /// The current frame: `WIDTH × HEIGHT` RGB565 pixels, row by row.
     pub fn frame(&self) -> &[u16] {
-        if self.transition.is_some() {
+        if self.transition.is_some() || self.pull.is_some() {
             &self.out
         } else {
             bytemuck::cast_slice(&self.scene)
@@ -428,7 +456,9 @@ impl Ui {
     /// True while a transition or a Slint animation is running, i.e. while the
     /// host should keep calling [`advance`](Self::advance) at frame rate.
     pub fn is_animating(&self) -> bool {
-        self.transition.is_some() || self.view.window().has_active_animations()
+        self.transition.is_some()
+            || self.pull.as_ref().is_some_and(|pull| !pull.is_held())
+            || self.view.window().has_active_animations()
     }
 
     /// Starts the interface from `frame`, which is what the panel shows now
@@ -511,15 +541,18 @@ impl Ui {
     ///
     ///   and when the track does change, the screen slides the way the
     ///   finger went, the new track's following the old one's;
-    /// - **down** from the top edge of any screen: pulls the panel down;
     /// - **down** on Now Playing: back to the list it was opened from;
-    /// - **up** from the mini player: opens Now Playing;
-    /// - **up** on the panel: puts it away.
+    /// - **up** from the mini player: opens Now Playing.
     ///
     /// A swipe is acted on while the finger is still down, as soon as it has
     /// gone far enough. From then on the touch is kept from the toolkit, and
     /// what it had begun (a row shown as pressed) is called off, so a swipe
     /// never also counts as a tap on what was under it.
+    ///
+    /// The panel is not swiped but pulled: a finger going **down** from the
+    /// top edge of any screen takes it along, one going **up** on the panel
+    /// takes it back, and where and how fast the finger lets go decides
+    /// which way it goes from there (`pull.rs`).
     pub fn touch(&mut self, kind: Touch, x: f32, y: f32) {
         if !self.app.screen_on() {
             return;
@@ -541,7 +574,16 @@ impl Ui {
                     });
             }
             Touch::Move => {
+                if let Some(pull) = &mut self.pull
+                    && pull.is_held()
+                {
+                    pull.moved(y, self.clock_ms.get());
+                    return;
+                }
                 if self.swallow_touch {
+                    return;
+                }
+                if self.begin_pull(x, y) {
                     return;
                 }
                 let began = self.gesture.start();
@@ -566,6 +608,7 @@ impl Ui {
             }
             Touch::Up => {
                 self.gesture.up();
+                self.let_go();
                 if std::mem::take(&mut self.swallow_touch) {
                     return;
                 }
@@ -600,8 +643,62 @@ impl Ui {
                 Request::Previous | Request::SwipePrevious => {
                     self.app.handle(Command::PreviousTrack)
                 }
-                Request::OpenControls => self.app.open_controls(),
             };
+            self.apply(effect);
+        }
+    }
+
+    /// Takes hold of the panel if that is what the finger, now at `(x, y)`,
+    /// is doing: going down from the top edge of a screen, or up on the
+    /// panel. Returns true if it has.
+    fn begin_pull(&mut self, x: f32, y: f32) -> bool {
+        let Some((x0, y0)) = self.gesture.start() else {
+            return false;
+        };
+        let (dx, dy) = (x - x0, y - y0);
+        if dy.abs() < pull::SLOP || dy.abs() < gesture::STRAIGHTNESS * dx.abs() {
+            return false;
+        }
+        let closing = matches!(self.app.page(), Page::Controls(_));
+        if closing {
+            // On a list long enough to scroll the finger is scrolling it,
+            // and the tile above it and the handle below are the way out.
+            let m = &self.metrics;
+            let list = m.status_h + m.panel_list_y..HEIGHT as f32 - m.grab_h;
+            let scrolls = self.list_extent().is_some_and(|(_, max)| max > 0.0);
+            if dy > 0.0 || (scrolls && list.contains(&y0)) {
+                return false;
+            }
+        } else if dy < 0.0 || y0 >= PULL_BAND || self.app.controls_open() {
+            return false;
+        }
+        self.swallow_touch = true;
+        self.view
+            .window()
+            .dispatch_event(WindowEvent::PointerExited);
+        self.requests.borrow_mut().clear();
+        self.skip_slide = None;
+        if !closing {
+            let effect = self.app.open_controls();
+            self.apply(effect);
+        }
+        let shown = self.pull.as_ref().map_or(1.0, pull::Pull::shown);
+        let mut pull = pull::Pull::held(shown, y0, self.clock_ms.get());
+        pull.moved(y, self.clock_ms.get());
+        self.pull = Some(pull);
+        true
+    }
+
+    /// The finger has let go of the panel, if it held it.
+    fn let_go(&mut self) {
+        let Some(pull) = &mut self.pull else {
+            return;
+        };
+        if !pull.is_held() {
+            return;
+        }
+        if pull.release(self.clock_ms.get()) == pull::Goes::Up {
+            let effect = self.app.back();
             self.apply(effect);
         }
     }
@@ -622,24 +719,11 @@ impl Ui {
         let on_now_playing = matches!(self.app.page(), Page::NowPlaying);
         if matches!(self.app.page(), Page::Controls(_)) {
             return match swipe {
-                // Up puts the panel away, unless the finger is on a list
-                // long enough to scroll: then it is scrolling it, and the
-                // handle under the list is the way out.
-                Swipe::Up => {
-                    let m = &self.metrics;
-                    let top = m.status_h + m.panel_list_y;
-                    let on_list =
-                        began.is_some_and(|(_, y)| y >= top && y < HEIGHT as f32 - m.grab_h);
-                    let scrolls = self.list_extent().is_some_and(|(_, max)| max > 0.0);
-                    (!(scrolls && on_list)).then_some(Some(Request::Back))
-                }
-                Swipe::Down => None,
+                // The list scrolls; pulling the panel is `begin_pull`'s.
+                Swipe::Up | Swipe::Down => None,
                 // Sideways means nothing here; it is still not a tap.
                 Swipe::Left | Swipe::Right => Some(None),
             };
-        }
-        if swipe == Swipe::Down && began.is_some_and(|(_, y)| y < PULL_BAND) {
-            return Some(Some(Request::OpenControls));
         }
         match swipe {
             // On Now Playing sideways is through the queue, the way the
@@ -707,15 +791,6 @@ impl Ui {
                         progress,
                         fixed_rows,
                     ),
-                    Motion::Drop | Motion::Lift => curtain(
-                        out,
-                        &t.from,
-                        to,
-                        WIDTH,
-                        t.motion == Motion::Drop,
-                        progress,
-                        fixed_rows,
-                    ),
                     Motion::Appear => dissolve(out, &t.from, to, progress),
                     Motion::NextTrack | Motion::PreviousTrack => pan(
                         out,
@@ -734,12 +809,108 @@ impl Ui {
                 self.transition = None;
                 true
             }
-            None => drew,
+            None => self.draw_pull(drew),
         };
+        if self.pull.is_none() && self.backdrop.is_some() && !self.app.controls_open() {
+            // The panel is away: its pictures are half a megabyte.
+            self.backdrop = None;
+            self.view.set_panel_glass(slint::Image::default());
+        }
         if self.view.window().has_active_animations() {
             self.view.window().request_redraw();
         }
         changed
+    }
+
+    /// Moves the panel on and writes its frame, if it is on its way or in
+    /// hand. `drew` is whether the scene has changed. Returns true if the
+    /// frame has.
+    fn draw_pull(&mut self, drew: bool) -> bool {
+        let (Some(pull), Some(backdrop)) = (&mut self.pull, &self.backdrop) else {
+            self.pull = None;
+            return drew;
+        };
+        let moved = pull.advance(self.clock_ms.get());
+        if pull.is_over() || !self.app.screen_on() {
+            self.pull = None;
+            return true;
+        }
+        if !moved && !drew {
+            return false;
+        }
+        let scene: &[u16] = bytemuck::cast_slice(&self.scene);
+        // On its way up the panel has left the stack: the scene is the
+        // screen under it, and the panel is a picture of itself.
+        let (under, panel) = match &pull.leaving {
+            Some(panel) => (scene, panel.as_slice()),
+            None => (backdrop.under.as_slice(), scene),
+        };
+        glass_panel(
+            &mut self.out,
+            under,
+            &backdrop.frost.bare,
+            panel,
+            WIDTH,
+            pull.shown(),
+            self.metrics.status_h as usize,
+        );
+        true
+    }
+
+    /// The panel begins to come down over the screen that is showing.
+    fn lower_panel(&mut self) {
+        let under: Vec<u16> = bytemuck::cast_slice(&self.scene).to_vec();
+        self.backdrop = Some(Backdrop {
+            frost: glass::frost(&under),
+            under,
+            // Painted by `lay_cards`, when the panel's rows are known.
+            cards: Vec::new(),
+        });
+        // It may still have been on its way up: it turns round there.
+        let shown = self.pull.take().map_or(0.0, |pull| pull.shown());
+        self.pull = Some(pull::Pull::down_from(shown, self.clock_ms.get()));
+    }
+
+    /// Paints the panel's glass with a card under the tile and one under its
+    /// list, as tall as its rows need, unless they are there already.
+    fn lay_cards(&mut self) {
+        let (Some(backdrop), Some(list)) = (&mut self.backdrop, self.app.page().list()) else {
+            return;
+        };
+        let m = &self.metrics;
+        let card = |y: f32, height: f32| glass::Card {
+            x: m.card_x as usize,
+            y: (m.status_h + y) as usize,
+            width: WIDTH - 2 * m.card_x as usize,
+            height: height as usize,
+            radius: m.card_radius as usize,
+        };
+        let mut cards = vec![card(m.tile_y, m.tile_h)];
+        let rows = (list.rows.len() - list.pinned) as f32 * self.view.get_list_row_height();
+        if rows > 0.0 {
+            let room = HEIGHT as f32 - m.status_h - m.panel_list_y - m.grab_h;
+            cards.push(card(m.panel_list_y, rows.min(room)));
+        }
+        if backdrop.cards != cards {
+            let picture = glass::picture(&backdrop.frost.paint(&cards));
+            self.view.set_panel_glass(picture);
+            backdrop.cards = cards;
+        }
+    }
+
+    /// The panel begins to go up, from wherever it is.
+    fn raise_panel(&mut self) {
+        let (shown, speed) = self
+            .pull
+            .take()
+            .map_or((1.0, 0.0), |pull| (pull.shown(), pull.speed()));
+        let panel = bytemuck::cast_slice(&self.scene).to_vec();
+        self.pull = Some(pull::Pull::up_from(
+            shown,
+            speed,
+            panel,
+            self.clock_ms.get(),
+        ));
     }
 
     fn apply(&mut self, effect: Effect) {
@@ -758,14 +929,20 @@ impl Ui {
                 // Now Playing is a sheet: it comes up over the list and goes
                 // back down, however it was opened or closed. Every other
                 // screen moves sideways.
-                // The panel comes down over anything and goes back up. A
-                // page opened from it moves sideways over it, and back.
+                // The panel comes down over anything and goes back up, by
+                // its own rules. A page opened from it moves sideways over
+                // it, and back.
                 let pushed = effect == Effect::Pushed;
-                let motion = if pushed && matches!(self.app.page(), Page::Controls(_)) {
-                    Motion::Drop
-                } else if !pushed && self.view.get_screen() == 2 {
-                    Motion::Lift
-                } else if matches!(self.app.page(), Page::Controls(_))
+                let lowers = pushed && matches!(self.app.page(), Page::Controls(_));
+                let raises = !pushed && self.view.get_screen() == 2;
+                if lowers {
+                    self.lower_panel();
+                } else if raises {
+                    self.raise_panel();
+                } else {
+                    self.pull = None;
+                }
+                let motion = if matches!(self.app.page(), Page::Controls(_))
                     || self.view.get_screen() == 2
                 {
                     if pushed { Motion::Push } else { Motion::Pop }
@@ -801,13 +978,15 @@ impl Ui {
                 }
                 self.keep_focus_visible();
                 self.sync_window(true);
-                if self.app.screen_on() {
-                    self.transition = Some(Transition {
-                        motion,
-                        from,
-                        start_ms: self.clock_ms.get(),
-                    });
+                if !self.app.screen_on() {
+                    self.pull = None;
                 }
+                let slides = self.app.screen_on() && self.pull.is_none();
+                self.transition = slides.then(|| Transition {
+                    motion,
+                    from,
+                    start_ms: self.clock_ms.get(),
+                });
             }
         }
     }
@@ -842,13 +1021,19 @@ impl Ui {
         }
 
         let playing = self.app.player_state().track;
+        // On the panel the rows lie on a card, further in from the sides.
+        let pad = if matches!(self.app.page(), Page::Controls(_)) {
+            2.0 * self.metrics.card_pad
+        } else {
+            0.0
+        };
         let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
         let entry = |r: usize| {
             let index = list.pinned + r;
             let row = &list.rows[index];
             let has_art = row.tint.is_some();
             let playing = row.track.is_some() && row.track == playing;
-            let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)];
+            let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)] - pad;
             let cut = |text: &str, style, width| {
                 fitter.fit(text, style, width, |t, s| measure(view, t, s))
             };
@@ -966,12 +1151,16 @@ impl Ui {
             });
             self.view.set_list_row_count(list.rows.len() as i32);
             self.view.set_list_pinned(list.pinned as i32);
+            let on_card = matches!(self.app.page(), Page::Controls(_));
             let focus = if self.show_focus {
                 list.focus as i32
             } else {
                 -1
             };
             self.view.set_list_focus(focus);
+            if on_card {
+                self.lay_cards();
+            }
             if rebuild_rows {
                 self.sync_window(true);
             }
@@ -1017,6 +1206,25 @@ impl Ui {
         self.view.set_has_track(true);
         self.view.set_playing(state.playing);
         self.view.set_track_tint(color(np.tint));
+        // Now Playing's glow is made when it is needed and let go when the
+        // screen is left, like the panel's glass.
+        let glow = (self.view.get_screen() == 1).then_some(np.tint);
+        if glow != self.shown_glow {
+            self.shown_glow = glow;
+            let picture = glow.map(|tint| {
+                let theme = self.view.global::<Theme>();
+                let art = (
+                    theme.get_now_art_x() as i32,
+                    (theme.get_status_h() + theme.get_now_art_y()) as i32,
+                    theme.get_now_art() as i32,
+                );
+                // The glass of the two skip blocks is laid on it last.
+                let mut picture = glass::glow(tint, art);
+                glass::lay(&skip_blocks(&theme), &mut picture);
+                glass::picture(&picture)
+            });
+            self.view.set_now_glow(picture.unwrap_or_default());
+        }
         // From a mix, the header says why the track is there; otherwise where
         // it is in the queue.
         let header = if np.reason.is_empty() {
@@ -1053,7 +1261,7 @@ impl Ui {
             self.shown_track = Some(texts.map(String::clone));
         }
 
-        let bar_width = WIDTH as f32 - 2.0 * self.metrics.margin;
+        let bar_width = self.metrics.now_bar_w;
         let fraction = if state.duration_ms == 0 {
             0.0
         } else {
@@ -1200,6 +1408,20 @@ impl Ui {
         self.view
             .set_list_viewport_y(-scroll.clamp(0.0, max_scroll));
     }
+}
+
+/// The glass under Now Playing's two skip blocks. Whatever picture lies
+/// behind that screen has them painted in, so that they are free of colour
+/// bands (see [`glass::Card`]).
+fn skip_blocks(theme: &Theme) -> [glass::Card; 2] {
+    let (left, size) = (theme.get_margin(), theme.get_now_block());
+    [left, WIDTH as f32 - left - size].map(|x| glass::Card {
+        x: x as usize,
+        y: (theme.get_status_h() + theme.get_now_blocks_y()) as usize,
+        width: size as usize,
+        height: size as usize,
+        radius: theme.get_now_block_radius() as usize,
+    })
 }
 
 /// A switch, as the Slint side takes it; 0 is a row that is not one.

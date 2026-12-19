@@ -341,7 +341,8 @@ A 240×320 RGB565 frame is 153,600 bytes. A full-screen copy costs about a milli
 | Swipe-back | Bind the slide offset to the finger; release into a spring, completing or cancelling by velocity |
 | List scrolling | Shift the still-valid region, draw only newly exposed rows; momentum decay and rubber-band overscroll are arithmetic on one value per frame |
 | Now Playing background | Album art downscaled, box-blurred three times, darkened, dithered to RGB565 **once per track** on a worker thread; cross-fade on track change |
-| Translucent bars | 90–95% opaque fills instead of live blur |
+| Frosted glass (the pull-down panel) | The screen is blurred **once**, at a quarter of its size, when the finger takes hold; every frame after that mixes finished pictures (§10.10) |
+| Glass bars (the mini player) | Opaque fills lit from above with a bright rim, in the album's colour; no live blur |
 | Large title | Cross-fade between two pre-rendered sizes |
 | Rounded art + shadow | Pre-computed anti-aliased corner masks and a cached shadow patch |
 | **Skipped** | Live blur, live scaling, perspective Cover Flow: high cost, little gain at 2 inches |
@@ -360,12 +361,12 @@ Apple's physical sizes do not fit: at about 200 ppi a true 44 pt target is 54 px
 | Navigation bar | 36 px (title 17 px semibold; back chevron with a 44 px hit area) |
 | List row | 44 px single line (six visible); 52–56 px with subtitle; optional 32–36 px compact mode for button-only use |
 | Minimum touch target | 40×40 px, prefer 44×44 |
-| Transport buttons | 56–64 px hit area |
-| Mini-player bar | 44–48 px |
+| Transport buttons | Rounded blocks 54 px high: play 88 px wide and solid, the skips square and glass, 8 px apart, 17 px corners; the hit areas meet half way between them and reach the bottom edge |
+| Mini-player bar | a 46 px capsule in a 54 px band |
 | Type | Large title 28 px bold · body 17 px · secondary 13 px · nothing below 12 px |
-| Corner radii | Art 6–8 px · sheets 12 px |
+| Corner radii | Thumbnails 8 px · focus bar 12 px · large art and mini player 14 px · blocks and cards 17–18 px |
 | Separators | 1 px, inset to the text edge |
-| Scrubber / volume | 4 px track, thumb appears on touch, 44 px hit area |
+| Scrubber / volume | Scrubber 6 px with the times beside it, volume 4 px; thumb appears on touch, 44 px hit area (planned) |
 
 **Rules:** one typeface, hierarchy from weight and size (no light weights). Dark by default. One original accent colour, used only for interactive or selected things. Secondary text by opacity. Chevrons for drill-down. Album art is the hero; chrome recedes. Tabular digits for time.
 
@@ -430,7 +431,7 @@ Today's mixes are reused until 04:00 tomorrow, or until the library or the event
 | Momentum scrolling with rubber-band overscroll | Slint's built-in flickable list | It scrolls by touch and follows the button focus, but has no iOS-style bounce. Moving the list into the compositor is the planned fix. |
 | Instant pressed state | The pressed state appears about 100 ms after touch-down inside lists | A scrolling list waits briefly to tell a tap from a drag. Buttons outside lists respond at once. |
 | Swipe-back gesture | A swipe right goes back (also: down leaves Now Playing, up from the mini player opens it; on Now Playing itself left is the next track and right the previous one, so right does not go back there; the two tracks' screens then travel sideways together, `compositor::pan`, starting when the player reports the new track). Recognised in `dacos-ui` (`gesture.rs`) while the finger is down; the slide then plays by itself | Binding the slide to the finger, with release completing or cancelling by velocity, is still to do. It needs the screen underneath drawn before the swipe is committed. |
-| Blurred album-art background, real artwork | A darkened gradient of the album's placeholder colour | No image pipeline yet. |
+| Blurred album-art background, real artwork | A soft glow in the album's placeholder colour, with the art's shadow painted into it (§10.10) | No image pipeline yet. |
 | Lists of any length | Done in the renderer: 16 rows at a time (48 until 2026-12-19; every row held costs time on every frame, so fewer is faster), each keeping its own slot so that scrolling by a row rewrites one entry (measured: 0.3 ms per focus step on a 20,000-row list on the Mac, against 38 ms with every row instantiated) | The view model still builds every row of a page when it opens. Fine on the Mac; on the player the rows must be paged from the database. |
 | "Why this track?" as its own sheet | The reason replaces the queue position in Now Playing's header for tracks started from a mix | One line, about 24 characters. Enough for v0's reasons. |
 | Mini-player rising into a sheet | Now Playing rises from the bottom edge as a whole screen and falls away again, however it is opened or closed | The mini player does not grow into it; square corners; nothing dims behind; it does not follow the finger. |
@@ -454,8 +455,9 @@ If DACOS is ever published, the likelier exposure is redistributing TempoTec's a
 
 Quick controls live on a panel that is pulled down from the top edge of any screen, as on a phone. As built on the Mac (2026-12-19), with Bluetooth as its first control:
 
-- **Opening:** a swipe down that begins in the top 32 px (the status bar and a little under it). Lower on the screen a swipe down keeps its other meanings (scrolling a list, leaving Now Playing).
-- **Motion:** the panel comes down from under the status bar, bottom edge leading, over a screen that stays where it is (`compositor::curtain`), and goes back up the same way. Like the other transitions it plays between two rendered frames and is not bound to the finger yet.
+- **Opening:** a finger going down from the top 32 px (the status bar and a little under it) takes hold of the panel after 10 px. Lower on the screen a swipe down keeps its other meanings (scrolling a list, leaving Now Playing).
+- **Motion:** the panel is bound to the finger (`pull.rs`). 160 px of finger is the whole way; the screen under it frosts over in the first third, then the content comes down the last 50 px or so onto the glass, fading in (`compositor::glass_panel`), so that the two screens' text is never read through each other. Past its place it gives by a quarter of the finger's way. Let go, it goes to the end it would reach by carrying on for 150 ms at the finger's speed (down if that is at least 40% of the way), on a spring that is worked out in 4 ms steps so that it is the same at any frame rate, and is at rest within the 320 ms of every other transition. A finger going up on the panel takes it back the same way.
+- **What is drawn when:** the panel's page goes on the stack as soon as the finger has hold of it, so it is really there under the finger; a pull that is called off is simply Back. While it comes down, the screen under it is a picture from when the pull began; while it goes up, the panel is the picture and the screen under it is live.
 - **It is a page on the navigation stack**, so Back, a long press of Play and the button focus work as on any page. Also closed by its handle at the bottom (a tap, or a swipe up from it), and by a swipe up on it (on its list only while that is too short to scroll).
 - **Bluetooth on the panel is for quick use:** a tile and the devices. The tile's round mark is the switch (it turns the accent colour when the radio is on); the rest of the tile, which says Off, Turning on…, On or the connected device, opens the Bluetooth page. Under it are the devices, the connected one first: a tap connects, another lets go. Anything deeper is on the Bluetooth page. The status bar carries a small Bluetooth mark while the radio is on.
 - **One page, however it is reached.** The Bluetooth page belongs to Settings; the panel's tile is a short cut to it. Any later control follows the same rule: the panel has the quick part, its tile opens the page in Settings, and nothing is written twice.
@@ -466,7 +468,7 @@ Quick controls live on a panel that is pulled down from the top edge of any scre
   - **Known Devices:** everything the radio remembers, with the radio on or off.
   - **One device:** its status, kind (from the class it announces) and address; Connect or Disconnect while the radio is on; "Forget This Device", in red, which drops it at one tap and returns to the list.
 - **List rows** gained three things for this, which other settings pages will use: a value at the right end, a switch, and a tone (accent for something to do, red for something that cannot be undone, grey for nothing to choose).
-- **To come:** the other controls, a way to open it with a button, following the finger.
+- **To come:** the other controls (what is playing, volume, brightness), a way to open it with a button.
 
 ### 10.9 The start-up film
 
@@ -478,6 +480,18 @@ While DACOS starts, the panel shows its logo being drawn: the owner's flower of 
 - **It does not use Slint,** because it has to run before the interface exists: the library is read and the interface built while it plays. `Boot::new` turns each petal once into a list of the pixels its stroke covers, each with its coverage and how far along the stroke the pen is when it first reaches that pixel (a round pen walked along the curve every half pixel). A frame is then: fill the ground, and for each petal on show mix in the pixels the pen has reached, in whole-number arithmetic. Nothing is drawn when nothing changed (the rest, the hold).
 - **On the player** `dacos run` opens the panel first and plays the film from a second thread while the main thread scans the card, builds the mixes and makes the interface; two flags tell the film "ready" or "give up". How the film and the scan share the one processor is not yet measured.
 - **To come:** playing it when the player is switched on (stage 5, when DACOS is what the player starts into), and a matching picture when it is switched off.
+
+### 10.10 Glass
+
+The look is iOS's: surfaces that seem to be glass, over something soft. The player has no GPU, so nothing is blurred while anything moves. As built on the Mac (2026-12-19; not yet seen or timed on the player), in `glass.rs`:
+
+- **Frosted glass** (the pull-down panel): the screen is averaged down to 60 by 80 points, box-blurred three times (close to a Gaussian of 18 px), its colours deepened and darkened, and enlarged smoothly to the panel's size. About 25 times less work than blurring the screen itself.
+- **Dither:** every one of these pictures is worked out in 12 bits a colour and dithered (4 by 4) to the panel's 16 bits. Without it dark, slow gradients show as steps.
+- **Cards** (the tile and the device list) are painted into the same picture, with round corners, light from above and a bright rim. Drawn by the toolkit instead, a see-through gradient is rounded twice in 16 bits and shows as green and grey bands.
+- **The glow** behind Now Playing is made the same way from the album's colour, one colour sinking to near black, with the art's shadow in it. The glass of the two skip blocks is laid on it last (`glass::lay`), whatever the picture was made from. When there is real artwork, its own blurred picture takes this place.
+- **Slint gets each picture as an image** and draws text and icons on it, so only what changes is redrawn. They exist only while they are needed: about 0.6 MB while the panel is down, 0.2 MB while Now Playing is open.
+- **Everything else** (focus bar, pressed rows, mini player, covers) is drawn by Slint: an opaque or nearly opaque gradient from light to dark and a one-pixel rim.
+- **Rules:** lists stay on plain black, where glass would have nothing behind it. White text must stay readable on the glass over a fully white screen (a test holds its brightness down). Whole-number arithmetic only, so the player and the Mac draw the same pixels.
 
 ## 11. Input and button mapping
 

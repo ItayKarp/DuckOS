@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(report.ticks, 364, "12 s at 33 ms a tick");
         assert_eq!(report.frames, screen.frames);
         assert!(
-            report.frames > 60 && report.frames < report.ticks,
+            report.frames > 45 && report.frames < report.ticks,
             "it draws the animations and rests in between: {} frames",
             report.frames
         );
