@@ -439,6 +439,17 @@ If DACOS is ever published, the likelier exposure is redistributing TempoTec's a
 
 ---
 
+### 10.9 The start-up film
+
+While DACOS starts, the panel shows its logo being drawn: the owner's flower of six looped petals (`crates/dacos-ui/ui/logo.svg`). As built on the Mac (2026-12-19):
+
+- **The picture:** the logo's own colours, stroke widths and opacities on a near-black ground (`#0D0D12`), scaled to 176 by 214 px with its hub at (120, 165). The hub and the six tip dots are always there; only the petals move.
+- **The loop** is the owner's web loader, timing for timing: a petal is drawn along its length in 260 ms with an ease-in-out curve, the next starts 52 ms after it ends, and as it starts the one before fades over 180 ms. After the sixth: its fade, a 200 ms rest, and round again (2,252 ms).
+- **The ending** is DACOS's own. When the host calls `Boot::finish`, the petal being drawn is finished (and at least one whole round of six has been shown), then the other five are drawn in 70 ms apart and the whole logo is held for 500 ms. So the film lasts as long as the start takes, and never less than 2.9 s. Home then shows through the logo over 320 ms (`Ui::appear_from`, `compositor::dissolve`).
+- **It does not use Slint,** because it has to run before the interface exists: the library is read and the interface built while it plays. `Boot::new` turns each petal once into a list of the pixels its stroke covers, each with its coverage and how far along the stroke the pen is when it first reaches that pixel (a round pen walked along the curve every half pixel). A frame is then: fill the ground, and for each petal on show mix in the pixels the pen has reached, in whole-number arithmetic. Nothing is drawn when nothing changed (the rest, the hold).
+- **On the player** `dacos run` opens the panel first and plays the film from a second thread while the main thread scans the card, builds the mixes and makes the interface; two flags tell the film "ready" or "give up". How the film and the scan share the one processor is not yet measured.
+- **To come:** playing it when the player is switched on (stage 5, when DACOS is what the player starts into), and a matching picture when it is switched off.
+
 ## 11. Input and button mapping
 
 A reviewer found the V1's touchscreen responsive but too small to enjoy, so **buttons are the primary mode and touch is an accelerator**. All input is reduced to a small vocabulary: up, down, select, back, home, play/pause, next, previous, volume ±.

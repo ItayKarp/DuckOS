@@ -16,6 +16,9 @@
 //! | S              | Save a screenshot (not a device button)    |
 //! | Esc            | Quit                                       |
 //!
+//! It starts as the player does, with the logo being drawn (`--no-boot` goes
+//! straight to the home screen).
+//!
 //! The mouse is the touchscreen.
 //!
 //! What it shows is real recommender output. With no arguments that is the
@@ -34,7 +37,7 @@ use dacos_daily::date::{DAY, format_day, parse_date};
 use dacos_daily::{Params, RefreshOptions, demo, local_day, refresh};
 use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
-use dacos_ui::{HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
+use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
 use dacos_ui_model::{App, Button, Catalog, FakePlayer, PressDetector};
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
@@ -67,6 +70,8 @@ struct Options {
     date: Option<u32>,
     /// Build the mixes again even if the saved ones are today's.
     rebuild: bool,
+    /// Go straight to the home screen, without the start-up film.
+    no_boot: bool,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -79,6 +84,7 @@ fn parse_args() -> Result<Options, String> {
         state: None,
         date: None,
         rebuild: false,
+        no_boot: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -120,9 +126,11 @@ fn parse_args() -> Result<Options, String> {
                     Some(parse_date(&value).ok_or(format!("not a date (YYYY-MM-DD): {value}"))?);
             }
             "--rebuild" => options.rebuild = true,
+            "--no-boot" => options.no_boot = true,
             "-h" | "--help" => {
                 println!("usage: dacos-sim [--library <library.tsv> [--events <events.log>]...]");
-                println!("                 [--date YYYY-MM-DD] [--rebuild] [--scale true|1|2|4]\n");
+                println!("                 [--date YYYY-MM-DD] [--rebuild] [--scale true|1|2|4]");
+                println!("                 [--no-boot]\n");
                 println!("  With no --library, an invented library and listener are shown.\n");
                 println!("  --library FILE  A library index made by dacos-sync (scan or");
                 println!("                  library-from-history).");
@@ -148,7 +156,8 @@ fn parse_args() -> Result<Options, String> {
                 println!(
                     "  --scale 1|2|4   Enlarged 2x, 4x or 8x on a Retina display (default 2)."
                 );
-                println!("                  Easier to use; looks blockier than the real panel.\n");
+                println!("                  Easier to use; looks blockier than the real panel.");
+                println!("  --no-boot       Skip the logo being drawn at the start.\n");
                 println!("  Up / Down       Previous / Next");
                 println!("  Enter or Space  Play (hold: back)");
                 println!("  = / -           Volume up / down");
@@ -297,6 +306,14 @@ fn save_screenshot(ui: &Ui, number: u32) -> std::io::Result<String> {
     Ok(name)
 }
 
+/// A frame as the window library wants it: one 0x00RRGGBB word a pixel.
+fn to_window(pixels: &mut [u32], frame: &[u16]) {
+    for (out, &pixel) in pixels.iter_mut().zip(frame) {
+        let [r, g, b] = rgb565_to_rgb888(pixel);
+        *out = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+    }
+}
+
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(load(&options)?, Box::new(FakePlayer::new()));
     let mut ui = Ui::new(app)?;
@@ -322,6 +339,15 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     window.set_target_fps(60);
 
+    // The start-up film comes first, as on the player. Everything is loaded
+    // by now, so it is told so at once and runs for as short as it ever does:
+    // every petal drawn once, then the whole logo.
+    let mut boot = (!options.no_boot).then(|| {
+        let mut film = Boot::new();
+        film.finish();
+        film
+    });
+
     let mut pixels = vec![0u32; WIDTH * HEIGHT];
     let mut dirty = true;
     // The window library shows nothing for the first frame or two after it
@@ -342,6 +368,24 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         last = now;
         if options.exit_after_ms.is_some_and(|limit| now_ms >= limit) {
             break;
+        }
+
+        // Until the film is over nothing else happens: no keys, no touch,
+        // and the interface's own clock stands still.
+        if let Some(film) = boot.as_mut() {
+            if film.advance(elapsed_ms) || warm_up > 0 {
+                warm_up = warm_up.saturating_sub(1);
+                to_window(&mut pixels, film.frame());
+                window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
+            } else {
+                window.update();
+            }
+            if film.is_done() {
+                // Home shows through the logo.
+                ui.appear_from(film.frame());
+                boot = None;
+            }
+            continue;
         }
 
         // Keys → button presses.
@@ -400,10 +444,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
         if dirty || warm_up > 0 {
             warm_up = warm_up.saturating_sub(1);
-            for (out, &pixel) in pixels.iter_mut().zip(ui.frame()) {
-                let [r, g, b] = rgb565_to_rgb888(pixel);
-                *out = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-            }
+            to_window(&mut pixels, ui.frame());
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             dirty = false;
         } else {

@@ -11,6 +11,7 @@
 //!
 //! One `Ui` per process: Slint's platform can be installed once.
 
+pub mod boot;
 mod compositor;
 
 mod fit;
@@ -26,7 +27,8 @@ use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferTyp
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
 
-pub use compositor::{ease_out_cubic, sheet, slide};
+pub use boot::Boot;
+pub use compositor::{dissolve, ease_out_cubic, sheet, slide};
 
 slint::include_modules!();
 
@@ -124,6 +126,9 @@ enum Motion {
     Rise,
     /// Now Playing drops away to the bottom, uncovering the list.
     Fall,
+    /// The screen shows through whatever the panel held before the
+    /// interface: the end of the start-up film.
+    Appear,
 }
 
 struct Transition {
@@ -363,6 +368,22 @@ impl Ui {
         self.transition.is_some() || self.view.window().has_active_animations()
     }
 
+    /// Starts the interface from `frame`, which is what the panel shows now
+    /// (the last frame of the start-up film, [`Boot::frame`]): the current
+    /// screen shows through it over the length of a transition.
+    ///
+    /// A frame of the wrong size is ignored, and the screen simply appears.
+    pub fn appear_from(&mut self, frame: &[u16]) {
+        if frame.len() != WIDTH * HEIGHT {
+            return;
+        }
+        self.transition = Some(Transition {
+            motion: Motion::Appear,
+            from: frame.to_vec(),
+            start_ms: self.clock_ms.get(),
+        });
+    }
+
     /// Sets the status bar's clock text and battery percentage.
     pub fn set_status(&mut self, clock: &str, battery_percent: u8) {
         self.view.set_clock(clock.into());
@@ -570,6 +591,7 @@ impl Ui {
                         progress,
                         fixed_rows,
                     ),
+                    Motion::Appear => dissolve(out, &t.from, to, progress),
                 }
                 true
             }

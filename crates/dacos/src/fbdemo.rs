@@ -17,11 +17,12 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, build, catalog, demo};
-use dacos_ui::Ui;
+use dacos_ui::{Boot, Ui};
 use dacos_ui_model::{App, Button, FakePlayer, Press, PressDetector};
 
 use crate::keys::{KeySource, button_for};
@@ -178,6 +179,43 @@ pub fn interface() -> Result<Ui, String> {
         .map_err(|e| format!("the interface did not start: {e:?}"))?;
     ui.set_status("9:07", 82);
     Ok(ui)
+}
+
+/// Plays the start-up film on `screen`: the logo, drawn petal by petal, for
+/// as long as the rest of DACOS takes to start.
+///
+/// It is made to run on a thread of its own while the library is read and
+/// the interface built. `ready` tells it that is done; it then finishes the
+/// film (the whole logo, held for a moment) and returns the last frame it
+/// showed, for the interface to appear through. `give_up` ends it at once,
+/// for a start that failed. `now_ms` is a steady clock and `wait` is called
+/// with the time left in each 33 ms period, as in [`tour`].
+pub fn boot(
+    screen: &mut dyn Screen,
+    ready: &AtomicBool,
+    give_up: &AtomicBool,
+    mut now_ms: impl FnMut() -> f64,
+    mut wait: impl FnMut(Duration),
+) -> Result<Vec<u16>, String> {
+    let mut film = Boot::new();
+    screen.present(film.frame())?;
+    let mut told = false;
+    let mut last = now_ms();
+    while !film.is_done() && !give_up.load(Ordering::Relaxed) {
+        let tick_start = now_ms();
+        if !told && ready.load(Ordering::Relaxed) {
+            film.finish();
+            told = true;
+        }
+        let step = (tick_start - last).round().max(0.0) as u32;
+        last = tick_start;
+        if film.advance(step.max(1)) {
+            screen.present(film.frame())?;
+        }
+        let used = Duration::from_secs_f64((now_ms() - tick_start).max(0.0) / 1000.0);
+        wait(FRAME.saturating_sub(used));
+    }
+    Ok(film.frame().to_vec())
 }
 
 /// Runs the tour for `seconds` of the clock `now_ms` reports, drawing to
@@ -586,6 +624,13 @@ mod panel {
         }
     }
 
+    // SAFETY: the pointer is to a mapping of the screen's memory that this
+    // value alone owns. Nothing about it belongs to the thread that made it,
+    // so the panel can be handed to another thread (the start-up film is
+    // drawn from one) as long as only one has it at a time, which `&mut`
+    // already sees to.
+    unsafe impl Send for Panel {}
+
     impl Screen for Panel {
         fn present(&mut self, frame: &[u16]) -> Result<(Duration, Duration), String> {
             if frame.len() != WIDTH * HEIGHT {
@@ -658,16 +703,35 @@ pub fn run_live(device: &std::path::Path, seconds: u32) -> Result<Report, String
     run_live_with(&mut ui, device, seconds)
 }
 
-/// The same for an interface built elsewhere (`dacos run`).
+/// The same for an interface built elsewhere.
 #[cfg(target_os = "linux")]
 pub fn run_live_with(
     ui: &mut Ui,
     device: &std::path::Path,
     seconds: u32,
 ) -> Result<Report, String> {
+    let mut screen = panel::Panel::open(device)?;
+    run_live_on(ui, &mut screen, device, seconds)
+}
+
+/// The panel, opened. When it is dropped the screen goes back to what it
+/// showed before.
+#[cfg(target_os = "linux")]
+pub fn open_panel(device: &std::path::Path) -> Result<panel::Panel, String> {
+    panel::Panel::open(device)
+}
+
+/// The same on a panel already open (`dacos run`, which has shown the
+/// start-up film on it).
+#[cfg(target_os = "linux")]
+pub fn run_live_on(
+    ui: &mut Ui,
+    screen: &mut dyn Screen,
+    device: &std::path::Path,
+    seconds: u32,
+) -> Result<Report, String> {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-    let mut screen = panel::Panel::open(device)?;
     let mut keys = crate::keys::Keys::open()?;
     println!("buttons: {}", keys.describe());
     // Without the touch panel it still runs, on the buttons alone.
@@ -684,7 +748,7 @@ pub fn run_live_with(
     let clock = Instant::now();
     live(
         ui,
-        &mut screen,
+        screen,
         &mut keys,
         touches.as_mut(),
         seconds,
@@ -767,6 +831,72 @@ mod tests {
         }
         assert_eq!(screen.last, ui.frame());
         assert!(report.to_text().contains("frames drawn"));
+    }
+
+    #[test]
+    fn the_film_runs_until_dacos_is_ready_and_ends_on_the_logo() {
+        use dacos_ui::boot::{BLOOM_MS, HOLD_MS, LOOP_MS, STEP_MS};
+
+        let mut screen = Counting {
+            frames: 0,
+            last: Vec::new(),
+        };
+        // A clock that moves only when the loop waits, 33 ms a tick. DACOS
+        // is ready three seconds in: in the second round, as the third petal
+        // is being drawn.
+        let clock = Cell::new(0.0f64);
+        let ready = AtomicBool::new(false);
+        let give_up = AtomicBool::new(false);
+        let last = boot(
+            &mut screen,
+            &ready,
+            &give_up,
+            || clock.get(),
+            |_| {
+                clock.set(clock.get() + 33.0);
+                if clock.get() >= 3000.0 {
+                    ready.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+        // That petal is finished, the rest are drawn in, the logo is held.
+        let end = (LOOP_MS + 3 * STEP_MS + BLOOM_MS + HOLD_MS) as f64;
+        assert!(
+            clock.get() >= end && clock.get() < end + 66.0,
+            "ended at {} ms, {end} expected",
+            clock.get()
+        );
+        assert_eq!(last, screen.last, "the last frame shown is handed on");
+        let mut whole = Boot::new();
+        whole.finish();
+        whole.advance(10_000);
+        assert_eq!(last, whole.frame(), "and it is the whole logo");
+        // It rests between petals and while the logo is held.
+        let ticks = (clock.get() / 33.0) as usize;
+        assert!(
+            screen.frames > 60 && screen.frames < ticks,
+            "{} frames in {ticks} ticks",
+            screen.frames
+        );
+
+        // A start that failed stops the film where it is.
+        let clock = Cell::new(0.0f64);
+        let give_up = AtomicBool::new(false);
+        boot(
+            &mut screen,
+            &AtomicBool::new(false),
+            &give_up,
+            || clock.get(),
+            |_| {
+                clock.set(clock.get() + 33.0);
+                if clock.get() >= 500.0 {
+                    give_up.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+        assert!(clock.get() < 600.0);
     }
 
     struct Script(Vec<(f64, u16, bool)>, std::rc::Rc<Cell<f64>>);

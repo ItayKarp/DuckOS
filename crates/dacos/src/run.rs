@@ -501,28 +501,74 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     use dacos_ui::Ui;
     use dacos_ui_model::App;
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     // Before any other thread exists: it changes the environment.
     if let Err(why) = dacos_ui::install_fonts() {
         println!("fonts    {why} (Hebrew titles will be blank)");
     }
-    let now = now_s();
-    let offset = utc_offset_s(now);
-    let Start {
-        index, today, log, ..
-    } = start(options, now, offset)?;
-    let shown = catalog(&index, Some(&today), now, offset);
-    let service = Service::spawn(
-        || AlsaOutput::open("hw:0", "hw:0,0").map(|o| Box::new(o) as Box<dyn Output>),
-        Volume::new(options.volume, options.ceiling),
-    );
-    let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
-    if let Some(log) = log {
-        player = player.logging_to(log, offset);
+
+    // The logo is drawn on the panel, from a thread of its own, while the
+    // library is read, the mixes built and the interface made here.
+    let mut screen = crate::fbdemo::open_panel(&options.device)?;
+    let ready = AtomicBool::new(false);
+    let give_up = AtomicBool::new(false);
+    let clock = Instant::now();
+    let (ui, film) = std::thread::scope(|scope| {
+        let film = scope.spawn(|| {
+            crate::fbdemo::boot(
+                &mut screen,
+                &ready,
+                &give_up,
+                || clock.elapsed().as_secs_f64() * 1000.0,
+                std::thread::sleep,
+            )
+        });
+        // However the start ends (well, with an error, or by panicking) the
+        // film is told, or the scope would wait for it for ever.
+        struct Tell<'a>(&'a AtomicBool, &'a AtomicBool);
+        impl Drop for Tell<'_> {
+            fn drop(&mut self) {
+                if !self.0.load(Ordering::Relaxed) {
+                    self.1.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        let tell = Tell(&ready, &give_up);
+        let ui = (|| {
+            let now = now_s();
+            let offset = utc_offset_s(now);
+            let Start {
+                index, today, log, ..
+            } = start(options, now, offset)?;
+            let shown = catalog(&index, Some(&today), now, offset);
+            let service = Service::spawn(
+                || AlsaOutput::open("hw:0", "hw:0,0").map(|o| Box::new(o) as Box<dyn Output>),
+                Volume::new(options.volume, options.ceiling),
+            );
+            let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
+            if let Some(log) = log {
+                player = player.logging_to(log, offset);
+            }
+            let mut ui = Ui::new(App::new(shown, Box::new(player)))
+                .map_err(|e| format!("the interface did not start: {e:?}"))?;
+            ui.set_status("", battery_percent().unwrap_or(0));
+            Ok::<Ui, String>(ui)
+        })();
+        if ui.is_ok() {
+            ready.store(true, Ordering::Relaxed);
+        }
+        drop(tell);
+        (ui, film.join())
+    });
+    let mut ui = ui?;
+    match film {
+        // Home shows through the logo.
+        Ok(Ok(last)) => ui.appear_from(&last),
+        Ok(Err(why)) => println!("boot     {why}"),
+        Err(_) => println!("boot     the film stopped early"),
     }
-    let mut ui = Ui::new(App::new(shown, Box::new(player)))
-        .map_err(|e| format!("the interface did not start: {e:?}"))?;
-    ui.set_status("", battery_percent().unwrap_or(0));
-    crate::fbdemo::run_live_with(&mut ui, &options.device, options.seconds)
+    crate::fbdemo::run_live_on(&mut ui, &mut screen, &options.device, options.seconds)
 }
 
 #[cfg(not(target_os = "linux"))]

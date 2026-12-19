@@ -125,6 +125,18 @@ fn mix(a: u16, b: u16, weight: u32) -> u16 {
     (mixed | mixed >> 16) as u16
 }
 
+/// Writes one frame of `to` showing through `from`, every pixel at once.
+///
+/// `progress` runs from 0.0 (all `from`) to 1.0 (all `to`). Both buffers and
+/// `out` are the same length.
+pub fn dissolve(out: &mut [u16], from: &[u16], to: &[u16], progress: f32) {
+    debug_assert!(out.len() == from.len() && out.len() == to.len());
+    let weight = ((progress.clamp(0.0, 1.0) * 32.0) + 0.5) as u32;
+    for ((out, &from), &to) in out.iter_mut().zip(from).zip(to) {
+        *out = mix(from, to, weight);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,6 +262,19 @@ mod tests {
         }
         // A quarter of the way from black to pure red (31): 7.
         assert_eq!(mix(0x0000, 0xF800, 8), 7 << 11);
+    }
+
+    #[test]
+    fn a_dissolve_starts_on_the_old_screen_and_ends_on_the_new_one() {
+        let (from, to) = buffers();
+        let mut out = vec![0u16; W * H];
+        dissolve(&mut out, &from, &to, 0.0);
+        assert_eq!(out, from);
+        dissolve(&mut out, &from, &to, 1.0);
+        assert_eq!(out, to);
+        // Half way from black to white is mid grey everywhere.
+        dissolve(&mut out, &[0x0000; W * H], &[0xFFFF; W * H], 0.5);
+        assert!(out.iter().all(|&p| p == 0x7BEF));
     }
 
     #[test]
