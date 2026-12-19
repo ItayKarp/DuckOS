@@ -40,8 +40,12 @@ pub trait Player {
     /// Replaces the queue and starts playing at `start`, which is the track
     /// the listener chose.
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom);
+    /// Pauses or carries on. At rest after the end of the queue, plays the
+    /// last track again.
     fn toggle(&mut self);
     fn next(&mut self);
+    /// Back to the start of the track, or to the one before. At rest after
+    /// the end of the queue, plays the last track again.
     fn previous(&mut self);
     fn seek_by(&mut self, seconds: i32);
     fn volume_by(&mut self, steps: i8);
@@ -83,6 +87,19 @@ impl FakePlayer {
 const RESTART_AFTER_MS: u32 = 3_000;
 const VOLUME_STEP: i16 = 1;
 
+impl FakePlayer {
+    /// At rest after the end of the queue.
+    fn ended(&self) -> bool {
+        let last = self.queue.get(self.index);
+        !self.playing && last.is_some_and(|&(_, length)| self.position_ms >= length)
+    }
+
+    fn play_again(&mut self) {
+        self.position_ms = 0;
+        self.playing = true;
+    }
+}
+
 impl Player for FakePlayer {
     fn state(&self) -> PlayerState {
         let current = self.queue.get(self.index);
@@ -109,7 +126,9 @@ impl Player for FakePlayer {
     }
 
     fn toggle(&mut self) {
-        if !self.queue.is_empty() {
+        if self.ended() {
+            self.play_again();
+        } else if !self.queue.is_empty() {
             self.playing = !self.playing;
         }
     }
@@ -126,7 +145,9 @@ impl Player for FakePlayer {
     }
 
     fn previous(&mut self) {
-        if self.position_ms > RESTART_AFTER_MS || self.index == 0 {
+        if self.ended() {
+            self.play_again();
+        } else if self.position_ms > RESTART_AFTER_MS || self.index == 0 {
             self.position_ms = 0;
         } else {
             self.index -= 1;
@@ -197,6 +218,20 @@ mod tests {
         assert_eq!((s.track, s.position_ms), (Some(3), 5_000));
         p.tick(1_000);
         assert_eq!(p.state().position_ms, 5_000);
+    }
+
+    #[test]
+    fn the_last_track_can_be_played_again() {
+        for again in [FakePlayer::toggle, FakePlayer::previous] {
+            let mut p = player();
+            p.tick(60_000);
+            again(&mut p);
+            let s = p.state();
+            assert!(s.playing);
+            assert_eq!((s.track, s.position_ms), (Some(3), 0));
+            p.tick(1_000);
+            assert_eq!(p.state().position_ms, 1_000);
+        }
     }
 
     #[test]

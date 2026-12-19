@@ -813,6 +813,25 @@ mod tests {
     }
 
     #[test]
+    fn an_album_of_one_song_can_be_played_again() {
+        let paths = HashMap::from([(10, wav("alone.wav", 2))]);
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let mut player = RealPlayer::new(service, paths);
+        player.play_queue(vec![(10, 2_000)], 0, PlayedFrom::Album);
+        for again in [RealPlayer::toggle, RealPlayer::previous] {
+            let rests = until(&mut player, "the end", |s| !s.playing);
+            assert_eq!((rests.track, rests.position_ms), (Some(10), 2_000));
+            again(&mut player);
+            let state = until(&mut player, "it to play again", |s| s.playing);
+            assert_eq!(state.track, Some(10));
+            assert!(state.position_ms < 2_000);
+        }
+    }
+
+    #[test]
     fn every_play_is_written_to_the_log() {
         use dacos_events::{Context, Kind};
 

@@ -30,6 +30,12 @@ const PASSED_OVER: u32 = 5;
 /// the end of the program is not to wait for them.
 const GRACE: Duration = Duration::from_secs(2);
 
+/// After a change of level the next one waits this many times as long as it
+/// took, while music plays. Setting the level is done by the thread that
+/// plays, so this leaves it nine tenths of its time for the music however
+/// slow the output is and however fast a held volume key asks.
+const LEVEL_REST: u32 = 9;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     /// Replace the queue and play from `start`.
@@ -37,9 +43,12 @@ pub enum Request {
         queue: Vec<PathBuf>,
         start: usize,
     },
-    /// Pause, or carry on.
+    /// Pause, or carry on. After the end of the queue: play the track it
+    /// rests on again.
     Toggle,
     Next,
+    /// Back to the start of the track, or to the one before it. After the
+    /// end of the queue: play the track it rests on again.
     Previous,
     /// This many steps louder (or, negative, quieter).
     Volume(i8),
@@ -198,6 +207,10 @@ struct Worker {
     shared: Arc<Mutex<Shared>>,
     quitting: Arc<AtomicBool>,
     volume: Volume,
+    /// The output has not been given the level yet.
+    level_due: bool,
+    /// When it may be, while music plays.
+    level_at: Instant,
     output: Option<Box<dyn Output>>,
     queue: Vec<PathBuf>,
     index: usize,
@@ -234,6 +247,8 @@ impl Worker {
             shared,
             quitting,
             volume,
+            level_due: false,
+            level_at: Instant::now(),
             output: None,
             queue: Vec::new(),
             index: 0,
@@ -326,6 +341,29 @@ impl Worker {
         self.heard_before_ms = heard;
     }
 
+    /// Plays the track the queue rests on again, after it has ended or
+    /// sound has stopped. A new playing: the last one has been reported.
+    fn play_again(&mut self) {
+        if !self.queue.is_empty() {
+            self.error = None;
+            self.go_to(self.index);
+        }
+    }
+
+    /// Gives the output the level, if it has not got it and may have it now.
+    fn set_level(&mut self) {
+        let playing = self.decoder.is_some() && !self.paused;
+        if !self.level_due || (playing && Instant::now() < self.level_at) {
+            return;
+        }
+        self.level_due = false;
+        if let Some(output) = self.output.as_mut() {
+            let asked = Instant::now();
+            let _ = output.set_attenuation(self.volume.attenuation());
+            self.level_at = Instant::now() + asked.elapsed() * LEVEL_REST;
+        }
+    }
+
     /// Goes on to the track after this one, if there is one.
     fn go_on(&mut self) {
         if self.index + 1 < self.queue.len() {
@@ -381,6 +419,7 @@ impl Worker {
                 }
             };
             let format = decoder.format();
+            self.level_due = false;
             let started = match self.output.as_mut() {
                 None => Err(self
                     .no_output
@@ -454,9 +493,11 @@ impl Worker {
                 }
             }
             Request::Toggle => {
-                if self.loaded() {
-                    self.paused = !self.paused;
+                if !self.loaded() {
+                    self.play_again();
+                    return true;
                 }
+                self.paused = !self.paused;
                 // One still to be opened has nothing to silence.
                 if self.decoder.is_some()
                     && let Some(output) = self.output.as_mut()
@@ -484,6 +525,8 @@ impl Worker {
                         self.close(End::Skipped);
                         self.go_to(self.index - 1);
                     }
+                } else {
+                    self.play_again();
                 }
             }
             Request::Volume(steps) => {
@@ -495,9 +538,7 @@ impl Worker {
                         self.volume.down()
                     };
                 }
-                if changed && let Some(output) = self.output.as_mut() {
-                    let _ = output.set_attenuation(self.volume.attenuation());
-                }
+                self.level_due |= changed;
             }
         }
         true
@@ -529,6 +570,7 @@ impl Worker {
             // With nothing to play, sleep until asked for something. A track
             // paused before it was opened waits for the pause to end.
             let idle = !self.loaded() || self.paused;
+            self.set_level();
             let request = if self.quitting.load(Ordering::Relaxed) {
                 Some(Request::Quit)
             } else if self.waiting.is_some() {

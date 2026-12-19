@@ -531,6 +531,116 @@ fn volume_steps_that_wait_are_taken_together_and_in_order() {
     assert!(status.loaded && !status.playing);
 }
 
+#[test]
+fn a_held_volume_key_leaves_the_playing_thread_its_time() {
+    /// Takes 1 ms over a block and 20 ms over a change of level.
+    struct SlowLevel(Arc<Mutex<Seen>>);
+    impl Output for SlowLevel {
+        fn start(&mut self, _rate: u32, _channels: u16, _wide: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(1));
+            self.0.lock().unwrap().samples += samples.len() as u64;
+            Ok(())
+        }
+        fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String> {
+            std::thread::sleep(Duration::from_millis(20));
+            self.0.lock().unwrap().levels.push(attenuation);
+            Ok(())
+        }
+        fn pause(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn resume(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn finish(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let its = seen.clone();
+    let service = Service::spawn(
+        move || Ok(Box::new(SlowLevel(its.clone())) as Box<dyn Output>),
+        Volume::new(10, 100),
+    );
+    service.send(Request::Play {
+        queue: vec![wav("held.wav", 600.0)],
+        start: 0,
+    });
+    wait(&service, "it to start", |s| s.position_ms > 0);
+    let before = seen.lock().unwrap().levels.len();
+    // A second of holding, a step every 25 ms.
+    for _ in 0..40 {
+        service.send(Request::Volume(1));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let during = seen.lock().unwrap().levels.len() - before;
+    assert!((2..=8).contains(&during), "{during} changes of forty");
+    // The scale shows every step at once, and the last one is always heard.
+    wait(&service, "the steps", |s| s.volume_step == 50);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        seen.lock().unwrap().levels.last(),
+        Some(&Volume::new(50, 100).attenuation())
+    );
+    // Paused, there is no music to hold up.
+    service.send(Request::Toggle);
+    wait(&service, "the pause", |s| !s.playing);
+    service.send(Request::Volume(-10));
+    wait(&service, "quieter", |s| s.volume_step == 40);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        seen.lock().unwrap().levels.last(),
+        Some(&Volume::new(40, 100).attenuation())
+    );
+}
+
+#[test]
+fn the_last_track_can_be_played_again_once_it_has_ended() {
+    // An album of one song, and the last of two.
+    let one = vec![wav("a1.wav", 0.3)];
+    let two = vec![wav("a2.wav", 0.2), wav("a3.wav", 0.3)];
+    for queue in [one, two] {
+        for again in [Request::Toggle, Request::Previous] {
+            let (service, seen) = service(0, Volume::new(10, 20));
+            let last = queue.len() - 1;
+            let mut played = Vec::new();
+            service.send(Request::Play {
+                queue: queue.clone(),
+                start: last,
+            });
+            for times in 1..=3 {
+                wait(&service, "the end", |s| {
+                    played.extend(service.take_played());
+                    played.len() == times && !s.loaded
+                });
+                service.send(again.clone());
+            }
+            wait(&service, "the last end", |s| {
+                played.extend(service.take_played());
+                played.len() == 4 && !s.loaded
+            });
+            assert!(
+                played
+                    .iter()
+                    .all(|p| p.index == last && p.played_ms == 300 && p.end == End::Finished),
+                "each is a whole playing of its own: {played:?}"
+            );
+            assert_eq!(seen.lock().unwrap().samples, 4 * 2_400);
+        }
+    }
+    // With nothing ever chosen there is nothing to play.
+    let (service, seen) = service(0, Volume::new(10, 20));
+    service.send(Request::Toggle);
+    service.send(Request::Previous);
+    service.send(Request::Volume(1));
+    let status = wait(&service, "the volume", |s| s.volume_step == 11);
+    assert!(!status.loaded && status.error.is_none());
+    assert_eq!(seen.lock().unwrap().starts, 0);
+}
+
 /// Takes `starting` to start a track, as Bluetooth headphones that do not
 /// answer do, and then plays like [`Slow`].
 struct SlowToStart(Slow, Duration);

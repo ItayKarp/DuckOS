@@ -24,6 +24,11 @@
 //! do not tell (or a BlueZ that does not answer) keep whatever volume they
 //! have, and the level is set by scaling the samples.
 //!
+//! A change of that volume is a call that BlueALSA and BlueZ pass on over
+//! the air, and it takes its time. While music plays it is made by a thread
+//! of its own ([`Dial`]), a few a second at most, so that a held volume key
+//! does not hold up the sound.
+//!
 //! BlueALSA reads the pipe at the speed the music plays, so a write that
 //! waits is what paces playing, as with the sound card.
 
@@ -292,15 +297,127 @@ impl Pcm {
     }
 }
 
-struct Line {
-    bus: Bus,
-    pcm: Pcm,
-    info: PcmInfo,
-    /// The headphones' own volume is set from here, and the sound sent
-    /// whole. Otherwise the sound is scaled.
-    sets_volume: bool,
+/// The headphones' own volume, set by a thread of its own.
+///
+/// **The one who plays must not wait for it.** A held volume key asks for
+/// forty steps a second, and each was a call answered before the next block
+/// of music was made: with the owner's AirPods (2026-12-19) the music broke
+/// up while the key was held and recovered when it was let go. Here only
+/// the newest level counts, and calls are [`SoundConfig::volume_every`]
+/// apart, so that BlueALSA, BlueZ and the radio are not kept busy with
+/// levels nobody will hear either.
+struct Dial {
+    shared: Arc<Dialled>,
+}
+
+#[derive(Default)]
+struct Dialled {
+    state: Mutex<DialState>,
+    /// Told when anything in the state has changed.
+    moved: Condvar,
+}
+
+#[derive(Default)]
+struct DialState {
+    wanted: Option<u8>,
     /// The volume last given to the headphones.
     set: Option<u8>,
+    /// The volume could not be set: the sound is to be scaled instead.
+    refused: bool,
+    stop: bool,
+}
+
+impl Dial {
+    fn start(bus: Bus, path: String, config: &SoundConfig) -> std::result::Result<Dial, String> {
+        let shared = Arc::new(Dialled::default());
+        let (its, call, every) = (shared.clone(), config.call, config.volume_every);
+        std::thread::Builder::new()
+            .name("bluetooth-volume".into())
+            .spawn(move || its.turn(bus, &path, call, every))
+            .map_err(|e| format!("no thread for the headphones' volume: {e}"))?;
+        Ok(Dial { shared })
+    }
+
+    /// Asks for a volume. The first one on a line is waited for: no sound
+    /// may go before the headphones are at the level asked for.
+    fn ask(&self, wanted: u8, wait: Duration) {
+        let mut state = self.shared.state.lock().unwrap();
+        state.wanted = Some(wanted);
+        self.shared.moved.notify_all();
+        if state.set.is_none() {
+            let settled = |s: &mut DialState| s.set.is_none() && !s.refused;
+            let (mut state, late) = self
+                .shared
+                .moved
+                .wait_timeout_while(state, wait, settled)
+                .unwrap();
+            state.refused |= late.timed_out();
+        }
+    }
+
+    fn refused(&self) -> bool {
+        self.shared.state.lock().unwrap().refused
+    }
+}
+
+impl Drop for Dial {
+    fn drop(&mut self) {
+        // Not waited for: it may be in the middle of a call that is not
+        // being answered, and ends by itself after it.
+        self.shared.state.lock().unwrap().stop = true;
+        self.shared.moved.notify_all();
+    }
+}
+
+impl Dialled {
+    /// The thread: gives the headphones the newest volume asked for, until
+    /// told to stop or refused.
+    fn turn(&self, mut bus: Bus, path: &str, call: Duration, every: Duration) {
+        loop {
+            let nothing_new =
+                |s: &mut DialState| !s.stop && (s.wanted.is_none() || s.wanted == s.set);
+            let state = self.state.lock().unwrap();
+            let state = self.moved.wait_while(state, nothing_new).unwrap();
+            let (false, Some(wanted)) = (state.stop, state.wanted) else {
+                return;
+            };
+            drop(state);
+            let both = u16::from(wanted) << 8 | u16::from(wanted);
+            let set = Message::call(BLUEALSA, path, PROPERTIES, "Set")
+                .arg(Value::Str(PCM.into()))
+                .arg(Value::Str("Volume".into()))
+                .arg(Value::Variant(Box::new(Value::U16(both))));
+            let answer = bus.call(set, call);
+            let mut state = self.state.lock().unwrap();
+            match answer {
+                Ok(_) => state.set = Some(wanted),
+                Err(why) => {
+                    // From here the sound is scaled, on top of whatever
+                    // volume the headphones were left at: quieter than
+                    // asked, never louder.
+                    eprintln!(
+                        "bluetooth sound: the headphones' volume could not be set ({why}); scaling the sound"
+                    );
+                    state.refused = true;
+                }
+            }
+            self.moved.notify_all();
+            if state.refused {
+                return;
+            }
+            let _ = self.moved.wait_timeout_while(state, every, |s| !s.stop);
+        }
+    }
+}
+
+struct Line {
+    /// Kept open as long as the line, where the dial does not have it.
+    _bus: Option<Bus>,
+    pcm: Pcm,
+    info: PcmInfo,
+    /// Sets the headphones' own volume, and the sound is sent whole.
+    /// Without it the sound is scaled.
+    dial: Option<Dial>,
     /// What is waiting to go down the pipe, shared with the thread that
     /// puts it there.
     feed: Arc<Feed>,
@@ -450,6 +567,9 @@ pub struct SoundConfig {
     /// How long BlueALSA may take over an answer on the bus. Short, because
     /// this is asked from the thread that plays.
     pub call: Duration,
+    /// The least time between two changes of the headphones' volume while a
+    /// volume key is held.
+    pub volume_every: Duration,
     /// How long BlueALSA may take to open the line. Long: before it
     /// answers it has the headphones start their side of the stream (on
     /// the player, 1.5 s was not enough for the owner's AirPods, and giving
@@ -471,6 +591,7 @@ impl Default for SoundConfig {
         SoundConfig {
             socket: PathBuf::from(crate::SYSTEM_BUS),
             call: Duration::from_millis(1500),
+            volume_every: Duration::from_millis(100),
             open: Duration::from_secs(10),
             patience: Duration::from_secs(3),
             drain: Duration::from_secs(3),
@@ -565,12 +686,17 @@ impl BluealsaOutput {
                 .spawn(move || self::feed(pipe, feed, bytes_a_second, frame, config))
                 .map_err(|e| format!("no thread to feed the line: {e}"))?
         };
+        let (dial, bus) = if sets_volume {
+            let dial = Dial::start(bus, info.path.clone(), &self.config)?;
+            (Some(dial), None)
+        } else {
+            (None, Some(bus))
+        };
         Ok(Line {
-            bus,
+            _bus: bus,
             pcm,
             info,
-            sets_volume,
-            set: None,
+            dial,
             feed,
             feeder: Some(feeder),
             // An eighth of a second, and a piece on top: little enough that
@@ -582,32 +708,26 @@ impl BluealsaOutput {
     /// Brings the line to the level asked for: the headphones' volume if
     /// it can be set, the scaling of the samples if not. Before any sound.
     fn level(&mut self) {
+        if let Some(line) = self.line.as_mut()
+            && let Some(dial) = &line.dial
+        {
+            dial.ask(
+                far_volume(volume::step(self.attenuation)),
+                self.config.call + Duration::from_millis(100),
+            );
+        }
+        self.scale();
+    }
+
+    /// Scales the samples where the headphones' volume is not set.
+    fn scale(&mut self) {
         let Some(line) = self.line.as_mut() else {
             return;
         };
-        if line.sets_volume {
-            let wanted = far_volume(volume::step(self.attenuation));
-            if line.set != Some(wanted) {
-                let both = u16::from(wanted) << 8 | u16::from(wanted);
-                let set = Message::call(BLUEALSA, &line.info.path, PROPERTIES, "Set")
-                    .arg(Value::Str(PCM.into()))
-                    .arg(Value::Str("Volume".into()))
-                    .arg(Value::Variant(Box::new(Value::U16(both))));
-                match line.bus.call(set, self.config.call) {
-                    Ok(_) => line.set = Some(wanted),
-                    Err(why) => {
-                        // From here the sound is scaled, on top of
-                        // whatever volume the headphones were left at:
-                        // quieter than asked, never louder.
-                        eprintln!(
-                            "bluetooth sound: the headphones' volume could not be set ({why}); scaling the sound"
-                        );
-                        line.sets_volume = false;
-                    }
-                }
-            }
+        if line.dial.as_ref().is_some_and(Dial::refused) {
+            line.dial = None;
         }
-        let gain = if line.sets_volume {
+        let gain = if line.dial.is_some() {
             1.0
         } else {
             volume::gain(self.attenuation)
@@ -757,6 +877,8 @@ impl Output for BluealsaOutput {
     }
 
     fn write(&mut self, samples: Samples<'_>) -> std::result::Result<(), String> {
+        // The headphones may have refused a level since the last block.
+        self.scale();
         let Some(converter) = self.converter.as_ref() else {
             return Err("no Bluetooth device is taking sound".into());
         };

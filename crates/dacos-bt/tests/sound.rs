@@ -42,6 +42,8 @@ struct Fake {
     volumes: Vec<u16>,
     /// Setting the volume is refused.
     refuses_volume: bool,
+    /// How long setting it takes.
+    slow_volume: Duration,
     /// This side's copies of what was handed over, kept open. On macOS a
     /// socket that its sender closes before the receiver has taken it out
     /// of the message arrives dead; Linux has no such trouble.
@@ -207,6 +209,8 @@ fn serve(mut stream: UnixStream, fake: Arc<Mutex<Fake>>) {
                     assert_eq!(call.path.as_deref(), Some(PCM_PATH));
                     assert_eq!(call.body[0].as_str(), Some("org.bluealsa.PCM1"));
                     assert_eq!(call.body[1].as_str(), Some("Volume"));
+                    let takes = fake.lock().unwrap().slow_volume;
+                    std::thread::sleep(takes);
                     let mut fake = fake.lock().unwrap();
                     match call.body[2].plain() {
                         Value::U16(volume) if !fake.refuses_volume => {
@@ -280,6 +284,7 @@ fn output_that(
     let config = SoundConfig {
         socket,
         call: Duration::from_millis(500),
+        volume_every: Duration::from_millis(20),
         open: Duration::from_secs(3),
         patience: Duration::from_millis(300),
         drain: Duration::from_millis(500),
@@ -422,12 +427,83 @@ fn headphones_that_tell_their_volume_have_it_set_and_get_the_sound_whole() {
     // The same level again says nothing; another one does; so does silence.
     output.set_attenuation(volume::attenuation(28)).unwrap();
     output.set_attenuation(volume::attenuation(100)).unwrap();
+    given(&fake, 0x7f7f);
     output.set_attenuation(volume::SILENT).unwrap();
+    given(&fake, 0);
     assert_eq!(fake.lock().unwrap().volumes, [0x2424, 0x7f7f, 0]);
 
     // The next track on the same line does not set it again.
     output.start(44_100, 2, false).unwrap();
     assert_eq!(fake.lock().unwrap().volumes.len(), 3);
+}
+
+/// Waits until the headphones have been given `volume`.
+fn given(fake: &Arc<Mutex<Fake>>, volume: u16) {
+    let start = Instant::now();
+    while fake.lock().unwrap().volumes.last() != Some(&volume) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{volume:#06x} never came: {:?}",
+            fake.lock().unwrap().volumes
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_held_volume_key_does_not_hold_up_the_music() {
+    // Headphones that take 100 ms over each change of volume, and a key that
+    // asks for a step with every block of music.
+    let mut fake = headphones(48_000);
+    fake.tells_volume = true;
+    fake.slow_volume = Duration::from_millis(100);
+    let (mut output, fake) = output(fake);
+    output.set_attenuation(volume::attenuation(20)).unwrap();
+    output.start(48_000, 2, false).unwrap();
+    assert_eq!(
+        fake.lock().unwrap().volumes.len(),
+        1,
+        "the first level is there before any sound"
+    );
+    let block = [1_000i16; 2 * 480];
+    let mut slowest = Duration::ZERO;
+    for step in 21..=80 {
+        let asked = Instant::now();
+        output.set_attenuation(volume::attenuation(step)).unwrap();
+        slowest = slowest.max(asked.elapsed());
+        output.write(Samples::S16(&block)).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        slowest < Duration::from_millis(50),
+        "the music waited {slowest:?} for a change of volume"
+    );
+    // The last level arrives, and most of those between are passed over.
+    given(&fake, 0x6666);
+    let volumes = fake.lock().unwrap().volumes.clone();
+    assert!((3..=15).contains(&volumes.len()), "{volumes:04x?}");
+    assert!(volumes.is_sorted(), "{volumes:04x?}");
+}
+
+#[test]
+fn a_volume_refused_in_the_middle_of_a_track_scales_the_sound_from_there() {
+    let mut fake = headphones(44_100);
+    fake.tells_volume = true;
+    let (mut output, fake) = output(fake);
+    output.set_attenuation(0).unwrap();
+    output.start(44_100, 2, false).unwrap();
+    output.write(Samples::S16(&[20_000; 200])).unwrap();
+    heard_at(&fake, 20_000, 200);
+    fake.lock().unwrap().refuses_volume = true;
+    output.set_attenuation(12).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    output.write(Samples::S16(&[20_000; 200])).unwrap();
+    let got = heard(&fake, 800);
+    assert!(
+        got[200..].iter().all(|s| (9_900..=20_000).contains(s)) && got[399] < 10_100,
+        "{:?}",
+        &got[200..]
+    );
 }
 
 #[test]
