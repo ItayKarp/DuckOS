@@ -14,9 +14,17 @@ pub enum Power {
     Unavailable,
     #[default]
     Off,
-    /// Asked to turn on; the daemons are starting.
+    /// Asked to turn on; the daemons are starting. It is shown as on: the
+    /// switch answers the finger, and goes back if the radio does not come.
     TurningOn,
     On,
+}
+
+impl Power {
+    /// On, or about to be: how the switch shows it.
+    pub fn is_on(self) -> bool {
+        matches!(self, Power::TurningOn | Power::On)
+    }
 }
 
 /// Where a device stands.
@@ -99,7 +107,9 @@ impl State {
 /// returns at once; what came of it shows in [`state`](Self::state) later.
 pub trait Bluetooth {
     fn state(&self) -> &State;
-    /// Turns the radio on (and starts looking for devices) or off.
+    /// Turns the radio on (and starts looking for devices) or off. The
+    /// state says [`Power::TurningOn`] or [`Power::Off`] from then on, and
+    /// goes back if it did not work.
     fn set_power(&mut self, on: bool);
     /// Connects to a device, pairing with it first if it is new. Whatever
     /// was connected before is let go: sound goes to one place.

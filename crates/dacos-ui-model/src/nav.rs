@@ -64,8 +64,6 @@ pub enum Tone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Switch {
     Off,
-    /// Asked to turn on, not on yet.
-    TurningOn,
     On,
 }
 
@@ -892,9 +890,9 @@ impl App {
             }
             Live::Bluetooth => {
                 let mut rows = vec![switch_row(state)];
-                if state.power == Power::On {
+                if state.power.is_on() {
                     rows.extend(device_rows(&state.devices, false));
-                    rows.push(if state.scanning {
+                    rows.push(if state.scanning || state.power == Power::TurningOn {
                         muted("Searching…")
                     } else {
                         let mut r = plain("Search Again", Action::Radio(Radio::Search));
@@ -930,7 +928,7 @@ impl App {
                 };
                 let standing = if now.is_none() {
                     "Forgotten"
-                } else if state.power != Power::On {
+                } else if !state.power.is_on() {
                     "Bluetooth is off"
                 } else {
                     match device.link {
@@ -1304,8 +1302,7 @@ fn switch_row(state: &bluetooth::State) -> Row {
             None
         }
         Power::Off => Some(Switch::Off),
-        Power::TurningOn => Some(Switch::TurningOn),
-        Power::On => Some(Switch::On),
+        Power::TurningOn | Power::On => Some(Switch::On),
     };
     r
 }
@@ -1317,8 +1314,7 @@ fn bluetooth_row(state: &bluetooth::State) -> Row {
     r.value = match state.power {
         Power::Unavailable => "Not available",
         Power::Off => "Off",
-        Power::TurningOn => "Turning on…",
-        Power::On => state.connected().map_or("On", |d| &d.name),
+        Power::TurningOn | Power::On => state.connected().map_or("On", |d| &d.name),
     }
     .to_string();
     r
@@ -1331,8 +1327,7 @@ fn wifi_row(state: &wifi::State) -> Row {
     r.value = match state.power {
         Power::Unavailable => "Not available",
         Power::Off => "Off",
-        Power::TurningOn => "Turning on…",
-        Power::On => state.connected().map_or("On", |n| &n.name),
+        Power::TurningOn | Power::On => state.connected().map_or("On", |n| &n.name),
     }
     .to_string();
     r
@@ -1362,8 +1357,7 @@ fn wifi_switch(state: Option<&wifi::State>) -> Row {
             None
         }
         Power::Off => Some(Switch::Off),
-        Power::TurningOn => Some(Switch::TurningOn),
-        Power::On => Some(Switch::On),
+        Power::TurningOn | Power::On => Some(Switch::On),
     };
     r
 }
@@ -1371,7 +1365,7 @@ fn wifi_switch(state: Option<&wifi::State>) -> Row {
 /// The switch, and while it is on the networks, the one that is joined first.
 fn wifi_rows(state: &wifi::State) -> Vec<Row> {
     let mut rows = vec![wifi_switch(Some(state))];
-    if state.power != Power::On {
+    if !state.power.is_on() {
         return rows;
     }
     let joined = |n: &&wifi::Network| n.link == wifi::Link::Connected;
@@ -1394,7 +1388,7 @@ fn wifi_rows(state: &wifi::State) -> Vec<Row> {
         .to_string();
         rows.push(r);
     }
-    rows.push(if state.scanning {
+    rows.push(if state.scanning || state.power == Power::TurningOn {
         muted("Searching…")
     } else {
         let mut r = plain("Search Again", Action::Net(Net::Search));
@@ -1988,7 +1982,7 @@ mod tests {
 
         // Select on the switch. The rows follow the radio by themselves.
         assert_eq!(app.handle(Command::Select), Effect::Changed);
-        assert_eq!(list(&app).rows[0].switch, Some(Switch::TurningOn));
+        assert_eq!(list(&app).rows[0].switch, Some(Switch::On), "at once");
         app.tick(FAKE_POWER_ON_MS);
         assert_eq!(list(&app).rows[0].switch, Some(Switch::On));
         assert_eq!(

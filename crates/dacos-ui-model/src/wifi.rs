@@ -70,7 +70,9 @@ pub const PASSWORD: std::ops::RangeInclusive<usize> = 8..=63;
 /// once; what came of it shows in [`state`](Self::state) later.
 pub trait Wifi {
     fn state(&self) -> &State;
-    /// Turns the radio on (and looks for networks) or off.
+    /// Turns the radio on (and looks for networks) or off. The state says
+    /// [`Power::TurningOn`] or [`Power::Off`] from then on, and goes back
+    /// if it did not work.
     fn set_power(&mut self, on: bool);
     /// Joins a network. With no password it is an open one, or one that is
     /// remembered with its own. A network that was joined is remembered.

@@ -48,6 +48,8 @@ struct Model {
     gone: bool,
     /// The daemon is there and takes calls, but answers none of them.
     silent: bool,
+    /// How many times it will still refuse to switch the radio.
+    refuses: u32,
 }
 
 fn headphones(address: &'static str, name: &'static str) -> Nearby {
@@ -154,6 +156,10 @@ fn answer(model: &mut Model, call: &Message) -> Option<Message> {
             let name = call.body[1].as_str().unwrap();
             let value = call.body[2].as_bool().unwrap();
             match (name, device) {
+                ("Powered", None) if model.refuses > 0 => {
+                    model.refuses -= 1;
+                    return Some(Message::error_reply(call, "org.bluez.Error.Busy", ""));
+                }
                 ("Powered", None) => {
                     model.powered = value;
                     if !value {
@@ -430,7 +436,79 @@ fn the_radio_comes_on_searches_for_a_while_and_lists_what_plays_sound() {
     radio.set_power(false);
     until(&mut radio, "off", |s| s.power == Power::Off);
     assert!(radio.state().devices.is_empty());
+    until(&mut radio, "BlueZ told", |_| !model.lock().unwrap().powered);
+}
+
+/// How often BlueZ was asked to switch the radio on or off.
+fn switched(model: &Arc<Mutex<Model>>) -> usize {
+    let is_power = |c: &&String| c.contains(" Powered ");
+    calls(model).iter().filter(is_power).count()
+}
+
+#[test]
+fn the_switch_answers_at_once_and_only_the_last_of_many_taps_counts() {
+    let model = Arc::new(Mutex::new(Model {
+        devices: neighbourhood(),
+        ..Model::default()
+    }));
+    let mut radio = radio(&model, config());
+    // BlueZ cannot answer while this is held, as when it is slow.
+    let busy = model.lock().unwrap();
+    radio.set_power(true);
+    assert_eq!(radio.state().power, Power::TurningOn);
+    // The first is under way by now; the others wait.
+    std::thread::sleep(Duration::from_millis(50));
+    for on in [false, true, false, true, false] {
+        radio.set_power(on);
+        assert_eq!(radio.state().power.is_on(), on);
+        radio.tick(16);
+        assert_eq!(radio.state().power.is_on(), on);
+    }
+    drop(busy);
+    // It never shows anything but what was asked for last.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(300) {
+        radio.tick(16);
+        assert_eq!(radio.state().power, Power::Off);
+        std::thread::sleep(Duration::from_millis(2));
+    }
     assert!(!model.lock().unwrap().powered);
+    assert_eq!(switched(&model), 2, "on, and off");
+}
+
+#[test]
+fn a_radio_that_refuses_is_asked_again_and_the_switch_goes_back_if_it_must() {
+    let model = Arc::new(Mutex::new(Model {
+        devices: neighbourhood(),
+        refuses: 2,
+        ..Model::default()
+    }));
+    let mut radio = radio(&model, config());
+    radio.set_power(true);
+    until(&mut radio, "on", |s| {
+        assert!(s.power.is_on());
+        s.power == Power::On
+    });
+    assert_eq!(switched(&model), 3);
+
+    // Off as well.
+    model.lock().unwrap().refuses = 2;
+    radio.set_power(false);
+    until(&mut radio, "off", |s| {
+        assert_eq!(s.power, Power::Off);
+        !model.lock().unwrap().powered
+    });
+
+    // For good: the switch goes back, and works again later.
+    model.lock().unwrap().refuses = u32::MAX;
+    radio.set_power(true);
+    assert!(radio.state().power.is_on());
+    until(&mut radio, "the switch going back", |s| {
+        s.power == Power::Off
+    });
+    model.lock().unwrap().refuses = 0;
+    radio.set_power(true);
+    until(&mut radio, "on at last", |s| s.power == Power::On);
 }
 
 #[test]

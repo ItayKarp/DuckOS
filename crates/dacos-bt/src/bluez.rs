@@ -242,13 +242,20 @@ enum Request {
 #[derive(Default)]
 struct Shared {
     state: State,
-    /// Counts the changes to `state`.
+    /// How many of the requests to switch the radio have come to something,
+    /// or to nothing. Until the last one has, the switch shows what was
+    /// asked for and not `state`.
+    settled: u64,
+    /// Counts the changes to the two.
     change: u64,
 }
 
 /// Bluetooth through the player's own BlueZ. See the module's description.
 pub struct BluezBluetooth {
     state: State,
+    /// The requests to switch the radio, and what the last one asked for.
+    asked: u64,
+    wanted: bool,
     seen_change: u64,
     shared: Arc<Mutex<Shared>>,
     requests: Sender<Request>,
@@ -287,7 +294,8 @@ impl BluezBluetooth {
             // What DACOS switched on, it switches off when it goes.
             found_on: first.powered,
             snapshot: first,
-            turning_on: None,
+            turning: None,
+            powers: 0,
             scan_until: None,
             attempts: HashMap::new(),
             failed: HashSet::new(),
@@ -307,6 +315,8 @@ impl BluezBluetooth {
             .map_err(Error::Io)?;
         Ok(BluezBluetooth {
             state,
+            asked: 0,
+            wanted: false,
             seen_change: 0,
             shared,
             requests,
@@ -318,6 +328,26 @@ impl BluezBluetooth {
         // If the thread has gone, the state already says "unavailable".
         let _ = self.requests.send(request);
     }
+
+    /// The radio as it was asked to be, while that is being seen to: the
+    /// switch answers the finger and not the radio. If it does not come to
+    /// that, the switch goes back when the thread has given up.
+    fn show_wanted(&mut self) {
+        let state = &mut self.state;
+        if state.power == Power::Unavailable {
+            return;
+        }
+        state.power = if self.wanted {
+            Power::TurningOn
+        } else {
+            Power::Off
+        };
+        state.scanning = false;
+        state.devices.clear();
+        for device in &mut state.known {
+            device.link = Link::Paired;
+        }
+    }
 }
 
 impl Bluetooth for BluezBluetooth {
@@ -326,6 +356,12 @@ impl Bluetooth for BluezBluetooth {
     }
 
     fn set_power(&mut self, on: bool) {
+        if self.state.power == Power::Unavailable {
+            return;
+        }
+        self.asked += 1;
+        self.wanted = on;
+        self.show_wanted();
         self.ask(Request::Power(on));
     }
 
@@ -347,10 +383,17 @@ impl Bluetooth for BluezBluetooth {
 
     /// Picks up what the thread has published since the last tick.
     fn tick(&mut self, _elapsed_ms: u32) {
-        let shared = self.shared.lock().unwrap();
-        if shared.change != self.seen_change {
-            self.seen_change = shared.change;
-            self.state = shared.state.clone();
+        let settled = match self.shared.try_lock() {
+            Ok(shared) if shared.change != self.seen_change => {
+                self.state = shared.state.clone();
+                self.seen_change = shared.change;
+                shared.settled == self.asked
+            }
+            // Nothing new, or it is being written: the next frame will do.
+            _ => return,
+        };
+        if !settled {
+            self.show_wanted();
         }
     }
 }
@@ -378,6 +421,22 @@ struct Attempt {
     deadline: Instant,
 }
 
+/// The radio on its way on or off.
+#[derive(Clone, Copy)]
+struct Turning {
+    on: bool,
+    /// Until when that is believed.
+    until: Instant,
+    /// BlueZ said no, this many times.
+    refused: u32,
+    /// And is to be asked again.
+    again: bool,
+}
+
+/// How many times BlueZ may refuse to switch the radio. It does that when it
+/// is still busy with the time before.
+const REFUSALS: u32 = 5;
+
 struct Worker {
     bus: Bus,
     config: Config,
@@ -385,8 +444,9 @@ struct Worker {
     /// The radio was already on when DACOS started.
     found_on: bool,
     snapshot: Snapshot,
-    /// Asked to turn on, and until when that is believed.
-    turning_on: Option<Instant>,
+    turning: Option<Turning>,
+    /// The requests to switch the radio that have been taken up.
+    powers: u64,
     /// When the search is to be stopped.
     scan_until: Option<Instant>,
     /// Devices being paired with or connected to, by path.
@@ -412,18 +472,29 @@ struct Worker {
 impl Worker {
     fn run(mut self, inbox: Receiver<Request>) {
         while !self.ended {
-            let busy = self.alive && (self.snapshot.powered || self.turning_on.is_some());
+            let busy = self.alive && (self.snapshot.powered || self.turning.is_some());
             let wait = if busy {
                 self.config.poll_on
             } else {
                 self.config.poll_off
             };
-            let mut next = match inbox.recv_timeout(wait) {
-                Ok(request) => Some(request),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => Some(Request::Stop),
+            let mut requests: Vec<Request> = match inbox.recv_timeout(wait) {
+                Ok(request) => vec![request],
+                Err(RecvTimeoutError::Timeout) => Vec::new(),
+                Err(RecvTimeoutError::Disconnected) => vec![Request::Stop],
             };
-            while let Some(request) = next {
+            requests.extend(inbox.try_iter());
+            // Of several taps on the switch only the last counts: the radio
+            // is not taken through all of them.
+            let is_power = |r: &Request| matches!(r, Request::Power(_));
+            let last = requests.iter().rposition(is_power);
+            for (at, request) in requests.into_iter().enumerate() {
+                if is_power(&request) {
+                    self.powers += 1;
+                    if Some(at) != last {
+                        continue;
+                    }
+                }
                 if matches!(request, Request::Stop) {
                     self.leave();
                     return;
@@ -433,7 +504,6 @@ impl Worker {
                 if self.alive {
                     self.handle(request);
                 }
-                next = inbox.try_recv().ok();
             }
             self.step();
         }
@@ -442,12 +512,13 @@ impl Worker {
 
     /// Puts the radio back as it was found.
     fn leave(&mut self) {
-        if !self.found_on && (self.snapshot.powered || self.turning_on.is_some()) {
+        if !self.found_on && (self.snapshot.powered || self.turning.is_some()) {
             if !self.alive {
                 // One short try, so that leaving does not take long.
                 self.config.call = self.config.call.min(Duration::from_secs(1));
             }
-            self.power_off();
+            self.rest();
+            let _ = self.set_power(false);
         }
         self.config.sound.store(false, Ordering::Relaxed);
     }
@@ -472,7 +543,7 @@ impl Worker {
         self.alive = false;
         self.attempts.clear();
         self.failed.clear();
-        self.turning_on = None;
+        self.turning = None;
         self.scan_until = None;
         self.publish();
     }
@@ -491,22 +562,28 @@ impl Worker {
 
     fn handle(&mut self, request: Request) {
         match request {
-            Request::Power(true) => {
-                self.say("asked to switch on");
-                if self.snapshot.powered {
+            Request::Power(on) => {
+                self.say(if on {
+                    "asked to switch on"
+                } else {
+                    "asked to switch off"
+                });
+                let on_its_way = self.turning.take().is_some();
+                if !on {
+                    self.rest();
+                }
+                if on && self.snapshot.powered && !on_its_way {
                     self.start_scan();
-                    return;
+                } else {
+                    self.turning = Some(Turning {
+                        on,
+                        until: Instant::now() + Duration::from_secs(10),
+                        refused: 0,
+                        again: false,
+                    });
+                    self.publish();
+                    self.turn();
                 }
-                self.turning_on = Some(Instant::now() + Duration::from_secs(10));
-                self.publish();
-                if let Err(why) = self.set(&self.config.adapter.clone(), ADAPTER, "Powered", true) {
-                    self.say(&format!("the radio would not turn on: {why}"));
-                    self.turning_on = None;
-                }
-            }
-            Request::Power(false) => {
-                self.say("asked to switch off");
-                self.power_off();
             }
             Request::Connect(address) => {
                 let Some(device) = self.device(&address).cloned() else {
@@ -622,16 +699,44 @@ impl Worker {
         }
     }
 
-    fn power_off(&mut self) {
+    /// Nothing under way any more, before the radio goes off.
+    fn rest(&mut self) {
         self.attempts.clear();
         self.failed.clear();
-        self.turning_on = None;
         self.stop_scan();
-        if let Err(why) = self.set(&self.config.adapter.clone(), ADAPTER, "Powered", false) {
-            self.say(&format!("the radio would not turn off: {why}"));
+    }
+
+    fn set_power(&mut self, on: bool) -> Result<()> {
+        self.set(&self.config.adapter.clone(), ADAPTER, "Powered", on)
+    }
+
+    /// Asks BlueZ to switch the radio. Whether it has done so is seen in
+    /// [`step`](Self::step).
+    fn turn(&mut self) {
+        let Some(mut turning) = self.turning else {
+            return;
+        };
+        turning.again = false;
+        let answer = self.set_power(turning.on);
+        if let Err(why) = &answer {
+            let on = if turning.on { "on" } else { "off" };
+            self.say(&format!("the radio did not turn {on}: {why}"));
         }
-        self.snapshot.powered = false;
-        self.snapshot.discovering = false;
+        self.turning = match answer {
+            Ok(()) if !turning.on => {
+                self.snapshot.powered = false;
+                self.snapshot.discovering = false;
+                None
+            }
+            // Slow to answer is not a no.
+            Ok(()) | Err(Error::Timeout) => Some(turning),
+            Err(Error::Remote { .. }) if turning.refused + 1 < REFUSALS => {
+                turning.refused += 1;
+                turning.again = true;
+                Some(turning)
+            }
+            Err(_) => None,
+        };
     }
 
     fn start_scan(&mut self) {
@@ -645,7 +750,10 @@ impl Worker {
             Message::call(BLUEZ, &adapter, ADAPTER, "StartDiscovery"),
             self.config.call,
         ) {
-            Ok(_) => self.scan_until = Some(Instant::now() + self.config.scan),
+            Ok(_) => {
+                self.scan_until = Some(Instant::now() + self.config.scan);
+                self.snapshot.discovering = true;
+            }
             // Already searching is as good.
             Err(Error::Remote { name, .. }) if name.ends_with(".InProgress") => {
                 self.scan_until = Some(Instant::now() + self.config.scan);
@@ -727,12 +835,17 @@ impl Worker {
             self.attempts.remove(&path);
             self.failed.insert(path);
         }
-        if let Some(until) = self.turning_on {
-            if self.snapshot.powered {
-                self.turning_on = None;
-                self.start_scan();
-            } else if until <= now {
-                self.turning_on = None;
+        if let Some(turning) = self.turning {
+            if self.snapshot.powered == turning.on {
+                self.turning = None;
+                if turning.on {
+                    self.start_scan();
+                }
+            } else if turning.until <= now {
+                self.say("the radio was not switched in time");
+                self.turning = None;
+            } else if turning.again {
+                self.turn();
             }
         }
         if self.scan_until.is_some_and(|until| until <= now) {
@@ -801,7 +914,7 @@ impl Worker {
             Power::Unavailable
         } else if self.snapshot.powered {
             Power::On
-        } else if self.turning_on.is_some() {
+        } else if self.turning.is_some_and(|t| t.on) {
             Power::TurningOn
         } else {
             Power::Off
@@ -870,8 +983,14 @@ impl Worker {
             known,
         };
         let mut shared = self.shared.lock().unwrap();
-        if shared.state != state || shared.change == 0 {
+        let settled = if self.turning.is_none() {
+            self.powers
+        } else {
+            shared.settled
+        };
+        if shared.state != state || shared.settled != settled || shared.change == 0 {
             shared.state = state;
+            shared.settled = settled;
             shared.change += 1;
         }
     }

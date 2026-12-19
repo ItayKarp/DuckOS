@@ -145,13 +145,20 @@ enum Request {
 #[derive(Default)]
 struct Shared {
     state: State,
-    /// Counts the changes to `state`.
+    /// How many of the requests to switch the radio have come to something,
+    /// or to nothing. Until the last one has, the switch shows what was
+    /// asked for and not `state`.
+    settled: u64,
+    /// Counts the changes to the two.
     change: u64,
 }
 
 /// Wi-Fi through the player's own `wpa_supplicant`.
 pub struct SupplicantWifi {
     state: State,
+    /// The requests to switch the radio, and what the last one asked for.
+    asked: u64,
+    wanted: bool,
     seen_change: u64,
     shared: Arc<Mutex<Shared>>,
     requests: Sender<Request>,
@@ -171,6 +178,7 @@ impl SupplicantWifi {
             radio: None,
             found_on: false,
             turning_on: None,
+            powers: 0,
             searching: None,
             heard: Vec::new(),
             order: Vec::new(),
@@ -189,6 +197,8 @@ impl SupplicantWifi {
             .spawn(move || worker.run(inbox))?;
         Ok(SupplicantWifi {
             state,
+            asked: 0,
+            wanted: false,
             seen_change: 0,
             shared,
             requests,
@@ -199,6 +209,20 @@ impl SupplicantWifi {
     fn ask(&self, request: Request) {
         let _ = self.requests.send(request);
     }
+
+    /// The radio as it was asked to be, while that is being seen to: the
+    /// switch answers the finger and not the radio. If it does not come to
+    /// that, the switch goes back when the thread has given up.
+    fn show_wanted(&mut self) {
+        self.state = State {
+            power: if self.wanted {
+                Power::TurningOn
+            } else {
+                Power::Off
+            },
+            ..State::default()
+        };
+    }
 }
 
 impl Wifi for SupplicantWifi {
@@ -207,6 +231,9 @@ impl Wifi for SupplicantWifi {
     }
 
     fn set_power(&mut self, on: bool) {
+        self.asked += 1;
+        self.wanted = on;
+        self.show_wanted();
         self.ask(Request::Power(on));
     }
 
@@ -228,11 +255,16 @@ impl Wifi for SupplicantWifi {
 
     fn tick(&mut self, _elapsed_ms: u32) {
         // Never waits: if the thread is writing, the next frame will do.
-        if let Ok(shared) = self.shared.try_lock()
-            && shared.change != self.seen_change
-        {
-            self.state = shared.state.clone();
-            self.seen_change = shared.change;
+        let settled = match self.shared.try_lock() {
+            Ok(shared) if shared.change != self.seen_change => {
+                self.state = shared.state.clone();
+                self.seen_change = shared.change;
+                shared.settled == self.asked
+            }
+            _ => return,
+        };
+        if !settled {
+            self.show_wanted();
         }
     }
 }
@@ -276,7 +308,9 @@ struct Worker {
     /// There while the radio is on.
     radio: Option<Radio>,
     found_on: bool,
-    turning_on: Option<Instant>,
+    turning_on: Option<TurningOn>,
+    /// The requests to switch the radio that have been taken up.
+    powers: u64,
     /// When the search under way began.
     searching: Option<Instant>,
     heard: Vec<Heard>,
@@ -292,16 +326,52 @@ struct Worker {
 
 /// How long to wait for the end of a search to be told of.
 const SEARCH: Duration = Duration::from_secs(12);
-/// How long `wpa_supplicant` may take to start.
-const START: Duration = Duration::from_secs(8);
+/// How long `wpa_supplicant` may take to start, and how many times that is
+/// tried before the radio counts as not to be switched on.
+const START: Duration = Duration::from_secs(5);
+const STARTS: u32 = 3;
+/// How long it may take to go.
+const GO: Duration = Duration::from_secs(2);
+/// How often it is looked for while the radio is on its way on.
+const SOON: Duration = Duration::from_millis(100);
+
+/// The radio on its way on.
+struct TurningOn {
+    /// The last time `wpa_supplicant` was started, whether that failed at
+    /// once, and the how manieth time it was.
+    started: Instant,
+    failed: bool,
+    starts: u32,
+}
 
 impl Worker {
     fn run(mut self, inbox: Receiver<Request>) {
-        loop {
-            match inbox.recv_timeout(self.config.poll) {
-                Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                Ok(request) => self.obey(request),
-                Err(RecvTimeoutError::Timeout) => {}
+        'all: loop {
+            let wait = match self.turning_on {
+                Some(_) => self.config.poll.min(SOON),
+                None => self.config.poll,
+            };
+            let mut requests = match inbox.recv_timeout(wait) {
+                Ok(request) => vec![request],
+                Err(RecvTimeoutError::Timeout) => Vec::new(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            requests.extend(inbox.try_iter());
+            // Of several taps on the switch only the last counts: the radio
+            // is not taken through all of them.
+            let is_power = |r: &Request| matches!(r, Request::Power(_));
+            let last = requests.iter().rposition(is_power);
+            for (at, request) in requests.into_iter().enumerate() {
+                if matches!(request, Request::Stop) {
+                    break 'all;
+                }
+                if is_power(&request) {
+                    self.powers += 1;
+                    if Some(at) != last {
+                        continue;
+                    }
+                }
+                self.obey(request);
             }
             self.look();
         }
@@ -351,18 +421,16 @@ impl Worker {
         match request {
             Request::Power(true) => {
                 if self.radio.is_none() && self.turning_on.is_none() {
-                    self.turning_on = Some(Instant::now());
-                    self.publish();
-                    if let Err(why) = self.system.turn_on() {
-                        println!("  Wi-Fi did not come on: {why}");
-                        self.turning_on = None;
-                    }
+                    self.turn_on(1);
                 }
             }
             Request::Power(false) => {
                 self.gone();
-                if let Err(why) = self.system.turn_off() {
-                    println!("  Wi-Fi did not go off: {why}");
+                // Until it has really gone: one that is on its way out still
+                // answers, and would be taken for a radio that is on, or
+                // keep the next one from starting.
+                if !(self.turn_off() || self.turn_off()) {
+                    println!("  Wi-Fi: wpa_supplicant did not go");
                 }
             }
             Request::Search => self.search(),
@@ -408,6 +476,47 @@ impl Worker {
             }
             Request::Stop => {}
         }
+    }
+
+    fn turn_on(&mut self, starts: u32) {
+        let begun = Instant::now();
+        let outcome = self.system.turn_on();
+        println!(
+            "  Wi-Fi: start {starts} of wpa_supplicant took {} ms{}",
+            begun.elapsed().as_millis(),
+            match &outcome {
+                Ok(()) => String::new(),
+                Err(why) => format!(" and failed: {why}"),
+            }
+        );
+        self.turning_on = Some(TurningOn {
+            started: Instant::now(),
+            failed: outcome.is_err(),
+            starts,
+        });
+    }
+
+    /// Whether the radio went off.
+    fn turn_off(&mut self) -> bool {
+        let begun = Instant::now();
+        if let Err(why) = self.system.turn_off() {
+            println!("  Wi-Fi did not go off: {why}");
+        }
+        while self.answers() {
+            if begun.elapsed() > GO {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("  Wi-Fi: off after {} ms", begun.elapsed().as_millis());
+        true
+    }
+
+    /// There is a `wpa_supplicant` at the other end.
+    fn answers(&self) -> bool {
+        Control::connect(&self.config.control, &self.config.folder)
+            .and_then(|control| control.ask("PING"))
+            .is_ok()
     }
 
     /// The radio is off, or `wpa_supplicant` has stopped answering.
@@ -481,9 +590,21 @@ impl Worker {
     fn look(&mut self) {
         if self.radio.is_none() {
             self.connect();
-            if self.turning_on.is_some_and(|since| since.elapsed() > START) {
-                println!("  Wi-Fi: wpa_supplicant did not start");
-                self.turning_on = None;
+            let in_vain = |t: &TurningOn| t.failed || t.started.elapsed() > START;
+            if let Some(starts) = self
+                .turning_on
+                .as_ref()
+                .filter(|t| in_vain(t))
+                .map(|t| t.starts)
+            {
+                // From a clean start, or cleanly off.
+                self.turn_off();
+                if starts < STARTS {
+                    self.turn_on(starts + 1);
+                } else {
+                    println!("  Wi-Fi: the radio did not come on");
+                    self.turning_on = None;
+                }
             }
         }
         if self.radio.is_some() && self.follow().is_err() {
@@ -618,11 +739,17 @@ impl Worker {
         } else if self.turning_on.is_some() {
             state.power = Power::TurningOn;
         }
-        if let Ok(mut shared) = self.shared.lock()
-            && shared.state != state
-        {
-            shared.state = state;
-            shared.change += 1;
+        if let Ok(mut shared) = self.shared.lock() {
+            let settled = if self.turning_on.is_none() {
+                self.powers
+            } else {
+                shared.settled
+            };
+            if shared.state != state || shared.settled != settled {
+                shared.state = state;
+                shared.settled = settled;
+                shared.change += 1;
+            }
         }
     }
 

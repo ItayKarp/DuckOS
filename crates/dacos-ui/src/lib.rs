@@ -2104,7 +2104,7 @@ impl Ui {
         self.view
             .set_bt_status(match (state.power, state.connected()) {
                 (Power::On, Some(_)) => 2,
-                (Power::On, None) => 1,
+                (Power::TurningOn | Power::On, None) => 1,
                 _ => 0,
             });
 
@@ -2239,8 +2239,7 @@ fn toggle_code(switch: Option<Switch>) -> i32 {
     match switch {
         None => 0,
         Some(Switch::Off) => 1,
-        Some(Switch::TurningOn) => 2,
-        Some(Switch::On) => 3,
+        Some(Switch::On) => 2,
     }
 }
 

@@ -139,20 +139,40 @@ struct Around {
     socket: PathBuf,
     air: Arc<Mutex<Air>>,
     running: Arc<AtomicBool>,
+    trouble: Arc<Mutex<Trouble>>,
+}
+
+/// What goes wrong around it.
+#[derive(Default)]
+struct Trouble {
+    /// How many times it will still not start.
+    failing: u32,
+    /// How long switching on takes, and how long the stand-in goes on
+    /// answering after it was told to go.
+    slow: Duration,
+    lingers: Duration,
 }
 
 impl Around {
-    fn serve(&self) {
+    fn serve(&mut self) {
         let socket = UnixDatagram::bind(&self.socket).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_millis(5)))
             .unwrap();
-        let (air, running) = (self.air.clone(), self.running.clone());
+        let running = Arc::new(AtomicBool::new(true));
+        self.running = running.clone();
+        let (air, trouble) = (self.air.clone(), self.trouble.clone());
         let path = self.socket.clone();
-        running.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
             let mut asked = [0; 4096];
-            while running.load(Ordering::Relaxed) {
+            let mut told_to_go = None;
+            loop {
+                if !running.load(Ordering::Relaxed) {
+                    let since = *told_to_go.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= trouble.lock().unwrap().lingers {
+                        break;
+                    }
+                }
                 let Ok((length, from)) = socket.recv_from(&mut asked) else {
                     continue;
                 };
@@ -179,6 +199,18 @@ impl Around {
 impl System for Around {
     fn turn_on(&mut self) -> std::io::Result<()> {
         self.air.lock().unwrap().log.push("on".into());
+        let slow = self.trouble.lock().unwrap().slow;
+        std::thread::sleep(slow);
+        let mut trouble = self.trouble.lock().unwrap();
+        if trouble.failing > 0 {
+            trouble.failing -= 1;
+            return Err(std::io::Error::other("it did not start"));
+        }
+        drop(trouble);
+        // As the real one, which does not start beside another.
+        if self.socket.exists() {
+            return Err(std::io::Error::other("one is there already"));
+        }
         self.serve();
         Ok(())
     }
@@ -240,6 +272,7 @@ fn set_up(name: &str) -> (Config, Around, Arc<AtomicU32>) {
         socket,
         air: Arc::default(),
         running: Arc::default(),
+        trouble: Arc::default(),
     };
     (config, around, joined)
 }
@@ -333,7 +366,7 @@ fn a_network_is_joined_remembered_left_and_forgotten() {
 
 #[test]
 fn wifi_that_is_on_is_found_on_and_left_on() {
-    let (config, around, joined) = set_up("wifi-on");
+    let (config, mut around, joined) = set_up("wifi-on");
     let air = around.air.clone();
     {
         // The stock player has joined the network before.
@@ -364,7 +397,10 @@ fn wifi_that_is_on_is_found_on_and_left_on() {
     // Off and on again: the address is still there and leads nowhere, so a
     // new one is asked for before the network counts as joined.
     wifi.set_power(false);
-    until(&mut wifi, "the radio going off", |s| s.power == Power::Off);
+    until(&mut wifi, "the radio going off", |s| {
+        assert_eq!(s.power, Power::Off);
+        switched(&air) == ["off"]
+    });
     wifi.set_power(true);
     until(&mut wifi, "the radio coming on", |s| s.power == Power::On);
     air.lock().unwrap().on = Some(4);
@@ -390,4 +426,76 @@ fn leave_nothing(socket: &Path) {
         .count();
     // The other test may be running, with its two.
     assert!(left <= 2, "{left} sockets left behind");
+}
+
+/// What the radio was told, in order.
+fn switched(air: &Mutex<Air>) -> Vec<String> {
+    let log = &air.lock().unwrap().log;
+    let is_power = |l: &&String| matches!(l.as_str(), "on" | "off");
+    log.iter().filter(is_power).cloned().collect()
+}
+
+#[test]
+fn the_switch_answers_at_once_and_only_the_last_of_many_taps_counts() {
+    let (config, around, _) = set_up("wifi-taps");
+    let (air, trouble) = (around.air.clone(), around.trouble.clone());
+    trouble.lock().unwrap().slow = Duration::from_millis(80);
+    trouble.lock().unwrap().lingers = Duration::from_millis(80);
+    let mut wifi = SupplicantWifi::start(config, Box::new(around)).unwrap();
+    wifi.set_power(true);
+    assert_eq!(wifi.state().power, Power::TurningOn);
+    until(&mut wifi, "the start", |_| !switched(&air).is_empty());
+    for on in [false, true, false, true, false] {
+        wifi.set_power(on);
+        assert_eq!(wifi.state().power.is_on(), on);
+        wifi.tick(16);
+        assert_eq!(wifi.state().power.is_on(), on);
+    }
+    // It never shows anything but what was asked for last, though the one
+    // that was told to go answers for a while.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        wifi.tick(16);
+        assert_eq!(wifi.state().power, Power::Off);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(switched(&air), ["on", "off"]);
+
+    // Off and on again, faster than the old one goes.
+    wifi.set_power(true);
+    until(&mut wifi, "on", |s| s.networks.len() == 3);
+    wifi.set_power(false);
+    until(&mut wifi, "off under way", |_| switched(&air).len() == 4);
+    wifi.set_power(true);
+    until(&mut wifi, "on again", |s| {
+        assert!(s.power.is_on());
+        s.networks.len() == 3
+    });
+    assert_eq!(switched(&air), ["on", "off", "on", "off", "on"]);
+}
+
+#[test]
+fn a_radio_that_does_not_start_is_tried_again_and_the_switch_goes_back_if_it_must() {
+    let (config, around, _) = set_up("wifi-trouble");
+    let trouble = around.trouble.clone();
+    trouble.lock().unwrap().failing = 2;
+    let mut wifi = SupplicantWifi::start(config, Box::new(around)).unwrap();
+    wifi.set_power(true);
+    until(&mut wifi, "on, the third time", |s| {
+        assert!(s.power.is_on());
+        s.power == Power::On
+    });
+    wifi.set_power(false);
+
+    // For good: the switch goes back, and works again later.
+    trouble.lock().unwrap().failing = u32::MAX;
+    std::thread::sleep(Duration::from_millis(100));
+    wifi.set_power(true);
+    assert!(wifi.state().power.is_on());
+    until(&mut wifi, "the switch going back", |s| {
+        s.power == Power::Off
+    });
+    trouble.lock().unwrap().failing = 0;
+    wifi.set_power(true);
+    until(&mut wifi, "on at last", |s| s.power == Power::On);
 }

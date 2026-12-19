@@ -30,7 +30,7 @@ export struct RowData {
     // 0 plain, 1 something to do, 2 something that cannot be undone,
     // 3 the second line is good news, 4 it is bad news, 5 nothing to choose.
     tone: int,
-    // 0 not a switch, 1 off, 2 turning on, 3 on.
+    // 0 not a switch, 1 off, 2 on.
     toggle: int,
     // How much of the row's right end the value or the switch takes, so
     // that the title stops short of it.
@@ -634,7 +634,7 @@ component ListRow inherits Rectangle {
         width: Theme.switch-w;
         height: 24px;
         border-radius: 12px;
-        background: root.focused ? (data.toggle == 1 ? Theme.on-accent.with-alpha(0.3) : Theme.on-accent) : data.toggle == 3 ? Theme.accent : data.toggle == 2 ? Theme.accent.with-alpha(0.45) : #48484a;
+        background: root.focused ? (data.toggle == 1 ? Theme.on-accent.with-alpha(0.3) : Theme.on-accent) : data.toggle == 2 ? Theme.accent : #48484a;
         Rectangle {
             x: data.toggle == 1 ? 2px : parent.width - self.width - 2px;
             y: 2px;
@@ -1277,7 +1277,7 @@ component LevelBar inherits Rectangle {
 // icons, and two bars under them. It is a page of rows like any other: its
 // five rows are the buttons and the brightness bar.
 component ControlsScreen inherits Rectangle {
-    // 0 unavailable, 1 off, 2 turning on, 3 on.
+    // 0 unavailable, 1 off, 2 on.
     in property <int> power;
     in property <int> wifi;
     in property <bool> playing;
@@ -1303,9 +1303,7 @@ component ControlsScreen inherits Rectangle {
     Bubble {
         x: Theme.card-x + Theme.bubble-in;
         y: Theme.quick-y + Theme.bubble-in;
-        // On its way on, it is half lit.
-        on: root.power >= 2;
-        fill: root.power == 2 ? Theme.accent.darker(0.6) : Theme.accent;
+        on: root.power == 2;
         focused: root.focus-index == 0;
         clicked => {
             root.row-tapped(0);
@@ -1315,7 +1313,7 @@ component ControlsScreen inherits Rectangle {
             y: (parent.height - self.height) / 2;
             width: 13px;
             height: 21px;
-            ink: root.power >= 2 ? Theme.on-accent : root.power == 1 ? Theme.label : Theme.label-3;
+            ink: root.power == 2 ? Theme.on-accent : root.power == 1 ? Theme.label : Theme.label-3;
         }
     }
 
@@ -1347,8 +1345,7 @@ component ControlsScreen inherits Rectangle {
     Bubble {
         x: Theme.card-x + Theme.bubble-in;
         y: Theme.quick-y + Theme.bubble-in + Theme.bubble-step;
-        on: root.wifi >= 2;
-        fill: root.wifi == 2 ? Theme.accent.darker(0.6) : Theme.accent;
+        on: root.wifi == 2;
         focused: root.focus-index == 2;
         clicked => {
             root.row-tapped(2);
@@ -1356,7 +1353,7 @@ component ControlsScreen inherits Rectangle {
         WifiIcon {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            ink: root.wifi >= 2 ? Theme.on-accent : root.wifi == 1 ? Theme.label : Theme.label-3;
+            ink: root.wifi == 2 ? Theme.on-accent : root.wifi == 1 ? Theme.label : Theme.label-3;
         }
     }
 
