@@ -100,9 +100,9 @@ Nothing is released until the pull request is merged, so a release is always the
 
 ### When
 
-**When the owner has tried a build on the player and says it is good, it is released.** So every release is something that was approved on the real thing, and the number moves at the end of every round of work. Whoever works on DACOS offers the release then, and merges only on the owner's yes.
+**When the owner merges the pull request themselves, and not before.** It stays open for as long as they like and collects every change pushed meanwhile. Whoever works on DACOS does not merge it and does not suggest it, however well a test on the player went. (The owner, 2026-12-19: "releases just wait until i manually merge them". Until then the rule was to offer a release after every approved build, which made too many.)
 
-Changes the owner would not notice wait for the next one.
+The number does not count the changes. It is worked out from the last release by the largest change since: only fixes after 0.2.0 make 0.2.1, one or twenty of them; a feature among them makes 0.3.0, and ten features make 0.3.0 too. What goes up with every commit is the build's own number (`0.2.0+23`).
 
 ### The download
 

@@ -61,7 +61,7 @@ type(scope): What changed, as a sentence
 
 Every push to `main` brings one open pull request up to date, "chore(main): release X.Y.Z". **Merging it is the release:** the version is tagged and the notes are published. Until then changes collect in it, and a number goes up once for all of them. GitHub then builds DACOS for the player and adds it to the release as a download.
 
-A release is made when the owner has tried a build on the player and says it is good. Between releases every build still has a number of its own: `0.2.0+23` is 23 commits after 0.2.0 (`dacos version`).
+A release waits until the owner merges it themselves, whenever they think there is enough in it. Between releases every build still has a number of its own: `0.2.0+23` is 23 commits after 0.2.0 (`dacos version`).
 
 The first number is a milestone, with a checklist. No commit raises it: the owner says so, and a commit's body ends with `Release-As: 1.0.0`.
 
