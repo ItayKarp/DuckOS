@@ -5,10 +5,11 @@ use std::path::Path;
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
 use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
 use symphonia::core::errors::Error;
-use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 
 use crate::engine::Samples;
 use crate::file::MusicFile;
@@ -103,6 +104,37 @@ impl Decoder {
 
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Goes to `position_ms`, as near as the file lets it without reading
+    /// all of it, and says where that is. After an error the file may be
+    /// anywhere: open it again.
+    pub fn seek(&mut self, position_ms: u32) -> Result<u32, String> {
+        let time = Time::new(
+            u64::from(position_ms / 1000),
+            f64::from(position_ms % 1000) / 1000.0,
+        );
+        let to = SeekTo::Time {
+            time,
+            track_id: Some(self.track),
+        };
+        // Exact, an MP3 would be read from its start up to there.
+        let there = self
+            .reader
+            .seek(SeekMode::Coarse, to)
+            .map_err(|e| format!("seeking: {e}"))?;
+        self.decoder.reset();
+        self.primed = false;
+        self.done = false;
+        let params = self.reader.tracks().iter().find(|t| t.id == self.track);
+        let unit = params.and_then(|t| t.codec_params.time_base);
+        Ok(unit.map_or_else(
+            || (there.actual_ts * 1000 / u64::from(self.format.rate.max(1))) as u32,
+            |unit| {
+                let time = unit.calc_time(there.actual_ts);
+                (time.seconds * 1000) as u32 + (time.frac * 1000.0) as u32
+            },
+        ))
     }
 
     /// Decodes the next packet into the buffers. Returns false at the end.

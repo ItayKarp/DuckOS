@@ -39,6 +39,10 @@ pub trait Player {
     fn queued(&self, _index: usize) -> Option<TrackId> {
         None
     }
+    /// Where the queue was started from.
+    fn playing_from(&self) -> PlayedFrom {
+        PlayedFrom::default()
+    }
     /// Replaces the queue and starts playing at `start`, which is the track
     /// the listener chose.
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom);

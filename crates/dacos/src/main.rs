@@ -16,9 +16,11 @@ mod fbdemo;
 mod fonttest;
 mod keys;
 mod kinds;
+mod last;
 mod light;
 mod play;
 mod playlog;
+mod power;
 mod run;
 mod selftest;
 mod touch;
@@ -227,9 +229,11 @@ fn main() -> ExitCode {
         Some("run") => {
             let usage = || {
                 eprintln!(
-                    "usage: dacos run --music <folder> [--data <folder>] [--library <index file>] [--seconds <n>] [--volume <0-100>] [--max-volume <0-100>]\n\
+                    "usage: dacos run --music <folder> [--data <folder>] [--library <index file>] [--seconds <n>] [--volume <0-100>] [--max-volume <0-100>] [--alone]\n\
                      \n  --data <folder>   where the index, the listening log and the day's mixes are kept\n\
-                     \x20                  (default: .dacos in the music folder)"
+                     \x20                  (default: .dacos in the music folder)\n\
+                     \x20 --volume          the level to begin at (default: the last one, at most 40)\n\
+                     \x20 --alone           until the player is turned off, with no stock player behind it"
                 );
                 ExitCode::from(64)
             };
@@ -238,15 +242,21 @@ fn main() -> ExitCode {
                 music: std::path::PathBuf::new(),
                 data: None,
                 library: None,
-                volume: play::DEFAULT_VOLUME,
+                volume: None,
                 // The whole scale, unless a limit is asked for.
                 ceiling: dacos_audio::volume::MAX_STEP,
-                seconds: 300,
+                seconds: Some(300),
+                alone: false,
                 device: "/dev/fb0".into(),
             };
             let args = std::env::args().skip(2).collect::<Vec<_>>();
             let mut rest = args.iter();
             while let Some(flag) = rest.next() {
+                if flag == "--alone" {
+                    options.alone = true;
+                    options.seconds = None;
+                    continue;
+                }
                 let Some(value) = rest.next() else {
                     return usage();
                 };
@@ -260,8 +270,8 @@ fn main() -> ExitCode {
                             return usage();
                         };
                         match flag.as_str() {
-                            "--seconds" => options.seconds = n,
-                            "--volume" => options.volume = n.min(100) as u8,
+                            "--seconds" => options.seconds = Some(n),
+                            "--volume" => options.volume = Some(n.min(100) as u8),
                             _ => options.ceiling = n.min(100) as u8,
                         }
                     }
@@ -275,7 +285,16 @@ fn main() -> ExitCode {
             match run::run(&options) {
                 Ok(report) => {
                     print!("{}", report.to_text());
-                    ExitCode::SUCCESS
+                    let Some(ending) = report.ending else {
+                        return ExitCode::SUCCESS;
+                    };
+                    match power::end(ending, &run::data_folder(&options)) {
+                        Ok(()) => ExitCode::from(power::GOING_DOWN),
+                        Err(why) => {
+                            eprintln!("dacos run: {why}");
+                            ExitCode::FAILURE
+                        }
+                    }
                 }
                 Err(message) => {
                     eprintln!("dacos run: {message}");

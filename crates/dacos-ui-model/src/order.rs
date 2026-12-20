@@ -87,6 +87,22 @@ impl Order {
         }
     }
 
+    /// For a queue of `len` tracks that was being played before: the one at
+    /// `on` is on, and `places` is the order it was shuffled in. If that is
+    /// not an order of them all, it begins as a new one.
+    pub fn resume(&mut self, len: usize, on: usize, places: &[usize]) {
+        let mut all = places.to_vec();
+        all.sort_unstable();
+        let at = places.iter().position(|&place| place == on);
+        match at {
+            Some(at) if self.mode == PlayMode::Shuffle && all.iter().copied().eq(0..len) => {
+                self.places = places.into();
+                self.at = at;
+            }
+            _ => self.begin(len, on),
+        }
+    }
+
     pub fn mode(&self) -> PlayMode {
         self.mode
     }
@@ -214,6 +230,27 @@ mod tests {
         assert_eq!(seen, ["In Order", "Shuffle", "Loop", "Loop One"]);
         assert_eq!(mode, PlayMode::InOrder);
         assert_eq!(PlayMode::named("something else"), None);
+    }
+
+    #[test]
+    fn a_shuffled_order_is_taken_up_where_it_was() {
+        let mut first = order(PlayMode::Shuffle, 6, 4);
+        first.skip();
+        first.skip();
+        let mut again = Order::new(99);
+        again.set_mode(PlayMode::Shuffle);
+        again.resume(6, first.index(), first.places());
+        assert_eq!((again.at(), again.index()), (2, first.index()));
+        assert_eq!(again.places(), first.places());
+        // Not an order of them all, or not shuffled: a new one.
+        for spoilt in [&[][..], &[4, 1], &[0, 1, 2, 3, 4, 4], &[4, 9, 0, 1, 2, 3]] {
+            again.resume(6, 4, spoilt);
+            assert_eq!((again.at(), again.index()), (0, 4), "{spoilt:?}");
+            assert_eq!(again.places().len(), 6);
+        }
+        let mut plain = order(PlayMode::InOrder, 0, 0);
+        plain.resume(6, 4, first.places());
+        assert_eq!((plain.at(), plain.index()), (4, 4));
     }
 
     #[test]

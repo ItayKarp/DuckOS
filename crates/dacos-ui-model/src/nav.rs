@@ -4,6 +4,7 @@
 //! iPod. [`App`] owns the stack and the player; it takes [`Command`]s and
 //! reports an [`Effect`] so the renderer knows which transition to run.
 
+use crate::battery::{Battery, Charge, Gauge};
 use crate::bluetooth::{self, Bluetooth, Link, NoBluetooth, Power};
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
 use crate::clock::{self, Clock};
@@ -87,6 +88,11 @@ enum Action {
     Net(Net),
     /// On to the next step of the first-time set-up.
     NextStep,
+    /// The screen goes off by itself after this many seconds, or never.
+    ScreenOffAfter(Option<u32>),
+    End(Ending),
+    /// Leaves the page, as going back does.
+    Cancel,
 }
 
 /// Something asked of Wi-Fi from a row.
@@ -149,6 +155,44 @@ enum Live {
     Welcome,
     /// One network, as it was last known.
     Network(wifi::Network),
+    /// When the screen goes off by itself.
+    Display,
+}
+
+/// How DACOS is to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    PowerOff,
+    Restart,
+    /// Started again as the system DACOS stands in front of, once.
+    Stock,
+}
+
+/// What the time after which the screen goes off can be set to, in seconds.
+pub const SCREEN_OFF_AFTER: [(Option<u32>, &str); 6] = [
+    (Some(15), "15 Seconds"),
+    (Some(30), "30 Seconds"),
+    (Some(60), "1 Minute"),
+    (Some(120), "2 Minutes"),
+    (Some(300), "5 Minutes"),
+    (None, "Never"),
+];
+/// The screen is dimmed for this long before it goes off, so that there is
+/// time to touch it.
+const DIM_S: u32 = 5;
+/// Nobody types a password or sets the player up without looking away: there
+/// it stays on at least this long.
+const UNHURRIED_S: u32 = 120;
+
+/// Paused and left alone for this long, the player turns itself off: DACOS
+/// does not put it to sleep, and the battery would go empty in a bag.
+const REST_S: u32 = 30 * 60;
+
+/// The screen going off by itself.
+struct Timeout {
+    after_s: Option<u32>,
+    /// Told what was chosen, to keep it.
+    keep: Box<dyn Fn(Option<u32>)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,20 +239,23 @@ pub enum Page {
     /// the brightness bar. The volume bar is no row: volume has keys of its
     /// own.
     Controls(ListPage),
+    /// Power off, restart, or neither: three rows to the buttons, drawn as
+    /// two large buttons and one under them.
+    Power(ListPage),
 }
 
 impl Page {
     /// The page's rows and focus, if it is made of rows.
     pub fn list(&self) -> Option<&ListPage> {
         match self {
-            Page::List(list) | Page::Controls(list) => Some(list),
+            Page::List(list) | Page::Controls(list) | Page::Power(list) => Some(list),
             Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
 
     fn list_mut(&mut self) -> Option<&mut ListPage> {
         match self {
-            Page::List(list) | Page::Controls(list) => Some(list),
+            Page::List(list) | Page::Controls(list) | Page::Power(list) => Some(list),
             Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
@@ -256,6 +303,15 @@ pub struct App {
     brightness: u8,
     /// What About in Settings says DACOS is; nothing if it was not told.
     version: String,
+    timeout: Option<Timeout>,
+    /// How long nothing has been pressed or touched.
+    idle_ms: u32,
+    ending: Option<Ending>,
+    battery: Option<Battery>,
+    /// There is another system to go back to.
+    stock: bool,
+    /// How long it has been paused and left alone.
+    rest_ms: u32,
     /// The mix the current queue was started from, if any.
     queue_mix: Option<u8>,
     /// The radio's state that the live pages were last made from.
@@ -272,6 +328,11 @@ pub struct App {
 
 impl App {
     pub fn new(catalog: Catalog, player: Box<dyn Player>) -> App {
+        // It may have taken up a queue from the last time DACOS was on.
+        let queue_mix = match player.playing_from() {
+            PlayedFrom::Mix(slot) => Some(slot),
+            _ => None,
+        };
         let mut app = App {
             catalog,
             player,
@@ -282,7 +343,13 @@ impl App {
             screen_on: true,
             brightness: 75,
             version: String::new(),
-            queue_mix: None,
+            timeout: None,
+            idle_ms: 0,
+            ending: None,
+            battery: None,
+            stock: false,
+            rest_ms: 0,
+            queue_mix,
             radio_seen: bluetooth::State::default(),
             clock_seen: None,
             wifi_seen: None,
@@ -400,6 +467,115 @@ impl App {
         self
     }
 
+    /// The screen goes off by itself after `after_s` seconds without a press
+    /// or a touch, or never. Another time can be chosen in Settings, and
+    /// `keep` is told of it. Without this it stays on.
+    pub fn with_screen_off_after(
+        mut self,
+        after_s: Option<u32>,
+        keep: Box<dyn Fn(Option<u32>)>,
+    ) -> App {
+        self.timeout = Some(Timeout { after_s, keep });
+        self
+    }
+
+    /// The status bar shows this battery. The player turns itself off before
+    /// it is empty, and when it has been paused and left alone for long,
+    /// unless the cable is in.
+    pub fn with_battery(mut self, gauge: Box<dyn Gauge>) -> App {
+        self.battery = Some(Battery::new(gauge));
+        self
+    }
+
+    /// The power menu offers to start the player's own system.
+    pub fn with_stock(mut self) -> App {
+        self.stock = true;
+        self
+    }
+
+    pub fn charge(&self) -> Option<Charge> {
+        self.battery.as_ref()?.charge()
+    }
+
+    /// The listener is to be told that the battery is low.
+    pub fn battery_is_low(&self) -> bool {
+        self.battery.as_ref().is_some_and(Battery::telling)
+    }
+
+    fn tend_battery(&mut self, elapsed_ms: u32) {
+        let Some(battery) = &mut self.battery else {
+            return;
+        };
+        battery.tick(elapsed_ms, self.screen_on);
+        let resting = !battery.plugged() && !self.player.state().playing;
+        self.rest_ms = if resting {
+            self.rest_ms.saturating_add(elapsed_ms)
+        } else {
+            0
+        };
+        if battery.is_empty() || self.rest_ms >= REST_S * 1000 {
+            self.ending.get_or_insert(Ending::PowerOff);
+        }
+    }
+
+    /// Somebody is there: the time until the screen goes off starts again.
+    pub fn touched(&mut self) {
+        self.idle_ms = 0;
+        self.rest_ms = 0;
+    }
+
+    /// How long the screen is still on if nobody touches it.
+    fn screen_left_ms(&self) -> Option<u32> {
+        let after_s = self.timeout.as_ref()?.after_s?;
+        let unhurried = self.setting_up() || matches!(self.page(), Page::Keyboard(_));
+        let after_s = after_s.max(if unhurried { UNHURRIED_S } else { 0 });
+        self.screen_on
+            .then(|| (after_s * 1000).saturating_sub(self.idle_ms))
+    }
+
+    /// Nobody has been there for long enough: the screen is to go off.
+    pub fn screen_is_due_off(&self) -> bool {
+        self.screen_left_ms() == Some(0)
+    }
+
+    /// It is about to, and the light is to be low meanwhile.
+    pub fn dimmed(&self) -> bool {
+        self.screen_left_ms().is_some_and(|ms| ms <= DIM_S * 1000)
+    }
+
+    /// The listener wants the player off, or started again. Whoever runs the
+    /// app looks at this and ends.
+    pub fn ending(&self) -> Option<Ending> {
+        self.ending
+    }
+
+    /// Asks whether to power off, over whatever is showing; with the screen
+    /// off it comes on for it.
+    fn open_power(&mut self) -> Effect {
+        if matches!(self.page(), Page::Power(_)) {
+            return Effect::None;
+        }
+        self.screen_on = true;
+        let mut rows = vec![
+            plain("Power Off", Action::End(Ending::PowerOff)),
+            plain("Restart", Action::End(Ending::Restart)),
+        ];
+        if self.stock {
+            rows.push(plain("Start TempoTec", Action::End(Ending::Stock)));
+        }
+        rows.push(plain("Cancel", Action::Cancel));
+        self.stack.push(Page::Power(ListPage {
+            title: String::new(),
+            large_title: false,
+            rows,
+            focus: 0,
+            mix: None,
+            from: PlayedFrom::Library,
+            live: None,
+        }));
+        Effect::Pushed
+    }
+
     /// Tells the app how bright the screen already is.
     pub fn with_brightness(mut self, level: u8) -> App {
         self.brightness = level.min(100);
@@ -465,7 +641,7 @@ impl App {
                 Page::List(_) => Context::List,
                 Page::NowPlaying => Context::NowPlaying,
                 // The panel is a list to the buttons: up, down, choose, back.
-                Page::Controls(_) => Context::List,
+                Page::Controls(_) | Page::Power(_) => Context::List,
                 // So is the keyboard: from key to key, and press.
                 Page::Keyboard(_) => Context::List,
             }
@@ -497,6 +673,7 @@ impl App {
     /// Lets playback time pass. Returns true if the playing track changed.
     pub fn tick(&mut self, elapsed_ms: u32) -> bool {
         let before = self.player.state().track;
+        self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
         self.player.tick(elapsed_ms);
         self.bluetooth.tick(elapsed_ms);
         if let Some(clock) = &mut self.clock {
@@ -505,11 +682,13 @@ impl App {
         if let Some(wifi) = &mut self.wifi {
             wifi.tick(elapsed_ms);
         }
+        self.tend_battery(elapsed_ms);
         self.follow();
         self.player.state().track != before
     }
 
     pub fn handle(&mut self, command: Command) -> Effect {
+        self.touched();
         // Volume, transport and the screen toggle work on every screen.
         match command {
             Command::VolumeUp => return self.changed(|p| p.volume_by(1)),
@@ -524,8 +703,13 @@ impl App {
             }
             Command::ToggleScreen => {
                 self.screen_on = !self.screen_on;
+                if !self.screen_on && matches!(self.page(), Page::Power(_)) {
+                    // It is not to be there still when the screen comes on.
+                    return self.back();
+                }
                 return Effect::Changed;
             }
+            Command::PowerMenu => return self.open_power(),
             Command::Back => return self.back(),
             Command::Up | Command::Down | Command::Select => {}
         }
@@ -640,6 +824,25 @@ impl App {
             }
             Action::Net(asked) => self.ask_wifi(asked),
             Action::NextStep => self.next_step(),
+            Action::ScreenOffAfter(after_s) => {
+                if let Some(timeout) = &mut self.timeout {
+                    timeout.after_s = after_s;
+                    (timeout.keep)(after_s);
+                }
+                let mut page = self.live_page(Live::Display);
+                page.focus = row;
+                if let Some(list) = self.stack.last_mut().and_then(Page::list_mut) {
+                    *list = page;
+                }
+                // Its rows have changed, as when a radio's do.
+                self.live_version = self.live_version.wrapping_add(1);
+                Effect::Changed
+            }
+            Action::End(ending) => {
+                self.ending = Some(ending);
+                Effect::Changed
+            }
+            Action::Cancel => self.back(),
             Action::SetClock(part, to) => {
                 self.set_clock(part, to);
                 self.follow();
@@ -688,14 +891,19 @@ impl App {
 
     /// Pulls the panel down over whatever screen is showing. Not over a
     /// page that was opened from the panel: it is already down, under it. Nor
-    /// over the set-up, which it would lead out of.
+    /// over the set-up, which it would lead out of, or the power menu.
     pub fn open_controls(&mut self) -> Effect {
-        if self.controls_open() || self.setting_up() {
+        if !self.may_pull() {
             return Effect::None;
         }
         let panel = self.live_page(Live::Panel);
         self.stack.push(Page::Controls(panel));
         Effect::Pushed
+    }
+
+    /// The panel can be pulled down now.
+    pub fn may_pull(&self) -> bool {
+        !self.controls_open() && !self.setting_up() && !matches!(self.page(), Page::Power(_))
     }
 
     /// The albums of the next track in the queue and of the one before, with
@@ -882,13 +1090,32 @@ impl App {
                 rows.push(bluetooth_row(state));
                 rows.extend(clock.map(clock_row));
                 rows.extend(
-                    ["Output", "Adventurousness", "Buttons", "Display"]
+                    ["Output", "Adventurousness", "Buttons"]
                         .map(|title| plain(title, Action::None)),
                 );
+                let mut display = plain("Display", Action::None);
+                if self.timeout.is_some() {
+                    display.action = Action::OpenLive(Live::Display);
+                    display.chevron = true;
+                }
+                rows.push(display);
                 let mut about = plain("About", Action::None);
                 about.value = self.version.clone();
                 rows.push(about);
                 (Live::Settings, "Settings".to_string(), rows)
+            }
+            Live::Display => {
+                let now = self.timeout.as_ref().and_then(|t| t.after_s);
+                let mut rows = vec![muted("Turn off the screen after")];
+                for (after_s, name) in SCREEN_OFF_AFTER {
+                    let mut r = plain(name, Action::ScreenOffAfter(after_s));
+                    if after_s == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::Display, "Display".to_string(), rows)
             }
             Live::Panel => {
                 let rows = vec![
@@ -2256,6 +2483,150 @@ mod tests {
         assert_eq!(list(&app).title, "Settings");
         assert_eq!(app.back(), Effect::Popped);
         assert!(matches!(app.page(), Page::Controls(_)));
+    }
+
+    #[test]
+    fn the_screen_goes_off_by_itself_after_the_time_that_was_chosen() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app().with_screen_off_after(
+            Some(30),
+            Box::new(move |after_s| told.borrow_mut().push(after_s)),
+        );
+        // Dimmed for the last five seconds; a press starts it all again.
+        app.tick(24_000);
+        assert!(!app.dimmed());
+        app.tick(1_000);
+        assert!(app.dimmed() && !app.screen_is_due_off());
+        app.handle(Command::VolumeUp);
+        assert!(!app.dimmed());
+        app.tick(29_000);
+        app.touched();
+        app.tick(29_999);
+        assert!(!app.screen_is_due_off());
+        app.tick(1);
+        assert!(app.screen_is_due_off());
+        // Off, it is not due, however long it is off; on, the time is new.
+        app.handle(Command::ToggleScreen);
+        app.tick(3_600_000);
+        assert!(!app.screen_is_due_off() && !app.dimmed());
+        app.handle(Command::ToggleScreen);
+        assert!(!app.screen_is_due_off());
+
+        // Settings, Display: the time that is set is marked and in focus.
+        let chosen = |app: &App| -> Vec<String> {
+            let marked = list(app).rows.iter().filter(|r| r.tone == Tone::Action);
+            marked.map(|r| r.title.clone()).collect()
+        };
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Display");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(list(&app).title, "Display");
+        assert_eq!(chosen(&app), ["30 Seconds"]);
+        assert_eq!(list(&app).focus, 2);
+        focus_on(&mut app, "1 Minute");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(chosen(&app), ["1 Minute"]);
+        assert_eq!(list(&app).focus, 3, "it stays where the finger is");
+        app.tick(59_999);
+        assert!(!app.screen_is_due_off());
+        app.tick(1);
+        assert!(app.screen_is_due_off());
+        focus_on(&mut app, "Never");
+        app.handle(Command::Select);
+        app.tick(u32::MAX);
+        assert!(!app.screen_is_due_off() && !app.dimmed());
+        assert_eq!(*kept.borrow(), [Some(60), None]);
+    }
+
+    #[test]
+    fn paused_and_left_alone_the_player_turns_itself_off() {
+        struct Says(Rc<Cell<bool>>);
+        impl Gauge for Says {
+            fn read(&mut self) -> Option<Charge> {
+                Some(Charge {
+                    percent: 80,
+                    plugged: self.0.get(),
+                })
+            }
+        }
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let cable = Rc::new(Cell::new(false));
+        let mut app = app().with_battery(Box::new(Says(cable.clone())));
+        let minutes = |app: &mut App, n: u32| {
+            for _ in 0..n * 3 {
+                app.tick(20_000);
+            }
+        };
+        minutes(&mut app, 29);
+        app.touched();
+        minutes(&mut app, 29);
+        assert_eq!(app.ending(), None);
+        // Not while music plays, nor on the cable.
+        focus_on(&mut app, "Songs");
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        app.handle(Command::NextMode);
+        minutes(&mut app, 90);
+        assert!(app.player_state().playing);
+        app.handle(Command::PlayPause);
+        cable.set(true);
+        minutes(&mut app, 90);
+        assert_eq!(app.ending(), None);
+        cable.set(false);
+        minutes(&mut app, 31);
+        assert_eq!(app.ending(), Some(Ending::PowerOff));
+    }
+
+    #[test]
+    fn the_players_own_system_is_offered_where_there_is_one() {
+        let mut app = app().with_stock();
+        app.handle(Command::PowerMenu);
+        let titles: Vec<_> = list(&app).rows.iter().map(|r| r.title.clone()).collect();
+        assert_eq!(titles, ["Power Off", "Restart", "Start TempoTec", "Cancel"]);
+        assert_eq!(app.activate(3), Effect::Popped);
+        app.handle(Command::PowerMenu);
+        app.activate(2);
+        assert_eq!(app.ending(), Some(Ending::Stock));
+    }
+
+    #[test]
+    fn holding_power_asks_whether_to_power_off_or_restart() {
+        use crate::input::{Button, Press, map};
+        for context in [Context::List, Context::NowPlaying, Context::ScreenOff] {
+            let held = map(Button::Power, Press::Long, context);
+            assert_eq!(held, Some(Command::PowerMenu));
+        }
+        let mut app = app();
+        assert_eq!(app.handle(Command::PowerMenu), Effect::Pushed);
+        assert_eq!(app.handle(Command::PowerMenu), Effect::None, "only once");
+        assert!(matches!(app.page(), Page::Power(_)));
+        assert_eq!(app.open_controls(), Effect::None);
+        let titles: Vec<_> = list(&app).rows.iter().map(|r| r.title.clone()).collect();
+        assert_eq!(titles, ["Power Off", "Restart", "Cancel"]);
+
+        // Neither: by its row, by going back, or by the screen going off.
+        assert_eq!(app.activate(2), Effect::Popped);
+        app.handle(Command::PowerMenu);
+        assert_eq!(app.back(), Effect::Popped);
+        app.handle(Command::PowerMenu);
+        assert_eq!(app.handle(Command::ToggleScreen), Effect::Popped);
+        assert!(!app.screen_on());
+        assert_eq!((app.depth(), app.ending()), (1, None));
+
+        // From a dark screen, which comes on for it.
+        assert_eq!(app.handle(Command::PowerMenu), Effect::Pushed);
+        assert!(app.screen_on());
+        app.handle(Command::Down);
+        app.handle(Command::Select);
+        assert_eq!(app.ending(), Some(Ending::Restart));
+        app.handle(Command::Up);
+        app.handle(Command::Select);
+        assert_eq!(app.ending(), Some(Ending::PowerOff));
     }
 
     #[test]

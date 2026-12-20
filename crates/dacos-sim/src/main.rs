@@ -332,6 +332,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .with_clock(Box::new(FakeClock::new(now, utc_offset_s(now))))
         .with_brightness(100)
         .with_version(env!("CARGO_PKG_VERSION"))
+        .with_screen_off_after(Some(30), Box::new(|_| ()))
         .with_wifi(Box::new(FakeWifi::new()))
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
@@ -454,12 +455,18 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
         touching = down;
 
+        if let Some(ending) = ui.app().ending() {
+            println!("{ending:?}: on the player this would be the end");
+            break;
+        }
+
         if ui.advance(elapsed_ms) {
             dirty = true;
         }
         if dirty || warm_up > 0 {
             warm_up = warm_up.saturating_sub(1);
-            to_window(&mut pixels, ui.frame(), ui.app().brightness());
+            let dim = if ui.app().dimmed() { 3 } else { 1 };
+            to_window(&mut pixels, ui.frame(), ui.app().brightness() / dim);
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             dirty = false;
         } else {

@@ -556,6 +556,10 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 | Paused, idle | Suspend-to-RAM after N minutes, if it proves reliable under a custom userspace (untested on the V1). On the sibling R1 with a mainline kernel, suspend drew 14 mA vs 78 mA idle and woke in 0.65 s. Wake sources are Power and one skip key only. |
 | Off | Power menu / critical battery |
 
+- **The screen goes off by itself** (2026-12-20) after a time chosen in Settings → Display, 30 s unless changed, and is dimmed to a third of its level for the last 5 s. The model counts the time (`App::tick`, `App::touched`); the loop that owns the light follows `dimmed` and `screen_on`.
+- **Where the listener was** (2026-12-20) is one small text file on the card, `.dacos/last`: queue, place in it, position, shuffled order, mode, volume (`last.rs`). A thread of its own writes it to `last.tmp`, has it brought onto the card, and renames it; at the start the first of the two that is whole is read. The playback thread takes it up as `Request::Resume`: paused, nothing opened until Play.
+- **Off and restart** are a page of the model like any other (`Page::Power`), over the blurred screen. What is chosen is only noted (`App::ending`); the loop sees it, ends, and the last thing the program does is to ask `init` with `poweroff` or `reboot` (`power.rs`). `init` ends the other programs and unmounts the card. The screen is left dark, where any other end gives back what was on it.
+
 - Radios off unless needed (§9). The daily recommender job takes seconds, so it may run on battery; the on-player DSP fallback for un-analysed tracks runs only while charging.
 - Measure against stock early. An idle frame loop and large audio periods are the two biggest levers DACOS controls.
 
@@ -570,9 +574,10 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 | microSD | exFAT / FAT32 | Music; `/.dacos/` with the library database, art cache, recommender sidecars, today's mixes (`today.tsv`), discovery pool, the live event log and the DACOS binary itself (stages 3–4) |
 
 - **Why the event log is backed up:** it is the one dataset that cannot be regenerated.
-- **Boot (stages 3–4):** U-Boot → stock kernel → BusyBox init → stock module scripts → hook → `dacos` from the card. Fallback to the stock player if DACOS exits within 15 s.
+- **Boot (stages 3–4):** U-Boot → stock kernel → BusyBox init → stock module scripts → hook → `dacos` from the card. Fallback to the stock player if DACOS exits within 15 s. Worked out in [start-from-card-plan.md](start-from-card-plan.md).
 - **Boot (stage 5 onward):** U-Boot → stock kernel → `dacos init` → load vendor modules → `audiod` → `shell`.
-- **Updates:** an unsigned `v1.upt` on the card, applied by the stock recovery OS. No A/B slots of our own; the stock recovery pair is the rescue slot. There is no verified boot and DACOS cannot add one without touching the bootloader.
+- **Updates of DACOS itself** (planned, [update-plan.md](update-plan.md)): the program on the card is replaced over Wi-Fi by a signed one, on trial until it has shown that it works, with the version before kept beside it. No flash.
+- **Updates of the system:** an unsigned `v1.upt` on the card, applied by the stock recovery OS. No A/B slots of our own; the stock recovery pair is the rescue slot. There is no verified boot and DACOS cannot add one without touching the bootloader.
 - **Boot time:** unmeasured. On the sibling R1 with a mainline kernel, userspace is reachable 7–11 s after reset.
 
 ### 13.1 How the card is laid out
@@ -648,7 +653,7 @@ DACOS/
 | Logging | `log` + a RAM ring buffer | |
 | **Companion only (macOS)** | `ort` (ONNX Runtime, Core ML provider), `rustfft`/`realfft`, `ebur128`, `ureq`, `rusqlite` | Runs Discogs-EffNet and the DSP features |
 
-Dropped from v0.1: `gpui`, `tokio`, `tract-onnx` on the device, `bluer`, `ntpd-rs`, `ed25519-dalek` (updates are unsigned), `rusty-chromaprint` on the device.
+Dropped from v0.1: `gpui`, `tokio`, `tract-onnx` on the device, `bluer`, `ntpd-rs`, `ed25519-dalek` (the system's updates are unsigned; DACOS's own are planned to be checked with `ring`), `rusty-chromaprint` on the device.
 
 ---
 
@@ -687,7 +692,7 @@ Dropped from v0.1: `gpui`, `tokio`, `tract-onnx` on the device, `bluer`, `ntpd-r
 - No listening network ports. Radios off by default.
 - No telemetry. Listening history lives in the event log on the card and its backup in `userdata`.
 - What discovery sends, and in which mode, is in [Recommendations §5.5](recommendation-engine.md#55-privacy).
-- Updates are unsigned and the device has no verified boot; physical access to the card is full control. Acceptable for a personal device, and stated plainly.
+- The system's updates are unsigned and the device has no verified boot; physical access to the card is full control. Acceptable for a personal device, and stated plainly.
 - What is done on the keyboard is left out of the log of a run: where a finger went there is what it typed. (The first run with Wi-Fi did log it; the log was wiped the same evening.)
 - A Wi-Fi password goes from the keyboard to `wpa_supplicant`, which keeps it in its own file in the player's memory (`/data/wpa_supplicant.conf`, shared with the stock player), in plain text as it always does. It is not on the memory card and not in any log.
 - The ListenBrainz token lives on the Mac by default; if on-device refresh is enabled it is stored in `userdata` with tight permissions.

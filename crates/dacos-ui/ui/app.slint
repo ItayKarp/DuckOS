@@ -138,6 +138,22 @@ export global Theme {
     out property <length> bar-radius: self.bar-h / 2;
     // As far as a bar is filled at 0, under its icon.
     out property <length> bar-min: 36px;
+    // The power menu, below the status bar: two large buttons, with their
+    // names under them, and Cancel.
+    out property <length> power-tile: 76px;
+    out property <length> power-radius: 22px;
+    out property <length> power-step: self.power-tile + 20px;
+    out property <length> power-x: (self.screen-w - self.power-step - self.power-tile) / 2;
+    out property <length> power-y: 58px;
+    out property <length> power-cancel-w: 120px;
+    out property <length> power-cancel-h: 44px;
+    out property <length> power-cancel-x: (self.screen-w - self.power-cancel-w) / 2;
+    out property <length> power-cancel-y: 206px;
+    // With a button for the player's own system between them.
+    out property <length> power-stock-w: 172px;
+    out property <length> power-stock-x: (self.screen-w - self.power-stock-w) / 2;
+    out property <length> power-stock-y: 174px;
+    out property <length> power-cancel-low-y: 228px;
     // The keyboard: its first row, and from one row to the next.
     out property <length> keys-y: 120px;
     out property <length> key-step: 45px;
@@ -412,6 +428,26 @@ component SettingsIcon inherits Path {
     stroke-width: 2px;
 }
 
+component PowerIcon inherits Path {
+    width: 34px;
+    height: 34px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    commands: "M 14.31 5.28 C 16.17 6.74 17.17 9.03 16.98 11.39 C 16.78 13.74 15.41 15.83 13.33 16.96 C 11.25 18.08 8.75 18.08 6.67 16.96 C 4.59 15.83 3.22 13.74 3.02 11.39 C 2.83 9.03 3.83 6.74 5.69 5.28 M 10 2.2 L 10 10";
+    stroke: Theme.label;
+    stroke-width: 3px;
+}
+
+component RestartIcon inherits Path {
+    width: 34px;
+    height: 34px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    commands: "M 16.58 8.01 C 15.78 5.82 13.95 4.17 11.69 3.61 C 9.44 3.04 7.05 3.64 5.32 5.20 C 3.59 6.76 2.74 9.07 3.07 11.37 C 3.39 13.68 4.84 15.67 6.93 16.69 C 9.02 17.71 11.48 17.63 13.50 16.46 M 17.48 3.41 L 16.58 8.01 L 12.08 7.01";
+    stroke: Theme.label;
+    stroke-width: 3px;
+}
+
 // Shown in place of the status bar for a moment when the volume changes:
 // a loudspeaker, a track filled in proportion, and the number, 0 to 100.
 component VolumeBar inherits Rectangle {
@@ -459,10 +495,14 @@ component StatusBar inherits Rectangle {
     in property <bool> playing;
     // 0 off, 1 on, 2 sound is going to a device.
     in property <int> bluetooth;
+    // The cable is in.
+    in property <bool> plugged;
+    // That the battery is low stands where the clock is.
+    in property <bool> told;
     height: Theme.status-h;
 
     // The charge is low: the fill turns red and the figure white.
-    property <bool> low: root.battery <= 15;
+    property <bool> low: root.battery <= 15 && !root.plugged;
     // The battery's body, and the body with its terminal.
     property <length> battery-w: 25px;
     property <length> battery-all-w: self.battery-w + 3px;
@@ -480,10 +520,10 @@ component StatusBar inherits Rectangle {
         x: Theme.margin;
         height: parent.height;
         vertical-alignment: center;
-        text: root.clock;
+        text: root.told ? "Battery Low" : root.clock;
         font-size: 12px;
         font-weight: 600;
-        color: Theme.label;
+        color: root.told ? Theme.danger : Theme.label;
     }
 
     if root.playing: PlayIcon {
@@ -519,7 +559,7 @@ component StatusBar inherits Rectangle {
                 width: battery-body.width;
                 height: battery-body.height;
                 border-radius: battery-body.border-radius;
-                background: root.low ? Theme.danger : Theme.label;
+                background: root.low ? Theme.danger : root.plugged ? Theme.accent : Theme.label;
             }
         }
 
@@ -1584,6 +1624,149 @@ component KeyboardScreen inherits Rectangle {
     }
 }
 
+// One of the power menu's buttons. Its glass is in the picture, like the
+// panel's.
+component PowerButton inherits Rectangle {
+    in property <color> fill: transparent;
+    in property <bool> focused;
+    callback clicked();
+    Rectangle {
+        border-radius: root.border-radius;
+        background: area.pressed ? root.fill.mix(#ffffff, 0.7) : root.fill;
+    }
+
+    if area.pressed && root.fill == transparent: Rectangle {
+        border-radius: root.border-radius;
+        background: #ffffff33;
+    }
+
+    @children
+
+    Rectangle {
+        border-radius: root.border-radius;
+        border-width: root.focused ? 2px : 0px;
+        border-color: Theme.label;
+    }
+
+    area := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Power off, restart, or neither. A touch beside the buttons is Cancel too.
+component PowerScreen inherits Rectangle {
+    in property <image> glass;
+    in property <int> focus-index: -1;
+    // There is the player's own system to start, too.
+    in property <bool> stock;
+    property <int> cancel: root.stock ? 3 : 2;
+    callback row-tapped(int);
+
+    Image {
+        x: 0px;
+        y: -Theme.status-h;
+        width: Theme.screen-w;
+        height: 320px;
+        source: root.glass;
+    }
+
+    TouchArea {
+        clicked => {
+            root.row-tapped(root.cancel);
+        }
+    }
+
+    PowerButton {
+        x: Theme.power-x;
+        y: Theme.power-y;
+        width: Theme.power-tile;
+        height: Theme.power-tile;
+        border-radius: Theme.power-radius;
+        fill: Theme.danger;
+        focused: root.focus-index == 0;
+        clicked => {
+            root.row-tapped(0);
+        }
+        PowerIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    PowerButton {
+        x: Theme.power-x + Theme.power-step;
+        y: Theme.power-y;
+        width: Theme.power-tile;
+        height: Theme.power-tile;
+        border-radius: Theme.power-radius;
+        focused: root.focus-index == 1;
+        clicked => {
+            root.row-tapped(1);
+        }
+        RestartIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+        }
+    }
+
+    for name[i] in ["Power Off", "Restart"]: Text {
+        x: Theme.power-x + i * Theme.power-step - 10px;
+        y: Theme.power-y + Theme.power-tile + 8px;
+        width: Theme.power-tile + 20px;
+        horizontal-alignment: center;
+        text: name;
+        font-size: 14px;
+        font-weight: 600;
+        color: Theme.label;
+    }
+
+    if root.stock: PowerButton {
+        x: Theme.power-stock-x;
+        y: Theme.power-stock-y;
+        width: Theme.power-stock-w;
+        height: Theme.power-cancel-h;
+        border-radius: self.height / 2;
+        focused: root.focus-index == 2;
+        clicked => {
+            root.row-tapped(2);
+        }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: "Start TempoTec";
+            font-size: 17px;
+            font-weight: 600;
+            color: Theme.label;
+        }
+    }
+
+    PowerButton {
+        x: Theme.power-cancel-x;
+        y: root.stock ? Theme.power-cancel-low-y : Theme.power-cancel-y;
+        width: Theme.power-cancel-w;
+        height: Theme.power-cancel-h;
+        border-radius: self.height / 2;
+        focused: root.focus-index == root.cancel;
+        clicked => {
+            root.row-tapped(root.cancel);
+        }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: "Cancel";
+            font-size: 17px;
+            font-weight: 600;
+            color: Theme.label;
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     width: Theme.screen-w;
     height: 320px;
@@ -1594,10 +1777,12 @@ export component AppWindow inherits Window {
     // Status bar
     in property <string> clock: "12:00";
     in property <int> battery: 100;
+    in property <bool> plugged;
+    in property <bool> battery-told;
     in property <bool> screen-on: true;
 
     // Which screen: 0 = list, 1 = Now Playing, 2 = the pull-down panel,
-    // 3 = the keyboard
+    // 3 = the keyboard, 4 = the power menu
     in property <int> screen: 0;
 
     // The pull-down panel and Bluetooth
@@ -1605,6 +1790,8 @@ export component AppWindow inherits Window {
     // Pictures made in Rust: the glass the panel lies on, and the glow
     // behind Now Playing. Empty while nothing needs them.
     in property <image> panel-glass;
+    in property <image> power-glass;
+    in property <bool> power-stock;
     in property <int> brightness;
     in property <image> now-glow;
     // For the status bar: 0 off, 1 on, 2 connected.
@@ -1861,12 +2048,27 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.screen == 4: PowerScreen {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        glass: root.power-glass;
+        stock: root.power-stock;
+        focus-index: root.panel-focus;
+        row-tapped(i) => {
+            root.row-tapped(i);
+        }
+    }
+
     StatusBar {
         x: 0px;
         y: 0px;
         width: parent.width;
         clock: root.clock;
         battery: root.battery;
+        plugged: root.plugged;
+        told: root.battery-told;
         playing: root.playing;
         bluetooth: root.bt-status;
         background: root.screen == 0 ? Theme.bg : transparent;

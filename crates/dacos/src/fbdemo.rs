@@ -25,7 +25,7 @@ use crate::cost::{self, Cost};
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, build, catalog, demo};
 use dacos_ui::{Boot, Ui};
-use dacos_ui_model::{App, Button, FakePlayer, Press, PressDetector};
+use dacos_ui_model::{App, Button, Ending, FakePlayer, Press, PressDetector};
 
 use crate::keys::{KeySource, button_for};
 use crate::touch::TouchSource;
@@ -145,7 +145,22 @@ pub struct Report {
     pub kinds: Vec<Kind>,
     /// Live mode: the frames over [`SLOW_MS`], the first hundred of them.
     pub slow: Vec<Slow>,
+    /// Live mode: the listener asked for the player to go off or restart.
+    pub ending: Option<Ending>,
 }
+
+/// How many of each timing are kept: some minutes of them. DACOS runs for
+/// days, and they would fill the memory.
+const TIMINGS_KEPT: usize = 10_000;
+
+fn note(timings: &mut Vec<f64>, ms: f64) {
+    if timings.len() < TIMINGS_KEPT {
+        timings.push(ms);
+    }
+}
+
+/// About to go off, the screen is at this part of its brightness.
+const DIM: u8 = 3;
 
 /// A frame this long is seen as a catch, and is told of by itself.
 const SLOW_MS: f64 = 50.0;
@@ -249,6 +264,11 @@ pub trait Screen {
     /// `present`.
     fn power(&mut self, _on: bool) -> Result<(), String> {
         Ok(())
+    }
+    /// Turns it off for good: nothing lights it again, as happens at other
+    /// ends to give back what was there before. The player goes off.
+    fn stay_dark(&mut self) -> Result<(), String> {
+        self.power(false)
     }
     /// Makes the screen this bright, 0 to 100. Asked for at every step of a
     /// finger on the bar.
@@ -389,6 +409,7 @@ pub fn tour(
         touch_every: 0.0,
         kinds: Vec::new(),
         slow: Vec::new(),
+        ending: None,
     })
 }
 
@@ -396,6 +417,9 @@ pub fn tour(
 ///
 /// `now_ms` is a steady clock for pacing; `wall_ms` is the wall clock, the
 /// one key edges are stamped with. Holding both volume keys ends it early.
+///
+/// Without `seconds` it goes on until the listener turns the player off, and
+/// nothing of what they press is logged.
 /// Every edge is passed to `log` as text, but for what is done on the
 /// keyboard: where a finger went there is what it typed, and that is a
 /// password.
@@ -405,7 +429,7 @@ pub fn live(
     screen: &mut dyn Screen,
     keys: &mut dyn KeySource,
     touches: &mut dyn TouchSource,
-    seconds: u32,
+    seconds: Option<u32>,
     mut now_ms: impl FnMut() -> f64,
     mut wall_ms: impl FnMut() -> f64,
     mut wait: impl FnMut(Duration),
@@ -416,6 +440,7 @@ pub fn live(
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut latency = Vec::new();
     let (mut ticks, mut late, mut presses) = (0usize, 0usize, 0usize);
+    let mut frames = 0usize;
     let mut detector = PressDetector::new();
     let (mut volume_up, mut volume_down) = (false, false);
     // The key edge the next frame answers, if any.
@@ -431,19 +456,21 @@ pub fn live(
     let mut brightness = ui.app().brightness();
     // Since when it is at a level that has not been kept.
     let mut unkept: Option<f64> = None;
+    // How bright the light is: less than that just before the screen goes off.
+    let mut light = brightness;
     // The finger went down on the keyboard.
     let mut typed = false;
     let typing = |ui: &Ui| matches!(ui.app().page(), dacos_ui_model::Page::Keyboard(_));
     loop {
         let tick_start = now_ms();
         let before = cost::so_far();
-        if tick_start - start >= f64::from(seconds) * 1000.0 {
+        if seconds.is_some_and(|s| tick_start - start >= f64::from(s) * 1000.0) {
             log("time is up");
             break;
         }
         for edge in keys.edges() {
             let button = button_for(edge.code);
-            if !typing(ui) {
+            if !typing(ui) && seconds.is_some() {
                 log(&format!(
                     "key {} {} -> {}",
                     edge.code,
@@ -468,21 +495,21 @@ pub fn live(
                 answering.get_or_insert(edge.at_ms);
             }
         }
-        if volume_up && volume_down {
+        if volume_up && volume_down && seconds.is_some() {
             log("both volume keys held: ending");
             break;
         }
         for contact in touches.contacts() {
             if contact.kind == dacos_ui::Touch::Move {
                 if let Some(before) = moved_at.replace(contact.at_ms) {
-                    moves.push(contact.at_ms - before);
+                    note(&mut moves, contact.at_ms - before);
                 }
             } else {
                 moved_at = None;
                 if contact.kind == dacos_ui::Touch::Down {
                     typed = typing(ui);
                 }
-                if !typed && !typing(ui) {
+                if !typed && !typing(ui) && seconds.is_some() {
                     log(&format!(
                         "touch {:?} at {:.0},{:.0}",
                         contact.kind, contact.x, contact.y
@@ -497,6 +524,13 @@ pub fn live(
         }
         for (button, press) in detector.poll(tick_start as u64) {
             ui.button(button, press);
+        }
+        if let Some(ending) = ui.app().ending() {
+            log(&format!("{ending:?} chosen"));
+            if let Err(why) = screen.stay_dark() {
+                log(&format!("the screen's power: {why}"));
+            }
+            break;
         }
 
         let mut step = (tick_start - last).round().max(0.0) as u32;
@@ -515,6 +549,11 @@ pub fn live(
             if let Err(why) = screen.power(on) {
                 log(&format!("the screen's power: {why}"));
             }
+            // It comes on again as bright as it was before it was dimmed.
+            if !on && light != brightness {
+                light = brightness;
+                let _ = screen.brightness(light);
+            }
         }
         // While it is off time still passes (the music, the volume), but
         // there is nothing to show a picture on.
@@ -531,13 +570,15 @@ pub fn live(
                 let waited = wall_ms() - pressed_at;
                 // Not of a press that set the clock: that was years ago.
                 if (0.0..60_000.0).contains(&waited) {
-                    latency.push(waited + screen.sending().as_secs_f64() * 1000.0);
+                    let sending = screen.sending().as_secs_f64() * 1000.0;
+                    note(&mut latency, waited + sending);
                 }
             }
-            render.push(rendered - tick_start);
-            copy.push(copied.as_secs_f64() * 1000.0);
-            flip.push(flipped.as_secs_f64() * 1000.0);
-            total.push(took);
+            frames += 1;
+            note(&mut render, rendered - tick_start);
+            note(&mut copy, copied.as_secs_f64() * 1000.0);
+            note(&mut flip, flipped.as_secs_f64() * 1000.0);
+            note(&mut total, took);
             let was_late = took > ON_TIME_MS;
             late += usize::from(was_late);
             let name = ui.doing();
@@ -568,14 +609,25 @@ pub fn live(
         if wanted != brightness {
             brightness = wanted;
             unkept = Some(tick_start);
-            if let Err(why) = screen.brightness(wanted) {
-                log(&format!("the brightness: {why}"));
-            }
         } else if unkept.is_some_and(|since| tick_start - since >= KEEP_AFTER_MS) {
             unkept = None;
             log(&format!("brightness {brightness}"));
             if let Err(why) = screen.keep_brightness(brightness) {
                 log(&format!("the brightness cannot be kept: {why}"));
+            }
+        }
+        let due = if !ui.app().screen_on() {
+            // Not up again for the moment before it goes off.
+            light
+        } else if ui.app().dimmed() {
+            brightness / DIM
+        } else {
+            brightness
+        };
+        if due != light {
+            light = due;
+            if let Err(why) = screen.brightness(due) {
+                log(&format!("the brightness: {why}"));
             }
         }
         // Keys are looked at more often than frames are due, so a press
@@ -594,7 +646,7 @@ pub fn live(
         panel: screen.describe(),
         seconds: (now_ms() - start) / 1000.0,
         ticks,
-        frames: total.len(),
+        frames,
         render: spread(&render),
         copy: spread(&copy),
         flip: spread(&flip),
@@ -606,6 +658,7 @@ pub fn live(
         touch_every: moves.get(moves.len() / 2).copied().unwrap_or(0.0),
         kinds,
         slow,
+        ending: ui.app().ending(),
     })
 }
 
@@ -731,6 +784,8 @@ mod panel {
         before: Vec<u8>,
         before_yoffset: u32,
         light: Light,
+        /// It is to be left off at the end.
+        dark: bool,
         /// Where the brightness is remembered, if it is.
         brightness_file: Option<PathBuf>,
     }
@@ -854,6 +909,7 @@ mod panel {
                 before,
                 before_yoffset: var.yoffset,
                 light,
+                dark: false,
                 brightness_file: None,
             })
         }
@@ -1000,6 +1056,11 @@ mod panel {
             self.light.off()
         }
 
+        fn stay_dark(&mut self) -> Result<(), String> {
+            self.dark = true;
+            self.power(false)
+        }
+
         fn describe(&self) -> String {
             format!(
                 "{}, {}x{}, 16-bit, {} pages, {} bytes a row",
@@ -1013,18 +1074,20 @@ mod panel {
             // Put back what was there, once nothing is being sent, and with
             // the screen on, however it was left.
             let _ = self.settle(0);
-            let _ = self.light.wake();
-            // SAFETY: as in `present`.
-            let memory = unsafe { std::slice::from_raw_parts_mut(self.memory, self.length) };
-            memory.copy_from_slice(&self.before);
-            let _ = self.flip_to(self.before_yoffset);
-            let _ = self.settle(0);
-            if self.light.is_due() {
-                let _ = self.light_up(self.before_yoffset);
-                // Even if it could not be sent.
-                let _ = self.light.shine();
+            if !self.dark {
+                let _ = self.light.wake();
+                // SAFETY: as in `present`.
+                let memory = unsafe { std::slice::from_raw_parts_mut(self.memory, self.length) };
+                memory.copy_from_slice(&self.before);
+                let _ = self.flip_to(self.before_yoffset);
+                let _ = self.settle(0);
+                if self.light.is_due() {
+                    let _ = self.light_up(self.before_yoffset);
+                    // Even if it could not be sent.
+                    let _ = self.light.shine();
+                }
+                let _ = self.light.give_back();
             }
-            let _ = self.light.give_back();
             self.flips = None;
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -1070,7 +1133,7 @@ pub fn run_live_with(
     seconds: u32,
 ) -> Result<Report, String> {
     let mut screen = panel::Panel::open(device)?;
-    run_live_on(ui, &mut screen, device, seconds)
+    run_live_on(ui, &mut screen, device, Some(seconds))
 }
 
 /// The panel, opened. When it is dropped the screen goes back to what it
@@ -1095,7 +1158,7 @@ pub fn run_live_on(
     ui: &mut Ui,
     screen: &mut dyn Screen,
     device: &std::path::Path,
-    seconds: u32,
+    seconds: Option<u32>,
 ) -> Result<Report, String> {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -1314,7 +1377,7 @@ mod tests {
             &mut screen,
             &mut keys,
             &mut crate::touch::NoTouch,
-            60,
+            Some(60),
             || steady.get(),
             || wall.get(),
             |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
@@ -1414,7 +1477,7 @@ mod tests {
             &mut screen,
             &mut keys,
             &mut crate::touch::NoTouch,
-            60,
+            Some(60),
             || steady.get(),
             || wall.get(),
             |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
@@ -1434,6 +1497,61 @@ mod tests {
         assert!(state.volume > volume, "the volume keys work in the dark");
         // Awake for about five seconds and a half of the eleven.
         assert!(report.ticks < 1_700, "{} ticks", report.ticks);
+    }
+
+    /// `ui` with a script of keys and nobody touching, until the script ends
+    /// it or `seconds` have passed.
+    fn by_keys(ui: &mut Ui, keys: Vec<(f64, u16, bool)>, seconds: u32) -> (Switched, Report) {
+        let mut screen = Switched::default();
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let mut keys = Script(keys, clock.clone());
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        let report = live(
+            ui,
+            &mut screen,
+            &mut keys,
+            &mut crate::touch::NoTouch,
+            Some(seconds),
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |_| {},
+            "test",
+        )
+        .unwrap();
+        (screen, report)
+    }
+
+    #[test]
+    fn left_alone_the_screen_dims_and_goes_off_and_comes_back_as_bright() {
+        use crate::keys::KEY_POWER;
+        let library = demo::library();
+        let app = App::new(catalog(&library, None, NOW, 0), Box::new(FakePlayer::new()))
+            .with_screen_off_after(Some(15), Box::new(|_| ()));
+        let mut ui = Ui::new(app).unwrap();
+        let keys = vec![(20_000.0, KEY_POWER, true), (20_060.0, KEY_POWER, false)];
+        let (screen, report) = by_keys(&mut ui, keys, 22);
+        assert_eq!(
+            screen.0,
+            ["picture", "set", "picture", "off", "set", "on", "picture"],
+            "dimmed, off, the old brightness for when it is on again"
+        );
+        assert_eq!(report.ending, None);
+    }
+
+    #[test]
+    fn power_held_and_chosen_ends_it_with_the_screen_dark() {
+        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER};
+        let mut ui = interface().unwrap();
+        let press = |at: f64, key: u16, long: f64| [(at, key, true), (at + long, key, false)];
+        let keys = [
+            press(300.0, KEY_POWER, 900.0),
+            press(2_000.0, KEY_PLAYPAUSE, 60.0),
+        ];
+        let (screen, report) = by_keys(&mut ui, keys.concat(), 60);
+        assert_eq!(report.ending, Some(Ending::PowerOff));
+        assert_eq!(screen.0, ["picture", "off"]);
+        assert!(report.seconds < 3.0, "{} s", report.seconds);
     }
 
     #[test]
@@ -1477,7 +1595,7 @@ mod tests {
             &mut screen,
             &mut keys,
             &mut touches,
-            60,
+            Some(60),
             || steady.get(),
             || wall.get(),
             |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
@@ -1558,7 +1676,7 @@ mod tests {
             &mut Switched::default(),
             &mut keys,
             &mut touches,
-            3,
+            Some(3),
             || steady.get(),
             || wall.get(),
             |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
@@ -1620,7 +1738,7 @@ mod tests {
             &mut screen,
             &mut keys,
             &mut touches,
-            60,
+            Some(60),
             || steady.get(),
             || wall.get(),
             |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),

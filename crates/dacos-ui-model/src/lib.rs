@@ -19,6 +19,7 @@
 //! * [`nav`]: the drill-down stack. [`nav::App`] takes commands and says which
 //!   transition the renderer should run.
 
+pub mod battery;
 pub mod bluetooth;
 pub mod catalog;
 pub mod clock;
@@ -36,7 +37,7 @@ pub use clock::{Clock, FakeClock};
 pub use covers::{Cover, Covers};
 pub use input::{Button, Command, Context, Press, PressDetector};
 pub use keyboard::{Key, Keyboard, Layer};
-pub use nav::{App, Effect, ListPage, Page, Row, Switch, Tone};
+pub use nav::{App, Effect, Ending, ListPage, Page, Row, SCREEN_OFF_AFTER, Switch, Tone};
 pub use order::{Order, PlayMode};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};
 pub use wifi::{FakeWifi, Wifi};

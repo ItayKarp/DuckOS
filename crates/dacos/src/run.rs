@@ -25,9 +25,11 @@ use dacos_audio::{Request, Service, Volume};
 use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, Today, build, catalog, refresh};
 use dacos_events::Event;
 use dacos_library::{LibIndex, ScanOptions, scan};
+use dacos_ui_model::battery::{Charge, Gauge};
 use dacos_ui_model::catalog::TrackId;
 use dacos_ui_model::{PlayMode, PlayedFrom, Player, PlayerState};
 
+use crate::last::{Keeper, Last};
 use crate::playlog::{self, About, PlayLog};
 
 pub struct Options {
@@ -38,9 +40,13 @@ pub struct Options {
     pub data: Option<PathBuf>,
     /// Where the index is kept, if not in the data folder.
     pub library: Option<PathBuf>,
-    pub volume: u8,
+    /// The level to begin at: if not given, the last one, but not a loud one.
+    pub volume: Option<u8>,
     pub ceiling: u8,
-    pub seconds: u32,
+    /// How long it runs: if not given, until the player is turned off.
+    pub seconds: Option<u32>,
+    /// The stock player is not running behind it, but can be started.
+    pub alone: bool,
     pub device: PathBuf,
 }
 
@@ -71,6 +77,32 @@ pub struct RealPlayer {
     order: Arc<[usize]>,
     /// Where the mode is remembered.
     mode_file: Option<PathBuf>,
+    /// Which of `sent` is on.
+    at_sent: usize,
+    from: PlayedFrom,
+    /// The tracks sent, for `keeper`.
+    tracks: Arc<[TrackId]>,
+    keeper: Option<Keeper>,
+    /// What `keeper` was last given, and how long until it is given more.
+    kept: Last,
+    keep_in_ms: Option<u32>,
+}
+
+/// The volume DACOS begins at is no louder than this, whatever it was when
+/// it was last on: 30 dB below full. Other earphones may be in it by now.
+const LOUDEST_START: u8 = 40;
+/// Another song, a pause or another mode is kept this soon.
+const KEEP_CHANGE_MS: u32 = 1_000;
+/// The place in the song and the volume are kept this often while they
+/// change.
+const KEEP_PLACE_MS: u32 = 15_000;
+
+/// The volume to begin at, if the listener did not say one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn first_volume(last: Option<&Last>) -> u8 {
+    last.map_or(crate::play::DEFAULT_VOLUME, |last| {
+        last.volume.min(LOUDEST_START)
+    })
 }
 
 /// One queue as it was sent to the audio thread.
@@ -86,6 +118,9 @@ struct Round {
     /// The chosen track's play has been written. If it comes round again
     /// (Previous, back to it) that time was not a choice.
     start_logged: bool,
+    /// The track it starts with was begun before DACOS was last turned off,
+    /// and its play now has not been written yet.
+    taken_up: bool,
 }
 
 /// Queues remembered for the log. Two would do: the one playing and the one
@@ -116,7 +151,125 @@ impl RealPlayer {
             ahead: Arc::default(),
             order: Arc::default(),
             mode_file: None,
+            at_sent: 0,
+            from: PlayedFrom::default(),
+            tracks: Arc::default(),
+            keeper: None,
+            kept: Last::default(),
+            keep_in_ms: None,
         }
+    }
+
+    /// Takes up `last`, paused, and keeps where it is in `file` from here on.
+    /// `length_ms` says how long a track is.
+    pub fn remembering_place(
+        mut self,
+        file: PathBuf,
+        last: Option<Last>,
+        length_ms: impl Fn(TrackId) -> u32,
+    ) -> RealPlayer {
+        let last = last.map(|last| last.of_those(|track| self.paths.contains_key(&track)));
+        if let Some(last) = last.filter(|last| !last.tracks.is_empty()) {
+            // Loop One too: its song is still the one that is on.
+            self.set_mode(last.mode);
+            let tracks: Vec<(TrackId, u32)> =
+                last.tracks.iter().map(|&t| (t, length_ms(t))).collect();
+            let queue = last.tracks.iter().map(|t| self.paths[t].clone()).collect();
+            self.sent = (0..tracks.len()).collect();
+            self.tracks = last.tracks.clone();
+            self.queue = tracks;
+            self.from = last.from;
+            self.at_sent = last.at;
+            let (track, length) = self.queue[last.at];
+            self.state.track = Some(track);
+            self.state.duration_ms = length;
+            self.state.position_ms = last.position_ms.min(length);
+            self.order = last.order.clone();
+            let at = last.order.iter().position(|&place| place == last.at);
+            self.state.queue_index = if self.shuffled() {
+                at.unwrap_or(0)
+            } else {
+                last.at
+            };
+            self.state.queue_len = self.queue.len();
+            self.sent_a_queue(last.at, true);
+            self.service.send(Request::Resume {
+                queue,
+                start: last.at,
+                order: last.order.to_vec(),
+                position_ms: last.position_ms,
+            });
+        }
+        self.kept = self.place();
+        self.keeper = Some(Keeper::start(file));
+        self
+    }
+
+    /// Notes that the queue goes to the audio thread, for the log.
+    fn sent_a_queue(&mut self, start: usize, taken_up: bool) {
+        self.plays_sent += 1;
+        self.awaiting = Some(self.plays_sent);
+        self.rounds.push_back(Round {
+            play: self.plays_sent,
+            tracks: self.sent.iter().map(|&at| self.queue[at]).collect(),
+            start,
+            from: self.from,
+            // It was chosen when it was begun, and that has been written.
+            start_logged: taken_up,
+            taken_up,
+        });
+        while self.rounds.len() > ROUNDS_KEPT {
+            self.rounds.pop_front();
+        }
+    }
+
+    /// Where it is, to be kept.
+    fn place(&self) -> Last {
+        let state = &self.state;
+        let ended = !state.playing && state.position_ms >= state.duration_ms;
+        Last {
+            volume: state.volume,
+            mode: state.mode,
+            from: self.from,
+            tracks: self.tracks.clone(),
+            at: self.at_sent,
+            // Not at the end of a song with nothing after it.
+            position_ms: if ended { 0 } else { state.position_ms },
+            order: if self.shuffled() {
+                self.order.clone()
+            } else {
+                Arc::default()
+            },
+        }
+    }
+
+    /// Has it kept, when it is time to.
+    fn keep_place(&mut self, elapsed_ms: u32) {
+        let Some(keeper) = &self.keeper else {
+            return;
+        };
+        let now = self.place();
+        if now == self.kept {
+            self.keep_in_ms = None;
+            return;
+        }
+        let only_further = now.at == self.kept.at
+            && now.mode == self.kept.mode
+            && Arc::ptr_eq(&now.tracks, &self.kept.tracks)
+            && self.state.playing;
+        let soon = if only_further {
+            KEEP_PLACE_MS
+        } else {
+            KEEP_CHANGE_MS
+        };
+        let left = self.keep_in_ms.map_or(soon, |left| left.min(soon));
+        if left > elapsed_ms {
+            self.keep_in_ms = Some(left - elapsed_ms);
+            return;
+        }
+        self.keep_in_ms = None;
+        keeper.keep(now.clone());
+        self.kept = now;
     }
 
     /// Takes up the mode kept in `file`, and keeps every change of it there.
@@ -164,8 +317,19 @@ impl RealPlayer {
             };
             let chosen = played.index == round.start && !round.start_logged;
             round.start_logged |= chosen;
+            let mut played = played.clone();
+            if played.index == round.start && std::mem::take(&mut round.taken_up) {
+                // Skipped soon after DACOS was turned on is not a song given
+                // up early: the rest of it was heard before that.
+                if matches!(
+                    played.end,
+                    dacos_audio::End::Skipped | dacos_audio::End::Replaced
+                ) {
+                    played.end = dacos_audio::End::Stopped;
+                }
+            }
             let event = playlog::event_for(
-                played,
+                &played,
                 &About {
                     track,
                     known_length_ms,
@@ -211,6 +375,7 @@ impl RealPlayer {
             .copied()
             .unwrap_or(self.state.queue_index);
         let (track, length_ms) = self.queue[at];
+        self.at_sent = status.index;
         self.state.track = Some(track);
         self.order = status.order.clone();
         (self.state.queue_index, self.state.queue_len) = if self.shuffled() {
@@ -249,6 +414,10 @@ impl Player for RealPlayer {
         self.queue.get(place).map(|&(track, _)| track)
     }
 
+    fn playing_from(&self) -> PlayedFrom {
+        self.from
+    }
+
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
         // Only what has a file goes to the audio thread; the interface's
         // queue keeps every entry, so positions are translated.
@@ -284,18 +453,10 @@ impl Player for RealPlayer {
         self.state.position_ms = 0;
         self.state.duration_ms = self.queue[at].1;
         self.state.playing = true;
-        self.plays_sent += 1;
-        self.awaiting = Some(self.plays_sent);
-        self.rounds.push_back(Round {
-            play: self.plays_sent,
-            tracks: self.sent.iter().map(|&at| self.queue[at]).collect(),
-            start: start_sent,
-            from,
-            start_logged: false,
-        });
-        while self.rounds.len() > ROUNDS_KEPT {
-            self.rounds.pop_front();
-        }
+        self.from = from;
+        self.at_sent = start_sent;
+        self.tracks = self.sent.iter().map(|&at| self.queue[at].0).collect();
+        self.sent_a_queue(start_sent, false);
         self.service.send(Request::Play {
             queue: paths,
             start: start_sent,
@@ -337,14 +498,23 @@ impl Player for RealPlayer {
         }
     }
 
-    fn tick(&mut self, _elapsed_ms: u32) {
+    fn tick(&mut self, elapsed_ms: u32) {
         self.refresh();
         self.log_played();
+        self.keep_place(elapsed_ms);
     }
 }
 
 impl Drop for RealPlayer {
     fn drop(&mut self) {
+        // Where it is, before stopping loses it.
+        self.refresh();
+        if let Some(keeper) = &self.keeper {
+            let now = self.place();
+            if now != self.kept {
+                keeper.keep(now);
+            }
+        }
         // What is playing when DACOS is closed is a play too: stopped, which
         // the recommender does not hold against the track.
         self.service.stop();
@@ -429,6 +599,9 @@ pub fn index_for(music: &Path, library: Option<&Path>) -> Result<(LibIndex, bool
 /// has been listened to, and the log to write plays to.
 pub struct Start {
     pub index: LibIndex,
+    /// Track ids will mean the same tracks the next time.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub index_kept: bool,
     pub today: Today,
     /// Plays read from the log.
     pub heard: usize,
@@ -437,7 +610,7 @@ pub struct Start {
 }
 
 /// The folder DACOS keeps its own files in.
-fn data_folder(options: &Options) -> PathBuf {
+pub fn data_folder(options: &Options) -> PathBuf {
     options
         .data
         .clone()
@@ -550,6 +723,7 @@ pub fn start_from(
     );
     Start {
         index,
+        index_kept,
         today,
         heard: events.len(),
         log,
@@ -644,13 +818,23 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             let ahead = time.ahead();
             let offset = ahead.load(Ordering::Relaxed);
             let Start {
-                index, today, log, ..
+                index,
+                index_kept,
+                today,
+                log,
+                ..
             } = start(options, now, offset)?;
             let shown = catalog(&index, Some(&today), now, offset);
             // Set by the radio code while headphones are connected; read by
             // the playback thread, which then plays to them and not the DAC.
             let to_bluetooth = Arc::new(AtomicBool::new(false));
             let wanted = to_bluetooth.clone();
+            let last_file = data_folder(options).join("last");
+            let last = Last::read(&last_file);
+            let volume = options
+                .volume
+                .unwrap_or_else(|| first_volume(last.as_ref()));
+            println!("volume   {volume}");
             let service = Service::spawn(
                 move || {
                     let dac = AlsaOutput::open("hw:0", "hw:0,0")?;
@@ -661,26 +845,52 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                         wanted.clone(),
                     )) as Box<dyn Output>)
                 },
-                Volume::new(options.volume, options.ceiling),
+                Volume::new(volume, options.ceiling),
             );
             let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
             if let Some(log) = log {
                 player = player.logging_to(log, ahead);
             }
             player = player.remembering_mode(data_folder(options).join("play-mode"));
+            if index_kept {
+                let length_ms = |track| {
+                    shown
+                        .track(track)
+                        .map_or(0, |t| u32::from(t.duration_s) * 1000)
+                };
+                player = player.remembering_place(last_file, last, length_ms);
+            }
             let covers = Sources::new(&shown, &index, &options.music);
             let mut app = App::new(shown, Box::new(player))
                 .with_brightness(brightness)
                 // Without the commit, which is for the log.
                 .with_version(env!("DACOS_VERSION").split(' ').next().unwrap_or(""))
-                .with_clock(Box::new(time));
+                .with_clock(Box::new(time))
+                .with_battery(Box::new(Supplies("/sys/class/power_supply".into())));
+            if options.alone {
+                app = app.with_stock();
+            }
+            let timeout = data_folder(options).join("screen-off-after");
+            app = app.with_screen_off_after(
+                screen_off_after(&timeout),
+                Box::new(move |after_s| keep_screen_off_after(&timeout, after_s)),
+            );
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.
             let radio = dacos_bt::Config {
                 sound: to_bluetooth,
                 ..dacos_bt::Config::default()
             };
-            match dacos_bt::BluezBluetooth::start(radio) {
+            // The system has it ready some 15 s after it was turned on, and
+            // turns the radio off as the last thing it does about it.
+            let ready = Path::new("/tmp/bt_init_ok");
+            let radio = if ready.exists() {
+                dacos_bt::BluezBluetooth::start(radio)
+            } else {
+                println!("bluetooth not ready yet: waiting for it");
+                Ok(dacos_bt::BluezBluetooth::start_when_ready(radio, ready))
+            };
+            match radio {
                 Ok(radio) => {
                     use dacos_ui_model::bluetooth::{Bluetooth, Power};
                     let on = radio.state().power == Power::On;
@@ -724,7 +934,6 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 Some(data_folder(options).join("covers")),
                 behind_the_music,
             )));
-            ui.set_battery(battery_percent().unwrap_or(0));
             Ok::<Ui, String>(ui)
         })();
         if ui.is_ok() {
@@ -748,29 +957,63 @@ pub fn run(_options: &Options) -> Result<crate::fbdemo::Report, String> {
     Err("dacos run needs the player's panel and sound card; on this system use the simulator (dacos-sim)".into())
 }
 
-/// The battery's charge.
+/// How long the screen stays on that nobody touches, unless something else
+/// was chosen in Settings.
+const USUAL_SCREEN_OFF_AFTER: Option<u32> = Some(30);
+
+/// The time kept in `file`, in seconds, or "never".
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn screen_off_after(file: &Path) -> Option<u32> {
+    let kept = std::fs::read_to_string(file).unwrap_or_default();
+    let kept = match kept.trim() {
+        "never" => Some(None),
+        seconds => seconds.parse().ok().map(Some),
+    };
+    // Only what could have been chosen: a spoilt file must not leave a
+    // screen that goes off at once.
+    kept.filter(|kept| {
+        dacos_ui_model::SCREEN_OFF_AFTER
+            .iter()
+            .any(|(s, _)| s == kept)
+    })
+    .unwrap_or(USUAL_SCREEN_OFF_AFTER)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_screen_off_after(file: &Path, after_s: Option<u32>) {
+    let text = after_s.map_or("never".to_string(), |s| s.to_string());
+    if let Err(why) = std::fs::write(file, text) {
+        println!("  the time until the screen goes off is not kept: {why}");
+    }
+}
+
+/// The power supplies as Linux lists them: a folder each.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Supplies(PathBuf);
+
+/// The battery's charge, and whether the cable is in.
 ///
 /// Other power supplies (mains, the USB port) have a `capacity` file too,
 /// so only ones that call themselves a battery are read. The Variations V1
 /// lists two: `battery`, the fuel gauge, and `axp_battery`, the power chip's
 /// own, which always says 0. The highest reading is the real one.
-#[cfg(target_os = "linux")]
-fn battery_percent() -> Option<u8> {
-    let supplies = std::fs::read_dir("/sys/class/power_supply").ok()?;
-    supplies
-        .flatten()
-        .filter_map(|supply| {
-            let kind = std::fs::read_to_string(supply.path().join("type")).ok()?;
-            if kind.trim() != "Battery" {
-                return None;
+impl Gauge for Supplies {
+    fn read(&mut self) -> Option<Charge> {
+        let mut percent = None;
+        let mut plugged = false;
+        for supply in std::fs::read_dir(&self.0).ok()?.flatten() {
+            let says = |file: &str| std::fs::read_to_string(supply.path().join(file));
+            let number = |file: &str| says(file).ok()?.trim().parse::<u8>().ok();
+            match says("type").unwrap_or_default().trim() {
+                "Battery" => percent = percent.max(number("capacity")),
+                _ => plugged |= number("online") == Some(1),
             }
-            std::fs::read_to_string(supply.path().join("capacity"))
-                .ok()?
-                .trim()
-                .parse::<u8>()
-                .ok()
+        }
+        Some(Charge {
+            percent: percent?.min(100),
+            plugged,
         })
-        .max()
+    }
 }
 
 #[cfg(test)]
@@ -845,6 +1088,46 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn the_real_battery_is_read_and_the_cable_noticed() {
+        let folder = folder("run-supplies");
+        let supply = |name: &str, files: &[(&str, &str)]| {
+            std::fs::create_dir_all(folder.join(name)).unwrap();
+            for (file, says) in files {
+                std::fs::write(folder.join(name).join(file), says).unwrap();
+            }
+        };
+        // As the player lists them.
+        supply("ac", &[("type", "Mains\n"), ("online", "0\n")]);
+        supply("usb", &[("type", "USB\n"), ("online", "0\n")]);
+        supply("axp_battery", &[("type", "Battery\n"), ("capacity", "0\n")]);
+        let mut supplies = Supplies(folder.clone());
+        supply("battery", &[("type", "Battery\n"), ("capacity", "92\n")]);
+        let says = |percent, plugged| Some(Charge { percent, plugged });
+        assert_eq!(supplies.read(), says(92, false));
+        supply("usb", &[("online", "1\n")]);
+        assert_eq!(supplies.read(), says(92, true));
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(supplies.read(), None);
+    }
+
+    #[test]
+    fn the_time_until_the_screen_goes_off_is_kept() {
+        let name = format!("dacos-screen-off-{}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(screen_off_after(&file), Some(30), "before any was chosen");
+        for (after_s, _) in dacos_ui_model::SCREEN_OFF_AFTER {
+            keep_screen_off_after(&file, after_s);
+            assert_eq!(screen_off_after(&file), after_s);
+        }
+        for spoilt in ["", "0", "1", "-5", "soon"] {
+            std::fs::write(&file, spoilt).unwrap();
+            assert_eq!(screen_off_after(&file), Some(30), "{spoilt:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
@@ -978,6 +1261,109 @@ mod tests {
         second.set_mode(PlayMode::LoopOne);
         drop(second);
         assert_eq!(player().state().mode, PlayMode::InOrder);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn it_is_taken_up_where_it_was_paused_and_no_louder_than_is_safe() {
+        use dacos_events::Kind;
+
+        let data = folder("run-last");
+        std::fs::create_dir_all(&data).unwrap();
+        let (file, log_path) = (data.join("last"), data.join("events.log"));
+        let tracks: Vec<_> = (0..4).map(|t| (t, 30_000)).collect();
+        let songs: HashMap<_, _> = (0..4)
+            .map(|t| (t, wav(&format!("last-{t}.wav"), 30)))
+            .collect();
+        let player = |paths: HashMap<TrackId, PathBuf>| {
+            let last = Last::read(&file);
+            let service = Service::spawn(
+                || Ok(Box::new(Quiet) as Box<dyn Output>),
+                Volume::new(first_volume(last.as_ref()), 100),
+            );
+            RealPlayer::new(service, paths)
+                .logging_to(PlayLog::open(&log_path).unwrap(), Arc::default())
+                .remembering_mode(data.join("play-mode"))
+                .remembering_place(file.clone(), last, |_| 30_000)
+        };
+
+        // Shuffled, from a mix, some way into the second song.
+        let mut first = player(songs.clone());
+        assert_eq!(first.state().track, None, "nothing to take up");
+        first.set_mode(PlayMode::Shuffle);
+        first.play_queue(tracks, 1, PlayedFrom::Mix(2));
+        until(&mut first, "the song", |s| s.position_ms > 0);
+        first.next();
+        until(&mut first, "the second", |s| {
+            s.queue_index == 1 && s.position_ms > 1_000
+        });
+        first.set_volume(70);
+        let was = until(&mut first, "the volume", |s| s.volume == 70);
+        let order: Vec<_> = (0..4).map(|at| first.queued(at)).collect();
+        // The battery runs out: nothing is ended, and what is on the card is
+        // what there is.
+        first.tick(KEEP_PLACE_MS);
+        let waited = Instant::now();
+        while Last::read(&file).is_none_or(|l| l.volume != 70) {
+            assert!(waited.elapsed() < Duration::from_secs(5), "it is kept");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let cut = Last::read(&file).unwrap();
+        assert!(cut.position_ms >= was.position_ms);
+        assert_eq!(cut.tracks[cut.at], was.track.unwrap());
+
+        // Turned off as it should be: exactly where it was.
+        first.toggle();
+        let was = until(&mut first, "the pause", |s| !s.playing);
+        drop(first);
+
+        let mut second = player(songs.clone());
+        for _ in 0..20 {
+            second.tick(16);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let now = second.state();
+        assert_eq!(
+            now,
+            PlayerState {
+                volume: 40,
+                ..was.clone()
+            }
+        );
+        assert_eq!(second.playing_from(), PlayedFrom::Mix(2));
+        let again: Vec<_> = (0..4).map(|at| second.queued(at)).collect();
+        assert_eq!(again, order, "the same songs to come");
+        second.toggle();
+        let now = until(&mut second, "it to go on", |s| {
+            s.playing && s.position_ms > was.position_ms
+        });
+        assert_eq!(now.track, was.track);
+        // Skipped at once: that is no judgement of a song half heard before.
+        second.next();
+        until(&mut second, "the next", |s| {
+            s.position_ms > 0 && s.queue_index == 2
+        });
+        drop(second);
+        let plays = playlog::read(&log_path).unwrap();
+        let ends: Vec<_> = plays.iter().map(|p| p.kind).collect();
+        assert_eq!(
+            ends,
+            [Kind::Skipped, Kind::Stopped, Kind::Stopped, Kind::Stopped]
+        );
+        assert!(!plays[2].user_started);
+        assert_eq!(plays[2].subject, was.track.unwrap());
+
+        // The song that was on has gone from the card, and then all have.
+        let on = Last::read(&file).unwrap();
+        let mut fewer = songs;
+        fewer.remove(&on.tracks[on.at]);
+        let third = player(fewer);
+        assert_eq!(third.state().queue_len, 3);
+        assert_eq!(third.state().position_ms, 0);
+        drop(third);
+        let none = player(HashMap::new());
+        assert_eq!(none.state().track, None);
+        drop(none);
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -1134,9 +1520,10 @@ mod tests {
             music: music.clone(),
             data: Some(blocked.clone()),
             library: None,
-            volume: 20,
+            volume: Some(20),
             ceiling: 100,
-            seconds: 1,
+            seconds: Some(1),
+            alone: false,
             device: "/dev/null".into(),
         };
         let got = start(&options, 1_797_715_800, 0).unwrap();

@@ -71,7 +71,7 @@ The research inverted the project's centre of gravity. On this device the kernel
 - MQA; DSD (until the hardware's native support is understood).
 - A commercial product. Several components are licensed for non-commercial use only (§9).
 - Designing hardware. The v0.1 board is archived.
-- Replacing the bootloader or recovery OS, verified boot, or signed updates.
+- Replacing the bootloader or recovery OS, verified boot, or signed firmware. (Updates of DACOS itself over Wi-Fi are to be signed: FR-SYS-8.)
 - aptX Lossless / Adaptive, LC3 / LE Audio, HiBy UAT.
 - Copying Apple's assets or trade dress: no SF fonts, SF Symbols, Apple sounds, or on-screen click wheel.
 - The 2019 TempoTec V1 and V1-A. They are different machines.
@@ -221,6 +221,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-SYS-5 | DACOS's own root filesystem with a Rust PID 1, shipped as a `.upt`. | P1 |
 | FR-SYS-6 | Date, time and time zone, set by hand in Settings; every zone comes with DACOS. | P1 |
 | FR-SYS-7 | First-time setup after installing: Wi-Fi, only to set the clock, with a way to go on without it; then the language; then the time zone. Without Wi-Fi the time is set by hand. | P1 |
+| FR-SYS-8 | With Wi-Fi connected, look for a newer DACOS, say so once, and install it from Settings with nothing plugged in. Signed; never unasked; a version that does not work is replaced by the one before. ([Plan](update-plan.md)) | P1 |
 
 ---
 
@@ -343,7 +344,7 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 ## 10. Open questions
 
 1. **Q1, button mapping.** Is "Previous/Next move focus, Play selects, long-press Play goes back" comfortable in real use, or should the volume keys scroll in lists?
-2. **Q2, sharing.** Will DACOS ever be published? That decides whether GPLv3, the non-commercial model licence and vendor blobs matter.
+2. **Q2, sharing.** Will DACOS ever be published? **Yes** (the owner, 2026-12-20); what that asks for is in [update-plan.md §11](update-plan.md#11-before-duckos-becomes-public). It decides whether GPLv3, the non-commercial model licence and vendor blobs matter.
 3. **Q3, scripts.** Which non-Latin scripts appear in the library's tags (Hebrew, Cyrillic, CJK)? This decides how much the text path costs and may decide Slint vs LVGL.
 4. **Q4, history sources.** Which exports exist to bootstrap from: Spotify extended history, Last.fm, ListenBrainz, Music.app?
 5. **Q5, ListenBrainz.** Token-only, or opt into submitting listens for collaborative-filtering recommendations (listens become public)?

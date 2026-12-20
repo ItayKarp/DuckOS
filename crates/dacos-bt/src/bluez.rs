@@ -23,7 +23,7 @@
 //! already registered and accepts ("just works" pairing, no codes).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -277,6 +277,47 @@ impl BluezBluetooth {
         BluezBluetooth::begin(bus, config, false)
     }
 
+    /// For a system that is still starting: Bluetooth is ready once the file
+    /// `ready` is there. Until then the switch can be tapped, and what it
+    /// was set to is done as soon as it can be. If the file has not come
+    /// after a minute the switch says "not available", and whatever there is
+    /// is taken as soon as it is there.
+    pub fn start_when_ready(config: Config, ready: &Path) -> BluezBluetooth {
+        BluezBluetooth::start_when_ready_within(config, ready, READY_WITHIN)
+    }
+
+    /// The same with another time than a minute.
+    pub fn start_when_ready_within(
+        config: Config,
+        ready: &Path,
+        within: Duration,
+    ) -> BluezBluetooth {
+        let shared = Arc::new(Mutex::new(Shared {
+            state: State {
+                power: Power::Off,
+                ..State::default()
+            },
+            ..Shared::default()
+        }));
+        let state = shared.lock().unwrap().state.clone();
+        let (requests, inbox) = channel();
+        let (for_thread, ready) = (shared.clone(), ready.to_owned());
+        let worker = std::thread::Builder::new()
+            .name("bluetooth".into())
+            .stack_size(256 * 1024)
+            .spawn(move || when_ready(config, &ready, within, for_thread, &inbox))
+            .ok();
+        BluezBluetooth {
+            state,
+            asked: 0,
+            wanted: false,
+            seen_change: 0,
+            shared,
+            requests,
+            worker,
+        }
+    }
+
     fn begin(mut bus: Bus, config: Config, reopen: bool) -> Result<BluezBluetooth> {
         let first = snapshot(&mut bus, &config.adapter)?;
         if !first.adapter {
@@ -287,31 +328,13 @@ impl BluezBluetooth {
         }
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (requests, inbox) = channel();
-        let mut worker = Worker {
-            bus,
-            config,
-            shared: shared.clone(),
-            // What DACOS switched on, it switches off when it goes.
-            found_on: first.powered,
-            snapshot: first,
-            turning: None,
-            powers: 0,
-            scan_until: None,
-            attempts: HashMap::new(),
-            failed: HashSet::new(),
-            order: Vec::new(),
-            misses: 0,
-            alive: true,
-            reopen,
-            ended: false,
-            since: Instant::now(),
-        };
+        let mut worker = Worker::new(bus, config, shared.clone(), first, reopen);
         worker.publish();
         let state = shared.lock().unwrap().state.clone();
         let handle = std::thread::Builder::new()
             .name("bluetooth".into())
             .stack_size(256 * 1024)
-            .spawn(move || worker.run(inbox))
+            .spawn(move || worker.run(&inbox, Vec::new()))
             .map_err(Error::Io)?;
         Ok(BluezBluetooth {
             state,
@@ -469,8 +492,93 @@ struct Worker {
     since: Instant,
 }
 
+/// How long the system may take to have Bluetooth ready: it takes 15 s.
+const READY_WITHIN: Duration = Duration::from_secs(60);
+
+/// Waits for Bluetooth to be there, and then sees to it.
+fn when_ready(
+    config: Config,
+    ready: &Path,
+    within: Duration,
+    shared: Arc<Mutex<Shared>>,
+    inbox: &Receiver<Request>,
+) {
+    let began = Instant::now();
+    let mut tapped: Vec<Request> = Vec::new();
+    let mut powers = 0;
+    let mut given_up = false;
+    loop {
+        match inbox.recv_timeout(config.poll_off.min(Duration::from_secs(1))) {
+            Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(request @ Request::Power(_)) => tapped.push(request),
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !given_up && began.elapsed() >= within {
+            given_up = true;
+            eprintln!("bluetooth not ready after {} s", within.as_secs());
+            // What was asked for is not done by surprise later on.
+            powers += tapped.len() as u64;
+            tapped.clear();
+            if let Ok(mut shared) = shared.lock() {
+                shared.state.power = Power::Unavailable;
+                shared.settled = powers;
+                shared.change += 1;
+            }
+        }
+        if !given_up && !ready.exists() {
+            continue;
+        }
+        let Ok(mut bus) = Bus::connect(&config.socket) else {
+            continue;
+        };
+        match snapshot(&mut bus, &config.adapter) {
+            Ok(first) if first.adapter => {
+                eprintln!(
+                    "bluetooth ready, {:.1} s after it was looked for",
+                    began.elapsed().as_secs_f32()
+                );
+                let mut worker = Worker::new(bus, config, shared, first, true);
+                worker.powers = powers;
+                worker.publish();
+                worker.run(inbox, tapped);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Worker {
-    fn run(mut self, inbox: Receiver<Request>) {
+    fn new(
+        bus: Bus,
+        config: Config,
+        shared: Arc<Mutex<Shared>>,
+        first: Snapshot,
+        reopen: bool,
+    ) -> Worker {
+        Worker {
+            bus,
+            config,
+            shared,
+            // What DACOS switched on, it switches off when it goes.
+            found_on: first.powered,
+            snapshot: first,
+            turning: None,
+            powers: 0,
+            scan_until: None,
+            attempts: HashMap::new(),
+            failed: HashSet::new(),
+            order: Vec::new(),
+            misses: 0,
+            alive: true,
+            reopen,
+            ended: false,
+            since: Instant::now(),
+        }
+    }
+
+    /// `early` is what was asked for before there was anyone to ask.
+    fn run(mut self, inbox: &Receiver<Request>, mut early: Vec<Request>) {
         while !self.ended {
             let busy = self.alive && (self.snapshot.powered || self.turning.is_some());
             let wait = if busy {
@@ -478,11 +586,14 @@ impl Worker {
             } else {
                 self.config.poll_off
             };
-            let mut requests: Vec<Request> = match inbox.recv_timeout(wait) {
-                Ok(request) => vec![request],
-                Err(RecvTimeoutError::Timeout) => Vec::new(),
-                Err(RecvTimeoutError::Disconnected) => vec![Request::Stop],
-            };
+            let mut requests = std::mem::take(&mut early);
+            if requests.is_empty() {
+                match inbox.recv_timeout(wait) {
+                    Ok(request) => requests.push(request),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => requests.push(Request::Stop),
+                }
+            }
             requests.extend(inbox.try_iter());
             // Of several taps on the switch only the last counts: the radio
             // is not taken through all of them.

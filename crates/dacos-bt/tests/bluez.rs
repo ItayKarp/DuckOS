@@ -893,3 +893,69 @@ fn the_bus_is_connected_to_again_after_it_goes() {
     drop(radio);
     let _ = std::fs::remove_file(&socket);
 }
+
+#[test]
+fn a_system_that_is_still_starting_is_waited_for_and_a_tap_is_not_lost() {
+    let folder = std::env::temp_dir().join(format!("dacos-bt-ready-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(&folder).unwrap();
+    let (socket, ready) = (folder.join("bus"), folder.join("ready"));
+    let model = Arc::new(Mutex::new(Model {
+        devices: neighbourhood(),
+        ..Model::default()
+    }));
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let serving = model.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let model = serving.clone();
+            std::thread::spawn(move || serve(stream, model));
+        }
+    });
+    let config = || Config {
+        socket: socket.clone(),
+        ..config()
+    };
+
+    // BlueZ answers already, but whoever started it is not done with it.
+    let mut radio = BluezBluetooth::start_when_ready(config(), &ready);
+    assert_eq!(radio.state().power, Power::Off);
+    radio.set_power(true);
+    assert!(radio.state().power.is_on(), "the switch answers");
+    std::thread::sleep(Duration::from_millis(200));
+    radio.tick(16);
+    assert!(radio.state().power.is_on());
+    assert!(calls(&model).is_empty(), "it is left alone");
+    std::fs::write(&ready, "").unwrap();
+    until(&mut radio, "the radio on", |s| s.power == Power::On);
+    drop(radio);
+
+    // It never says it is ready: the switch does, and what was asked for is
+    // not done later on. What there is is taken all the same.
+    std::fs::remove_file(&ready).unwrap();
+    std::fs::remove_file(&socket).unwrap();
+    let soon = Duration::from_millis(100);
+    let mut radio = BluezBluetooth::start_when_ready_within(config(), &ready, soon);
+    radio.set_power(true);
+    until(&mut radio, "no radio", |s| s.power == Power::Unavailable);
+    radio.set_power(true);
+    assert_eq!(radio.state().power, Power::Unavailable);
+    let before = switched(&model);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let serving = model.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let model = serving.clone();
+            std::thread::spawn(move || serve(stream, model));
+        }
+    });
+    until(&mut radio, "the radio, off", |s| s.power == Power::Off);
+    std::thread::sleep(Duration::from_millis(150));
+    radio.tick(16);
+    assert_eq!(radio.state().power, Power::Off);
+    assert_eq!(switched(&model), before);
+    let began = std::time::Instant::now();
+    drop(radio);
+    assert!(began.elapsed() < Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(&folder);
+}

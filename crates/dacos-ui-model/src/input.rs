@@ -52,6 +52,8 @@ pub enum Command {
     NextMode,
     /// Turn the screen off and lock touch, or back on. Buttons stay live.
     ToggleScreen,
+    /// Asks whether to power off or restart. Also with the screen off.
+    PowerMenu,
 }
 
 /// The default key mapping.
@@ -64,7 +66,8 @@ pub fn map(button: Button, press: Press, context: Context) -> Option<Command> {
         (VolumeDown, _, _) => C::VolumeDown,
 
         (Power, Press::Short, _) => C::ToggleScreen,
-        (Power, _, _) => return None, // long press: power menu, not built yet
+        (Power, Press::Long, _) => C::PowerMenu,
+        (Power, Press::Repeat, _) => return None,
 
         // Lists: Previous / Next move the focus, Play selects, long Play goes back.
         (Previous, Press::Short | Press::Repeat, Context::List) => C::Up,

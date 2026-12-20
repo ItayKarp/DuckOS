@@ -45,6 +45,15 @@ pub enum Request {
         queue: Vec<PathBuf>,
         start: usize,
     },
+    /// Replace the queue with one from before, paused at `position_ms` of
+    /// the track at `start`. `order` is how it was shuffled. No file is
+    /// opened, and no sound device, until it is to play.
+    Resume {
+        queue: Vec<PathBuf>,
+        start: usize,
+        order: Vec<usize>,
+        position_ms: u32,
+    },
     /// Pause, or carry on. After the end of the queue: play the track it
     /// rests on again.
     Toggle,
@@ -241,7 +250,10 @@ struct Worker {
     /// of several skips in a row only the last one's track is.
     to_open: bool,
     paused: bool,
-    /// Frames of the current track sent to the card.
+    /// Where in the current track playing began: not at its start only if it
+    /// was taken up from before.
+    from_ms: u32,
+    /// Frames of it sent to the card since.
     frames: u64,
     /// When the current track was started.
     started: SystemTime,
@@ -278,6 +290,7 @@ impl Worker {
             decoder: None,
             to_open: false,
             paused: false,
+            from_ms: 0,
             frames: 0,
             started: SystemTime::UNIX_EPOCH,
             heard_before_ms: 0,
@@ -291,6 +304,11 @@ impl Worker {
     }
 
     fn position_ms(&self) -> u32 {
+        self.from_ms.saturating_add(self.played_ms())
+    }
+
+    /// How much has been played since [`Worker::from_ms`].
+    fn played_ms(&self) -> u32 {
         if self.rate == 0 {
             0
         } else {
@@ -305,7 +323,7 @@ impl Worker {
 
     /// How much of the current track has been heard, every time through.
     fn heard_ms(&self) -> u32 {
-        self.heard_before_ms.saturating_add(self.position_ms())
+        self.heard_before_ms.saturating_add(self.played_ms())
     }
 
     fn publish(&self) {
@@ -352,6 +370,7 @@ impl Worker {
         self.decoder = None;
         self.to_open = true;
         self.paused = false;
+        self.from_ms = 0;
         self.frames = 0;
         self.length_ms = 0;
         self.heard_before_ms = 0;
@@ -431,9 +450,23 @@ impl Worker {
             if !again {
                 self.started = SystemTime::now();
             }
-            let decoder = match Decoder::open(&path) {
+            let mut opened = Decoder::open(&path);
+            if self.from_ms > 0
+                && let Ok(decoder) = opened.as_mut()
+            {
+                match decoder.seek(self.from_ms) {
+                    Ok(there) => self.from_ms = there,
+                    // The file is another one by now, or cannot do it.
+                    Err(_) => {
+                        self.from_ms = 0;
+                        opened = Decoder::open(&path);
+                    }
+                }
+            }
+            let decoder = match opened {
                 Ok(decoder) => decoder,
                 Err(why) => {
+                    self.from_ms = 0;
                     self.failed(path, why);
                     self.give_up_on(&mut again);
                     if self.pass_over() {
@@ -516,6 +549,25 @@ impl Worker {
                 self.order.begin(self.queue.len(), start);
                 if !self.queue.is_empty() {
                     self.begin();
+                }
+            }
+            Request::Resume {
+                queue,
+                start,
+                order,
+                position_ms,
+            } => {
+                self.silence();
+                self.close(End::Replaced);
+                self.queue = queue;
+                self.error = None;
+                self.plays += 1;
+                self.broken = 0;
+                self.order.resume(self.queue.len(), start, &order);
+                if !self.queue.is_empty() {
+                    self.begin();
+                    self.paused = true;
+                    self.from_ms = position_ms;
                 }
             }
             Request::Toggle => {

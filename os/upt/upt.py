@@ -26,6 +26,9 @@ Commands:
   rename <in.squashfs> <out.squashfs> <old path> <new path>
                               rebuild a root filesystem with one file renamed
                               and nothing else changed
+  insert <in.squashfs> <out.squashfs> <path> <lines>
+                              rebuild it with the text of the file <lines> put
+                              into the script <path>, after its first line
   rebuild <in.squashfs> <out.squashfs>
                               the same with no change, to test that a rebuild
                               is faithful
@@ -221,8 +224,37 @@ def superblock(path):
     return options, seconds, text
 
 
-def rebuild(source, out, rename=None):
-    """Rebuilds a squashfs from its own description, optionally with one path renamed.
+def with_lines(data, path, lines):
+    """The description with `lines` put after the first line of the file at `path`.
+
+    The file's new bytes go to the end of the data, and its entry says so; every
+    other entry, and all the bytes there were, stay as they are.
+    """
+    split = data.find(DATA_MARKER)
+    if split < 0:
+        die("the description has no data section; is squashfs-tools 4.6 or later?")
+    start = split + len(DATA_MARKER)
+    head, body = data[:split], data[start:]
+    entry = re.compile(
+        rb"^" + re.escape(path) + rb" R (\d+ \d+ \S+ \S+) (\d+) (\d+) (\d+)$", re.M)
+    found = entry.findall(head)
+    if len(found) != 1:
+        die(f"{path.decode()} was found {len(found)} times among the files, expected once")
+    owner, size, offset, sparse = found[0]
+    old = body[int(offset):int(offset) + int(size)]
+    first, newline, rest = old.partition(b"\n")
+    if not first.startswith(b"#!") or not newline:
+        die(f"{path.decode()} is not a script")
+    if lines in old:
+        die(f"{path.decode()} has these lines already")
+    new = first + newline + lines + rest
+    line = b"%s R %s %d %d %s" % (path, owner, len(new), len(body), sparse)
+    return entry.sub(lambda _: line, head) + DATA_MARKER + body + new
+
+
+def rebuild(source, out, rename=None, insert=None):
+    """Rebuilds a squashfs from its own description, optionally with one path
+    renamed, or with lines put into one script.
 
     unsquashfs -pf writes the whole filesystem as a "pseudo file": one line
     per entry (path, type, mode, owner, and for files where their bytes are),
@@ -253,6 +285,11 @@ def rebuild(source, out, rename=None):
             if head.count(b"\n" + new + b" ") != 0:
                 die(f"{new.decode()} already exists")
             open(pseudo, "wb").write(head.replace(needle, b"\n" + new + b" ") + body)
+        if insert:
+            path, lines = insert
+            data = open(pseudo, "rb").read()
+            data = with_lines(data, path.strip("/").encode(), open(lines, "rb").read())
+            open(pseudo, "wb").write(data)
         if os.path.exists(out):
             os.remove(out)
         args = ["mksquashfs", "-", out, "-pf", pseudo, "-noappend", "-quiet", "-no-progress"]
@@ -303,6 +340,8 @@ def main(argv):
         pack(argv[2], argv[3])
     elif len(argv) == 6 and argv[1] == "rename":
         rebuild(argv[2], argv[3], rename=(argv[4], argv[5]))
+    elif len(argv) == 6 and argv[1] == "insert":
+        rebuild(argv[2], argv[3], insert=(argv[4], argv[5]))
     elif len(argv) == 4 and argv[1] == "rebuild":
         rebuild(argv[2], argv[3])
     elif len(argv) == 3 and argv[1] == "ls":

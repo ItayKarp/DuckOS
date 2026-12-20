@@ -889,3 +889,110 @@ fn an_output_that_does_not_answer_is_left_behind_and_the_play_still_counts() {
         (heard, End::Stopped)
     );
 }
+
+#[test]
+fn a_queue_from_before_waits_where_it_was_and_goes_on_from_there() {
+    let (service, seen) = service(1, Volume::new(20, 40));
+    let queue: Vec<PathBuf> = (0..3)
+        .map(|n| wav(&format!("before-{n}.wav"), 10.0))
+        .collect();
+    service.send(Request::Resume {
+        queue: queue.clone(),
+        start: 1,
+        order: Vec::new(),
+        position_ms: 7_000,
+    });
+    let status = wait(&service, "it to be taken up", |s| s.plays == 1);
+    assert!(status.loaded && !status.playing);
+    assert_eq!((status.index, status.position_ms), (1, 7_000));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(seen.lock().unwrap().starts, 0, "no sound device is opened");
+
+    service.send(Request::Toggle);
+    wait(&service, "the next song", |s| s.index == 2);
+    let played = service.take_played();
+    assert_eq!(played.len(), 1);
+    assert_eq!((played[0].index, &played[0].end), (1, &End::Finished));
+    // What was heard now: not the seven seconds before. The place is a
+    // block's beginning, so it is a little before where it was.
+    let heard = played[0].played_ms;
+    assert!((2_900..3_400).contains(&heard), "{heard} ms");
+    // The one after it plays from its own start.
+    let status = wait(&service, "it to play", |s| s.position_ms > 0);
+    assert!(status.position_ms < 3_000, "{status:?}");
+
+    // A place the file does not have: from its start.
+    service.send(Request::Resume {
+        queue,
+        start: 0,
+        order: Vec::new(),
+        position_ms: 60_000,
+    });
+    service.send(Request::Toggle);
+    let status = wait(&service, "it to play", |s| s.plays == 2 && s.length_ms > 0);
+    assert!(status.playing && status.position_ms < 9_000, "{status:?}");
+}
+
+/// With `DACOS_MUSIC` a folder of real songs: each is sought in, and what is
+/// decoded there is compared with the same place of the song decoded from
+/// its start. `cargo test -p dacos-audio --test service -- --ignored --nocapture real_songs`
+#[test]
+#[ignore = "needs music"]
+fn real_songs_are_sought_in() {
+    use dacos_audio::decode::Decoder;
+
+    fn folder(at: &std::path::Path, found: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(at).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                folder(&path, found);
+            } else if path
+                .extension()
+                .is_some_and(|e| e == "flac" || e == "mp3" || e == "m4a")
+                && !path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("._")
+            {
+                found.push(path);
+            }
+        }
+    }
+    let mut songs = Vec::new();
+    folder(
+        std::env::var("DACOS_MUSIC").expect("DACOS_MUSIC").as_ref(),
+        &mut songs,
+    );
+    let mut worst = 0;
+    for song in &songs {
+        let mut decoder = Decoder::open(song).unwrap();
+        let length = (decoder.format().seconds().unwrap() * 1000.0) as u32;
+        for part in [1, 5, 9] {
+            let asked = length / 10 * part;
+            let started = Instant::now();
+            let mut decoder = Decoder::open(song).unwrap();
+            let there = decoder.seek(asked).unwrap();
+            let took = started.elapsed();
+            assert!(decoder.next_block().unwrap().is_some(), "{song:?}");
+            let off = there.abs_diff(asked);
+            worst = worst.max(off);
+            if off > 200 || took > Duration::from_millis(100) {
+                println!("{song:?}: asked {asked}, at {there}, {took:?}");
+            }
+        }
+        // From halfway, as much is left as there should be.
+        let there = decoder.seek(length / 2).unwrap();
+        let format = decoder.format();
+        let mut left = 0u64;
+        while let Some(block) = decoder.next_block().unwrap() {
+            left += block.len() as u64 / u64::from(format.channels);
+        }
+        let left = (left * 1000 / u64::from(format.rate)) as u32;
+        let wrong = (there + left).abs_diff(length);
+        if wrong > 300 {
+            println!("{song:?}: {wrong} ms between where it says it is and where it is");
+        }
+    }
+    println!("{} songs, at most {worst} ms beside", songs.len());
+}

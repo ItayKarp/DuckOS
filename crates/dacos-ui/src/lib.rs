@@ -255,6 +255,8 @@ struct Typing {
 /// How long a finger is held on one of the panel's switches before the page
 /// behind it opens, and how far it may stray.
 const PRESS_MS: u64 = 450;
+/// The power menu among the view's screens.
+const POWER_SCREEN: i32 = 4;
 const PRESS_SLOP: f32 = 10.0;
 
 /// How long Delete is held before it goes on by itself, and how fast then.
@@ -482,6 +484,14 @@ struct Metrics {
     bubble_step: f32,
     bright_y: f32,
     volume_y: f32,
+    /// The power menu: a button's side, and Cancel's width and height; where
+    /// the two buttons begin and how far down, and where Cancel is.
+    power_sizes: [f32; 3],
+    power_places: [f32; 5],
+    /// The button for the other system, where there is one, and where Cancel
+    /// is then: x, y, width, height, and Cancel's y.
+    power_stock: [f32; 5],
+    power_radius: f32,
 }
 
 // How each piece of text from tags is drawn. These repeat what `app.slint`
@@ -631,6 +641,26 @@ impl Ui {
             bubble_step: theme.get_bubble_step(),
             bright_y: theme.get_bright_y(),
             volume_y: theme.get_volume_y(),
+            power_sizes: [
+                theme.get_power_tile(),
+                theme.get_power_cancel_w(),
+                theme.get_power_cancel_h(),
+            ],
+            power_places: [
+                theme.get_power_x(),
+                theme.get_power_x() + theme.get_power_step(),
+                theme.get_power_y(),
+                theme.get_power_cancel_x(),
+                theme.get_power_cancel_y(),
+            ],
+            power_stock: [
+                theme.get_power_stock_x(),
+                theme.get_power_stock_y(),
+                theme.get_power_stock_w(),
+                theme.get_power_cancel_h(),
+                theme.get_power_cancel_low_y(),
+            ],
+            power_radius: theme.get_power_radius(),
         };
 
         let mut ui = Ui {
@@ -756,6 +786,7 @@ impl Ui {
             (None, Page::NowPlaying) => "on Now Playing",
             (None, Page::Controls(_)) => "on the panel",
             (None, Page::Keyboard(_)) => "on the keyboard",
+            (None, Page::Power(_)) => "on the power menu",
         }
     }
 
@@ -812,6 +843,7 @@ impl Ui {
 
     /// A physical key press.
     pub fn button(&mut self, button: Button, press: Press) {
+        self.app.touched();
         if let Some(command) = input::map(button, press, self.app.context()) {
             self.command(command);
         }
@@ -842,6 +874,16 @@ impl Ui {
             self.show_volume();
         }
         self.apply(effect);
+    }
+
+    /// The battery the app has, if it has one.
+    fn sync_battery(&mut self) {
+        let Some(charge) = self.app.charge() else {
+            return;
+        };
+        self.view.set_battery(i32::from(charge.percent));
+        self.view.set_plugged(charge.plugged);
+        self.view.set_battery_told(self.app.battery_is_low());
     }
 
     /// Shows the volume bar, or keeps it showing, for [`VOLUME_BAR_MS`].
@@ -888,13 +930,14 @@ impl Ui {
         if !self.app.screen_on() {
             return;
         }
+        self.app.touched();
         let position = LogicalPosition::new(x, y);
         match kind {
             Touch::Down => {
                 self.gesture.down(x, y);
                 self.swallow_touch = false;
                 let still = self.transition.is_none() && self.pull.is_none();
-                self.frost_wanted = y < PULL_BAND && still && !self.app.controls_open();
+                self.frost_wanted = y < PULL_BAND && still && self.app.may_pull();
                 if self.show_focus {
                     self.show_focus = false;
                     self.rows_view().set_focus(-1);
@@ -1264,7 +1307,7 @@ impl Ui {
             if dy > 0.0 {
                 return false;
             }
-        } else if dy < 0.0 || y0 >= PULL_BAND || self.app.controls_open() || self.app.setting_up() {
+        } else if dy < 0.0 || y0 >= PULL_BAND || !self.app.may_pull() {
             return false;
         }
         self.take_touch();
@@ -1309,6 +1352,10 @@ impl Ui {
     ) -> Option<Option<Request>> {
         use gesture::Swipe;
         let on_now_playing = matches!(self.app.page(), Page::NowPlaying);
+        if matches!(self.app.page(), Page::Power(_)) {
+            // Only its buttons mean anything.
+            return Some(None);
+        }
         if matches!(self.app.page(), Page::Controls(_)) {
             return match swipe {
                 // Pulling the panel is `begin_pull`'s.
@@ -1345,12 +1392,19 @@ impl Ui {
         if self.app.tick(elapsed_ms) {
             self.mark_playing_rows();
         }
+        if self.gesture.start().is_some() {
+            // A finger that rests is there too.
+            self.app.touched();
+        } else if self.app.screen_is_due_off() {
+            self.command(Command::ToggleScreen);
+        }
         if self.shelf.get_mut().collect() {
             self.sync_window(true);
         }
         self.sync_player();
         self.sync_scroll();
         self.sync_volume();
+        self.sync_battery();
         self.sync_live();
         self.sync_typing();
         self.sync_pressing();
@@ -1424,6 +1478,9 @@ impl Ui {
             // The panel is away: its pictures are half a megabyte.
             self.backdrop = None;
             self.view.set_panel_glass(slint::Image::default());
+        }
+        if self.view.get_screen() != POWER_SCREEN && self.view.get_power_glass().size().width > 0 {
+            self.view.set_power_glass(slint::Image::default());
         }
         if std::mem::take(&mut self.frost_wanted) && self.pull.is_none() {
             // A finger at the top edge may be about to pull the panel. Made
@@ -1533,6 +1590,36 @@ impl Ui {
         }
     }
 
+    /// The screen as it is, through frosted glass, with the power menu's
+    /// buttons on it.
+    fn lay_power_glass(&self) {
+        let m = &self.metrics;
+        let card = |x: f32, y: f32, width: f32, height: f32, radius: f32| glass::Card {
+            x: x as usize,
+            y: (m.status_h + y) as usize,
+            width: width as usize,
+            height: height as usize,
+            radius: radius as usize,
+        };
+        let [tile, cancel_w, cancel_h] = m.power_sizes;
+        let [left, right, tile_y, cancel_x, cancel_y] = m.power_places;
+        let mut cards = vec![
+            card(left, tile_y, tile, tile, m.power_radius),
+            card(right, tile_y, tile, tile, m.power_radius),
+        ];
+        let [x, y, w, h, below] = m.power_stock;
+        let cancel_y = if self.view.get_power_stock() {
+            cards.push(card(x, y, w, h, h / 2.0));
+            below
+        } else {
+            cancel_y
+        };
+        cards.push(card(cancel_x, cancel_y, cancel_w, cancel_h, cancel_h / 2.0));
+        let frost = glass::frost(bytemuck::cast_slice(&self.scene));
+        self.view
+            .set_power_glass(glass::picture(&frost.paint(&cards)));
+    }
+
     /// The panel begins to go up, from wherever it is.
     fn raise_panel(&mut self) {
         let (shown, speed) = self
@@ -1578,7 +1665,11 @@ impl Ui {
                 } else {
                     self.pull = None;
                 }
-                let motion = if std::mem::replace(&mut self.setting_up, self.app.setting_up())
+                let power = matches!(self.app.page(), Page::Power(_));
+                let motion = if power || self.view.get_screen() == POWER_SCREEN {
+                    // It is no place to go to: it shows over what is there.
+                    Motion::Appear
+                } else if std::mem::replace(&mut self.setting_up, self.app.setting_up())
                     && !self.setting_up
                 {
                     // Set up: Home shows through, as it does at every start.
@@ -1609,7 +1700,7 @@ impl Ui {
                     back_to = self.scroll_stack.pop();
                 }
                 self.place = match (self.app.page(), back_to) {
-                    (Page::Controls(_), _) => Place::Panel,
+                    (Page::Controls(_) | Page::Power(_), _) => Place::Panel,
                     (_, Some((_, place))) => place,
                     // The other list screen than the last one, so that the
                     // page now left stays as it is.
@@ -1780,6 +1871,13 @@ impl Ui {
         match self.app.page() {
             Page::NowPlaying => self.view.set_screen(1),
             Page::Keyboard(_) => self.sync_keyboard(),
+            Page::Power(menu) => {
+                if self.view.get_screen() != POWER_SCREEN {
+                    self.view.set_power_stock(menu.rows.len() > 3);
+                    self.lay_power_glass();
+                    self.view.set_screen(POWER_SCREEN);
+                }
+            }
             Page::Controls(list) => {
                 self.view.set_screen(2);
                 self.view.set_brightness(i32::from(self.app.brightness()));
