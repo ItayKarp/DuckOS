@@ -2,7 +2,7 @@
 //! the moment the screen goes off. One test function, because only one
 //! interface can exist at a time.
 
-use dacos_ui::{BANNER_MS, Ui};
+use dacos_ui::{BANNER_MS, Ui, WAKE_MS};
 use dacos_ui_model::{
     App, Button, Command, FakeClock, FakePlayer, FakeUpdates, FakeWifi, Page, Press, Wifi, catalog,
 };
@@ -48,7 +48,7 @@ fn a_message_is_not_left_on_the_dark_screen() {
 
     // A network is joined, and the message comes just before it goes dark.
     ui.command(Command::ToggleScreen);
-    pass(&mut ui, 100);
+    pass(&mut ui, WAKE_MS + 50);
     let list = ui.frame().to_vec();
     ui.command(Command::Back);
     pass(&mut ui, 400);
@@ -85,7 +85,7 @@ fn a_message_is_not_left_on_the_dark_screen() {
         assert!(!ui.advance(16));
     }
     ui.command(Command::ToggleScreen);
-    pass(&mut ui, 100);
+    pass(&mut ui, WAKE_MS + 50);
     assert!(!ui.shows_song());
     assert!(ui.frame() != dark && ui.frame() != list);
     let woken = ui.frame().to_vec();

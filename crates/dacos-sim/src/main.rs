@@ -471,6 +471,9 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             let brightness = match ui.app() {
                 _ if ui.shows_song() => 0,
                 app if app.dimmed() => app.brightness() / 3,
+                app if let Some(risen) = ui.waking() => {
+                    (f32::from(app.brightness()) * risen).round() as u8
+                }
                 app => app.brightness(),
             };
             to_window(&mut pixels, ui.frame(), brightness);

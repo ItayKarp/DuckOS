@@ -36,7 +36,7 @@ use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
 
 pub use boot::Boot;
-pub use compositor::{dissolve, ease_out_cubic, glass_panel, pan, sheet, slide};
+pub use compositor::{dissolve, ease_out_cubic, glass_panel, pan, sheet, slide, wake};
 
 slint::include_modules!();
 
@@ -47,6 +47,11 @@ pub const HEIGHT: usize = 320;
 
 /// Length of a push or pop transition.
 pub const TRANSITION_MS: u64 = 320;
+
+/// How long the song on a dark screen takes to give way to the screen it
+/// covered, and the light to come up with it. Longer than a change of
+/// screens: light that rises faster than this is seen as switched on.
+pub const WAKE_MS: u64 = 450;
 
 /// How long the volume bar stays after the last press of a volume key.
 pub const VOLUME_BAR_MS: u64 = 1500;
@@ -305,6 +310,18 @@ enum Motion {
     /// Now Playing goes off to the right and the previous track's follows
     /// it in from the left.
     PreviousTrack,
+    /// The song on a dark screen gives way to the screen it covered, both
+    /// going up by this many rows: the cover's way to its place there.
+    Wake(usize),
+}
+
+impl Motion {
+    fn lasts_ms(self) -> u64 {
+        match self {
+            Motion::Wake(_) => WAKE_MS,
+            _ => TRANSITION_MS,
+        }
+    }
 }
 
 /// A swipe on Now Playing has asked for another track, and the screen is to
@@ -468,6 +485,11 @@ pub struct Ui {
     dark: Option<Dark>,
     /// The song to be drawn next there, and until when its cover may come.
     song_wait: Option<(TrackId, u64)>,
+    /// When the screen came on from showing the song, while the light is
+    /// still on its way up.
+    woke_at: Option<u64>,
+    /// The song's screen without the song, until that has given way.
+    song_ground: Option<Vec<u16>>,
 }
 
 #[derive(Default)]
@@ -487,6 +509,10 @@ struct Metrics {
     now_text_w: f32,
     scroll_gap: f32,
     page_text_w: f32,
+    /// How much higher the cover is on Now Playing than on the song's screen.
+    song_rise: usize,
+    /// Where that screen's texts begin: under its cover.
+    song_texts: usize,
     nav_text_w: f32,
     /// The width of a switch in a list row.
     switch_w: f32,
@@ -651,6 +677,9 @@ impl Ui {
             now_text_w: theme.get_now_text_w(),
             scroll_gap: theme.get_scroll_gap(),
             page_text_w: theme.get_page_text_w(),
+            song_rise: (theme.get_song_art_y() - theme.get_status_h() - theme.get_now_art_y())
+                .max(0.0) as usize,
+            song_texts: (theme.get_song_art_y() + theme.get_now_art()) as usize,
             nav_text_w: theme.get_nav_text_w(),
             switch_w: theme.get_switch_w(),
             badge_w: theme.get_badge_w(),
@@ -740,6 +769,8 @@ impl Ui {
             swallow_touch: false,
             dark: None,
             song_wait: None,
+            woke_at: None,
+            song_ground: None,
             setting_up: false,
             banner_until: None,
             on_banner: None,
@@ -797,6 +828,7 @@ impl Ui {
     pub fn is_animating(&self) -> bool {
         self.transition.is_some()
             || self.hold.is_some()
+            || self.waking().is_some()
             || self.pull.as_ref().is_some_and(|pull| !pull.is_held())
             || self.view.window().has_active_animations()
     }
@@ -823,6 +855,7 @@ impl Ui {
         match (&self.transition, self.app.page()) {
             (Some(t), _) => match t.motion {
                 Motion::NextTrack | Motion::PreviousTrack => "sliding to a track",
+                Motion::Wake(_) => "waking from the song",
                 _ => "sliding to a screen",
             },
             (None, Page::List(_)) => "on a list",
@@ -910,13 +943,56 @@ impl Ui {
                 return;
             }
         }
+        let song_stayed = self.app.staying_song().is_some();
+        let was_on = self.app.screen_on();
         let effect = self.app.handle(command);
+        if self.app.screen_on() != was_on {
+            self.switched(song_stayed, effect);
+        }
         if matches!(command, Command::VolumeUp | Command::VolumeDown) && self.app.screen_on() {
             // Also when the volume did not move, so that a press at either
             // end shows that it is at the end.
             self.show_volume();
         }
         self.apply(effect);
+    }
+
+    /// The screen has been switched on or off. One that had the song on it is
+    /// lit already: it is not switched to the next picture but goes over to
+    /// it, while the light comes up ([`Self::waking`]).
+    fn switched(&mut self, song_stayed: bool, effect: Effect) {
+        // What was moving is not seen to its end on a screen that went off.
+        self.transition = None;
+        self.woke_at = None;
+        if !self.app.screen_on() || !song_stayed {
+            return;
+        }
+        let now = self.clock_ms.get();
+        self.woke_at = Some(now);
+        if effect != Effect::Changed {
+            // It comes on with another page, which has a motion of its own.
+            return;
+        }
+        let to_its_place = self.shows_song() && *self.app.page() == Page::NowPlaying;
+        let rise = if to_its_place {
+            self.metrics.song_rise
+        } else {
+            0
+        };
+        self.transition = Some(Transition {
+            motion: Motion::Wake(rise),
+            from: bytemuck::cast_slice(&self.scene).to_vec(),
+            start_ms: now,
+        });
+        self.begins = true;
+    }
+
+    /// How far the light is on its way up, 0.0 to 1.0, after the screen has
+    /// come on from showing the song. `None` when it is there, as it is at
+    /// once on a screen that was dark.
+    pub fn waking(&self) -> Option<f32> {
+        let passed = self.clock_ms.get() - self.woke_at?;
+        (passed < WAKE_MS).then(|| ease_out_cubic(passed as f32 / WAKE_MS as f32))
     }
 
     /// The battery the app has, if it has one.
@@ -1581,8 +1657,9 @@ impl Ui {
 
         let now = self.clock_ms.get();
         let changed = match &self.transition {
-            Some(t) if now - t.start_ms < TRANSITION_MS => {
-                let progress = ease_out_cubic((now - t.start_ms) as f32 / TRANSITION_MS as f32);
+            Some(t) if now - t.start_ms < t.motion.lasts_ms() => {
+                let progress =
+                    ease_out_cubic((now - t.start_ms) as f32 / t.motion.lasts_ms() as f32);
                 let to: &[u16] = bytemuck::cast_slice(&self.scene);
                 let fixed_rows = self.metrics.status_h as usize;
                 let out = &mut self.out;
@@ -1606,6 +1683,11 @@ impl Ui {
                         fixed_rows,
                     ),
                     Motion::Appear => dissolve(out, &t.from, to, progress),
+                    Motion::Wake(rise) => {
+                        let ground = self.song_ground.as_deref();
+                        let ground = ground.map(|g| (g, self.metrics.song_texts));
+                        wake(out, &t.from, to, WIDTH, rise, progress, fixed_rows, ground);
+                    }
                     Motion::NextTrack | Motion::PreviousTrack => pan(
                         out,
                         &t.from,
@@ -1677,11 +1759,16 @@ impl Ui {
                 self.view.set_song_ground(slint::Image::default());
             }
             self.song_wait = None;
+            let wakes = |t: &Transition| matches!(t.motion, Motion::Wake(_));
+            if !self.transition.as_ref().is_some_and(wakes) {
+                self.song_ground = None;
+            }
             return true;
         }
         let Some(track) = self.app.staying_song() else {
             let new = self.dark != Some(Dark::Black);
             self.view.set_song_stays(false);
+            self.song_ground = None;
             self.dark = Some(Dark::Black);
             self.song_wait = None;
             return new;
@@ -1728,7 +1815,9 @@ impl Ui {
             false => None,
         };
         let palette = palette.unwrap_or_else(|| art::palette(&[np.tint]));
-        let ground = glass::picture(&glass::colours(&palette));
+        let colours = glass::colours(&palette);
+        let ground = glass::picture(&colours);
+        self.song_ground = Some(colours);
         let width = self.metrics.page_text_w;
         self.view
             .set_song_title(self.fit(&np.title, NOW_TITLE, width));

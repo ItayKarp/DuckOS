@@ -11,7 +11,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::rc::Rc;
 
-use dacos_ui::{HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
+use dacos_ui::{HEIGHT, Touch, Ui, WAKE_MS, WIDTH, rgb565_to_rgb888};
 use dacos_ui_model::catalog::{Album, AlbumId, Artist, Catalog, Track};
 use dacos_ui_model::covers::{Cover, Covers, Sides, Size};
 use dacos_ui_model::{App, Button, FakePlayer, Press};
@@ -122,6 +122,41 @@ fn titled(ui: &Ui) -> String {
     ui.app().now_playing().unwrap().title
 }
 
+/// Power on the song: it goes over into Now Playing, where it was left, and
+/// the light comes up with it. Leaves the screen with the song on it again.
+fn wakes_smoothly(ui: &mut Ui, song: &[u16]) {
+    ui.button(Button::Power, Press::Short);
+    assert!(ui.app().screen_on());
+    assert_eq!(ui.waking(), Some(0.0), "as low as it was");
+    let (mut light, mut frames) = (0.0, 0);
+    while let Some(risen) = ui.waking() {
+        assert!(risen >= light && risen < 1.0 && ui.is_animating());
+        light = risen;
+        assert!(ui.advance(15), "every frame is another");
+        frames += 1;
+        if frames == 6 {
+            // The cover is on its way up, there once, between the two texts.
+            check(ui, "song_stays_waking");
+        }
+    }
+    assert_eq!(frames, WAKE_MS / 15);
+    assert!(light > 0.99, "no jump at the end: {light}");
+    pictures(ui, 100);
+    let page = ui.frame().to_vec();
+    assert!(page != song && !ui.is_animating());
+
+    // The same again, with Power pressed once more half way: the song is
+    // back at once, whole, and that is the one picture.
+    ui.button(Button::Power, Press::Short);
+    assert!(ui.advance(20) && ui.frame() == song);
+    ui.button(Button::Power, Press::Short);
+    assert!(pictures(ui, 200) == 10 && ui.waking().is_some());
+    ui.button(Button::Power, Press::Short);
+    assert_eq!(ui.waking(), None);
+    assert_eq!(pictures(ui, 2_000), 1);
+    assert!(ui.frame() == song && ui.shows_song());
+}
+
 #[test]
 fn the_song_is_drawn_once_on_a_dark_screen() {
     let app = App::new(catalog(), Box::new(FakePlayer::new()))
@@ -170,6 +205,8 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
         &ui,
         &format!("song_stays_{}", ui.app().player_state().track.unwrap()),
     );
+
+    wakes_smoothly(&mut ui, &picture);
 
     // A skip is seen at once, also when the new song's cover takes long: it
     // is drawn without, and the song before does not stay.

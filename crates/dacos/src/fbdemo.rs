@@ -654,6 +654,10 @@ pub fn live(
             light
         } else if ui.app().dimmed() {
             brightness / DIM
+        } else if let Some(risen) = ui.waking() {
+            // From the song's light to its own, with the picture.
+            let way = f32::from(brightness.saturating_sub(SONG_LIGHT));
+            SONG_LIGHT + (way * risen).round() as u8
         } else {
             brightness
         };
@@ -1593,30 +1597,30 @@ mod tests {
         assert_eq!(report.ending, None);
     }
 
+    /// Every picture, level and switch, with none left out.
+    #[derive(Default)]
+    struct All(Vec<String>);
+    impl Screen for All {
+        fn present(&mut self, _: &[u16]) -> Result<(Duration, Duration), String> {
+            self.0.push("picture".into());
+            Ok((Duration::ZERO, Duration::ZERO))
+        }
+        fn power(&mut self, on: bool) -> Result<(), String> {
+            self.0.push(if on { "on" } else { "off" }.into());
+            Ok(())
+        }
+        fn brightness(&mut self, level: u8) -> Result<(), String> {
+            self.0.push(format!("light {level}"));
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "all".into()
+        }
+    }
+
     #[test]
     fn the_song_on_a_dark_screen_is_one_picture_a_song() {
         use crate::keys::{KEY_PLAYPAUSE, KEY_POWER, KEY_PREVIOUSSONG};
-
-        /// Every picture, level and switch, with none left out.
-        #[derive(Default)]
-        struct All(Vec<String>);
-        impl Screen for All {
-            fn present(&mut self, _: &[u16]) -> Result<(Duration, Duration), String> {
-                self.0.push("picture".into());
-                Ok((Duration::ZERO, Duration::ZERO))
-            }
-            fn power(&mut self, on: bool) -> Result<(), String> {
-                self.0.push(if on { "on" } else { "off" }.into());
-                Ok(())
-            }
-            fn brightness(&mut self, level: u8) -> Result<(), String> {
-                self.0.push(format!("light {level}"));
-                Ok(())
-            }
-            fn describe(&self) -> String {
-                "all".into()
-            }
-        }
 
         let library = demo::library();
         let app = App::new(catalog(&library, None, NOW, 0), Box::new(FakePlayer::new()))
@@ -1664,18 +1668,89 @@ mod tests {
         let after: Vec<&str> = screen.0[dimmed..].iter().map(String::as_str).collect();
         let dark = after.iter().position(|&s| s == "light 0").unwrap();
         assert_eq!(after[dark - 1], "picture", "the song, then the light");
-        let end = after.iter().rposition(|&s| s == "light 75").unwrap();
+        let woken = after.iter().rposition(|&s| s == "light 0").unwrap() + 2;
         assert_eq!(
-            after[dark..end],
+            after[dark..woken],
             [
                 "light 0", // and nothing for 25 seconds
                 "picture", // the next song
                 "picture", // black, paused
                 "off", "light 75", // as it is to come on again
                 "on", "light 0", "picture", // the music goes on
-                "picture", // Power: the screen it was on
             ]
         );
+        // Power: the light comes up step by step with the pictures, to where
+        // it was, and the panel is not switched for it.
+        let levels: Vec<u8> = after[woken..]
+            .iter()
+            .filter_map(|s| s.strip_prefix("light ")?.parse().ok())
+            .collect();
+        assert!(levels.len() > 10, "{levels:?}");
+        assert!(levels[0] < 15, "{levels:?}");
+        assert!(levels.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] < 15));
+        assert_eq!(levels.last(), Some(&75));
+        assert!(after[woken..].iter().filter(|&&s| s == "picture").count() > 10);
+        assert!(!after[woken..].iter().any(|&s| s == "on" || s == "off"));
+    }
+
+    #[test]
+    fn the_light_comes_up_from_the_song_to_what_was_set_and_no_further() {
+        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER};
+        // Each on a thread of its own: the toolkit allows one interface there.
+        let tried = [0, 1, 12, 100].map(|set| std::thread::spawn(move || lights_up_to(set)));
+        for one in tried {
+            one.join().unwrap();
+        }
+
+        fn lights_up_to(set: u8) {
+            let library = demo::library();
+            let app = App::new(catalog(&library, None, NOW, 0), Box::new(FakePlayer::new()))
+                .with_brightness(set)
+                .with_song_staying(true, Box::new(|_| ()));
+            let mut ui = Ui::new(app).unwrap();
+            let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
+            // Into the first page of the library and on until a song plays.
+            let keys = [
+                press(500.0, KEY_PLAYPAUSE),
+                press(1_500.0, KEY_PLAYPAUSE),
+                press(2_500.0, KEY_PLAYPAUSE),
+                press(3_500.0, KEY_PLAYPAUSE),
+                press(6_000.0, KEY_POWER),
+                press(9_000.0, KEY_POWER),
+            ];
+            let clock = std::rc::Rc::new(Cell::new(0.0f64));
+            let mut keys = Script(keys.concat(), clock.clone());
+            let mut screen = All::default();
+            let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+            let mut songs = 0;
+            live(
+                &mut ui,
+                &mut screen,
+                &mut keys,
+                &mut crate::touch::NoTouch,
+                Some(12),
+                || steady.get(),
+                || wall.get(),
+                |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+                |line| songs += usize::from(line.starts_with("on the dark screen")),
+                "test",
+            )
+            .unwrap();
+            assert_eq!(songs, 1, "the song was on the dark screen");
+            assert!(ui.app().screen_on());
+            let levels: Vec<u8> = screen
+                .0
+                .iter()
+                .filter_map(|s| s.strip_prefix("light ")?.parse().ok())
+                .collect();
+            if set == 0 {
+                assert_eq!(levels, [], "it is as low already");
+                return;
+            }
+            assert_eq!(levels[0], 0, "{levels:?}");
+            assert!(levels.is_sorted(), "{levels:?}");
+            assert_eq!(levels.last(), Some(&set), "{levels:?}");
+        }
     }
 
     #[test]

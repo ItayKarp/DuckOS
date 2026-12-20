@@ -160,7 +160,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-UI-10 | A macOS simulator running the same UI at 240×320. | P0 |
 | FR-UI-11 | A panel pulled down from the top edge of any screen, holding quick controls: Bluetooth and Wi-Fi (a tap switches, holding opens their pages in Settings), play and pause, Settings, brightness and volume. Frosted glass over the screen under it, following the finger down and up. Usable from the buttons once open. | P1 |
 | FR-UI-12 | A start-up film: the DACOS logo (the owner's six-petal flower) drawn petal by petal for as long as DACOS takes to start, then completed, held for a moment, and Home showing through it. Never shorter than one drawing of every petal (about three seconds). | P1 |
-| FR-UI-13 | Always-on song: when the screen goes off while a song plays, by itself or with Power, the cover, the title, the artist and the battery stay on it at the lowest light, over the cover's own colours running into each other. One picture a song and nothing else: no time, no progress, no play state. Off unless switched on in Settings → Display. | P1 |
+| FR-UI-13 | Always-on song: when the screen goes off while a song plays, by itself or with Power, the cover, the title, the artist and the battery stay on it at the lowest light, over the cover's own colours running into each other. One picture a song and nothing else: no time, no progress, no play state. Power takes it smoothly into the screen it covered, with the light coming up to the brightness that is set. Off unless switched on in Settings → Display. | P1 |
 
 ### 5.5 Buttons
 

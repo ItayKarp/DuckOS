@@ -257,6 +257,70 @@ pub fn glass_panel(
     }
 }
 
+/// Writes one frame of the song on a dark screen giving way to the screen it
+/// covered, as the light comes up.
+///
+/// `to` shows through `from` while both go up by `rise` rows, `from` out of
+/// its place and `to` into it. So what lies `rise` rows higher in `to` than
+/// in `from` (the cover, on Now Playing) is one thing that moves, not two
+/// that fade. With no `rise` this is a [`dissolve`].
+///
+/// * `progress` runs from 0.0 (all `from`) to 1.0 (all `to`).
+/// * The top `fixed_rows` rows (the status bar) fade but do not travel.
+/// * `ground` is `from` without its texts, and the row they begin at. They
+///   go first, so that the two screens' texts are not read through each
+///   other.
+///
+/// All the buffers are `width` pixels wide and the same length.
+#[allow(clippy::too_many_arguments)]
+pub fn wake(
+    out: &mut [u16],
+    from: &[u16],
+    to: &[u16],
+    width: usize,
+    rise: usize,
+    progress: f32,
+    fixed_rows: usize,
+    ground: Option<(&[u16], usize)>,
+) {
+    debug_assert!(out.len() == from.len() && out.len() == to.len());
+    debug_assert!(ground.is_none_or(|(ground, _)| ground.len() == out.len()));
+    /// The texts are gone when the next screen is this far through.
+    const TEXT_GONE: f32 = 0.4;
+    let progress = progress.clamp(0.0, 1.0);
+    let weight = ((progress * 32.0) + 0.5) as u32;
+    let text_gone = (((progress / TEXT_GONE).min(1.0) * 32.0) + 0.5) as u32;
+    let height = out.len() / width;
+    let risen = ((progress * rise as f32) + 0.5) as usize;
+    let to_come = rise - risen;
+    for (y, out) in out.chunks_exact_mut(width).enumerate() {
+        // Past an end of either screen its outermost four rows are repeated:
+        // four, because that is how often the ground's dither repeats.
+        let (mut above, mut below) = (y, y);
+        if y >= fixed_rows {
+            above = y + risen;
+            if above >= height {
+                above = height - 4 + above % 4;
+            }
+            below = match y.checked_sub(to_come) {
+                Some(row) if row >= fixed_rows => row,
+                _ => fixed_rows + y % 4,
+            };
+        }
+        let row = |y: usize| y * width..(y + 1) * width;
+        let (from, to) = (&from[row(above)], &to[row(below)]);
+        match ground {
+            Some((ground, texts)) if above >= texts && weight < 32 => {
+                let ground = &ground[row(above)];
+                for (((out, &f), &g), &t) in out.iter_mut().zip(from).zip(ground).zip(to) {
+                    *out = mix(mix(f, g, text_gone), t, weight);
+                }
+            }
+            _ => dissolve_by(out, from, to, weight),
+        }
+    }
+}
+
 /// Writes one frame of `to` showing through `from`, every pixel at once.
 ///
 /// `progress` runs from 0.0 (all `from`) to 1.0 (all `to`). Both buffers and
@@ -459,6 +523,45 @@ mod tests {
         // Half way from black to white is mid grey everywhere.
         dissolve(&mut out, &[0x0000; W * H], &[0xFFFF; W * H], 0.5);
         assert!(out.iter().all(|&p| p == 0x7BEF));
+    }
+
+    #[test]
+    fn a_wake_takes_the_cover_along_from_one_screen_to_the_other() {
+        // Black screens, 40 rows; the cover is four white rows, at row 20 on
+        // the song's and eight rows higher on the one it gives way to.
+        let (w, h, rise) = (4, 40, 8);
+        let screen = |top: usize| -> Vec<u16> {
+            let white = |y: usize| (top..top + 4).contains(&y);
+            (0..h)
+                .flat_map(|y| [if white(y) { 0xFFFF } else { 0 }; 4])
+                .collect()
+        };
+        let (from, to) = (screen(20), screen(12));
+        let mut out = vec![0u16; w * h];
+        for step in 0..=8 {
+            wake(&mut out, &from, &to, w, rise, step as f32 / 8.0, 2, None);
+            assert_eq!(out, screen(20 - step), "whole and once, at step {step}");
+        }
+        // The ends are the two screens, whatever is on them, and the bar
+        // fades where it is.
+        let from: Vec<u16> = (0..w * h).map(|i| 0x1000 + i as u16).collect();
+        let to: Vec<u16> = (0..w * h).map(|i| 0x2000 + i as u16).collect();
+        wake(&mut out, &from, &to, w, rise, 0.0, 2, None);
+        assert_eq!(out, from);
+        wake(&mut out, &from, &to, w, rise, 1.0, 2, None);
+        assert_eq!(out, to);
+        wake(&mut out, &from, &to, w, rise, 0.5, 2, None);
+        let mut faded = vec![0u16; w * h];
+        dissolve(&mut faded, &from, &to, 0.5);
+        assert_eq!(out[..2 * w], faded[..2 * w]);
+        // With nowhere to go it is a dissolve.
+        wake(&mut out, &from, &to, w, 0, 0.5, 2, None);
+        assert_eq!(out, faded);
+        // Texts from row 30 on are gone before the next screen is half there.
+        let (from, ground, to) = (vec![0xFFFF; w * h], vec![0; w * h], vec![0; w * h]);
+        wake(&mut out, &from, &to, w, 0, 0.5, 2, Some((&ground, 30)));
+        assert!(out[..30 * w].iter().all(|&p| p == mix(0xFFFF, 0, 16)));
+        assert!(out[30 * w..].iter().all(|&p| p == 0));
     }
 
     #[test]

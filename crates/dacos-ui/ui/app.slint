@@ -100,6 +100,8 @@ export global Theme {
     out property <length> now-art: 132px;
     out property <length> now-art-x: (self.screen-w - self.now-art) / 2;
     out property <length> now-art-y: 23px;
+    // On the song's screen, from the top of the panel.
+    out property <length> song-art-y: 62px;
     out property <length> now-art-radius: 14px;
     // The corners of the small covers.
     out property <length> thumb-radius: 8px;
@@ -2005,7 +2007,7 @@ component SongScreen inherits Rectangle {
 
     Cover {
         x: Theme.now-art-x;
-        y: 62px;
+        y: Theme.song-art-y;
         width: Theme.now-art;
         height: Theme.now-art;
         tint: root.tint;
