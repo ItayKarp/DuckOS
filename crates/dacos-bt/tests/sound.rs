@@ -24,7 +24,7 @@ use dacos_bt::{BluealsaOutput, Message, SoundConfig, Value};
 const TAKES_VOLUME: &str = "35870900000A4F49110C090001350319110C0900020A000000000900043510350619010009001735061900170901040900053503191002090006352409656E09006A09010009667209006A09011009646509006A090120096A6109006A09013009000808FF0900093508350619110E090105090100250C415652435020546172676574090311090002";
 const SAYS_IT_PLAYS_TOO: &str = "35610900000A00010006090001350319110C0900043510350619010009001735061900170901040900053503191002090006350909656E09006A09010009000808FF0900093508350619110E0901060901002509415652435020544700090311090003";
 
-const PCM_PATH: &str = "/org/bluealsa/hci0/dev_34_0E_22_BD_75_BE/a2dpsrc/sink";
+const PCM_PATH: &str = "/org/bluealsa/hci0/dev_AA_00_00_00_00_0A/a2dpsrc/sink";
 
 #[derive(Default)]
 struct Fake {
@@ -66,7 +66,7 @@ fn objects(fake: &Fake) -> Value {
             let pcm = Value::properties(vec![
                 (
                     "Device",
-                    Value::Path("/org/bluez/hci0/dev_34_0E_22_BD_75_BE".into()),
+                    Value::Path("/org/bluez/hci0/dev_AA_00_00_00_00_0A".into()),
                 ),
                 ("Transport", Value::Str("A2DP-source".into())),
                 ("Mode", Value::Str(mode.into())),
@@ -90,7 +90,7 @@ fn objects(fake: &Fake) -> Value {
         // A direction that cannot be played to comes first, to be passed over.
         entries.push(line(
             "source",
-            "/org/bluealsa/hci0/dev_34_0E_22_BD_75_BE/a2dpsnk/source",
+            "/org/bluealsa/hci0/dev_AA_00_00_00_00_0A/a2dpsnk/source",
         ));
         entries.push(line("sink", PCM_PATH));
     }
@@ -190,7 +190,7 @@ fn serve(mut stream: UnixStream, fake: Arc<Mutex<Fake>>) {
                     // BlueZ: whether the remote control's channel is up.
                     assert_eq!(
                         call.path.as_deref(),
-                        Some("/org/bluez/hci0/dev_34_0E_22_BD_75_BE")
+                        Some("/org/bluez/hci0/dev_AA_00_00_00_00_0A")
                     );
                     assert_eq!(call.body[0].as_str(), Some("org.bluez.MediaControl1"));
                     assert_eq!(call.body[1].as_str(), Some("Connected"));
@@ -279,7 +279,7 @@ fn output_that(
         let kept = records.join("00:11:22:33:44:55/cache");
         std::fs::create_dir_all(&kept).unwrap();
         let text = format!("[General]\nName=x\n\n[ServiceRecords]\n0x00010006={record}\n");
-        std::fs::write(kept.join("34:0E:22:BD:75:BE"), text).unwrap();
+        std::fs::write(kept.join("AA:00:00:00:00:0A"), text).unwrap();
     }
     let listener = UnixListener::bind(&socket).unwrap();
     let fake = Arc::new(Mutex::new(fake));

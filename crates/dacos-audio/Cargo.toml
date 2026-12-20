@@ -3,6 +3,7 @@ name = "dacos-audio"
 description = "Decoding and output: files in, sound out"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

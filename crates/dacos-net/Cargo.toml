@@ -3,6 +3,7 @@ name = "dacos-net"
 description = "Wi-Fi on the player, through its own wpa_supplicant, and the time from the network"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

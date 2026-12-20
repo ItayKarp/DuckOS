@@ -338,14 +338,14 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 | Battery life and suspend under a custom userspace | Could fall short of stock | Idle frame loop, large audio periods, measure against stock early |
 | Recommender budgets are arithmetic; single-user methods are unvalidated | Budgets or mix quality may miss | Spike S4; replay for regressions; interleaving for taste |
 | ListenBrainz access rules keep tightening; similarity data is sparse for obscure artists | Discovery quality or availability may drop | Token, proper User-Agent, 30-day caching, Last.fm as a second source |
-| Licences, if the project is ever published | GPLv3 (Slint, bliss-rs), CC BY-NC-SA (Essentia models), aptX patents, redistribution of vendor kernel modules | Private use raises none of them; decide deliberately before sharing anything |
+| Licences, if the project is ever published | GPLv3 (Slint, bliss-rs), CC BY-NC-SA (Essentia models), aptX patents, redistribution of vendor kernel modules | **Decided 2026-12-20: DACOS is GPLv3 or later**, which is what Slint on a device needs; bliss-rs and the Essentia models are not used; the release still needs the notices of the other libraries ([update-plan.md §11](update-plan.md#11-before-duckos-becomes-public)) |
 
 ---
 
 ## 10. Open questions
 
 1. **Q1, button mapping.** Is "Previous/Next move focus, Play selects, long-press Play goes back" comfortable in real use, or should the volume keys scroll in lists?
-2. **Q2, sharing.** Will DACOS ever be published? **Yes** (the owner, 2026-12-20); what that asks for is in [update-plan.md §11](update-plan.md#11-before-duckos-becomes-public). It decides whether GPLv3, the non-commercial model licence and vendor blobs matter.
+2. **Q2, sharing.** Will DACOS ever be published? **Yes** (the owner, 2026-12-20); what that asks for is in [update-plan.md §11](update-plan.md#11-before-duckos-becomes-public). It is public, under GPLv3 or later (the owner, 2026-12-20).
 3. **Q3, scripts.** Which non-Latin scripts appear in the library's tags (Hebrew, Cyrillic, CJK)? This decides how much the text path costs and may decide Slint vs LVGL.
 4. **Q4, history sources.** Which exports exist to bootstrap from: Spotify extended history, Last.fm, ListenBrainz, Music.app?
 5. **Q5, ListenBrainz.** Token-only, or opt into submitting listens for collaborative-filtering recommendations (listens become public)?

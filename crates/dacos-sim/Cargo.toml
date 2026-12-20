@@ -3,6 +3,7 @@ name = "dacos-sim"
 description = "Desktop simulator: the DACOS interface in a window at the panel's exact 240×320 pixels, with the six buttons on the keyboard"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
