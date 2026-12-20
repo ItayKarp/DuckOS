@@ -20,6 +20,10 @@ use dacos_bt::sound::S16_LE;
 use dacos_bt::wire::Framer;
 use dacos_bt::{BluealsaOutput, Message, SoundConfig, Value};
 
+/// What the owner's AirPods and JBL Charge 5 say of themselves.
+const TAKES_VOLUME: &str = "35870900000A4F49110C090001350319110C0900020A000000000900043510350619010009001735061900170901040900053503191002090006352409656E09006A09010009667209006A09011009646509006A090120096A6109006A09013009000808FF0900093508350619110E090105090100250C415652435020546172676574090311090002";
+const SAYS_IT_PLAYS_TOO: &str = "35610900000A00010006090001350319110C0900043510350619010009001735061900170901040900053503191002090006350909656E09006A09010009000808FF0900093508350619110E0901060901002509415652435020544700090311090003";
+
 const PCM_PATH: &str = "/org/bluealsa/hci0/dev_34_0E_22_BD_75_BE/a2dpsrc/sink";
 
 #[derive(Default)]
@@ -36,10 +40,15 @@ struct Fake {
     /// How long opening takes, as when the headphones have to start
     /// their side first.
     slow_open: Duration,
-    /// The headphones tell the player their volume (BlueZ shows it).
-    tells_volume: bool,
+    /// What BlueZ keeps of the device's records: its remote control target.
+    record: Option<&'static str>,
+    /// The remote control's channel is not up yet.
+    no_control: bool,
     /// Every volume the headphones were given.
     volumes: Vec<u16>,
+    /// How many were set while nothing could bring them to the headphones:
+    /// BlueZ answers those with success and loses them.
+    lost: u32,
     /// Setting the volume is refused.
     refuses_volume: bool,
     /// How long setting it takes.
@@ -177,29 +186,16 @@ fn serve(mut stream: UnixStream, fake: Arc<Mutex<Fake>>) {
             call.sender = Some(":1.5".into());
             let mut reply = match call.member.as_deref().unwrap_or("") {
                 "Hello" => Message::reply(&call).arg(Value::Str(":1.5".into())),
-                "GetManagedObjects" if call.path.as_deref() == Some("/") => {
-                    // BlueZ: the stream to the headphones, with a volume
-                    // if they tell it.
-                    let mut properties = vec![(
-                        "Device",
-                        Value::Path("/org/bluez/hci0/dev_34_0E_22_BD_75_BE".into()),
-                    )];
-                    if fake.lock().unwrap().tells_volume {
-                        properties.push(("Volume", Value::U16(1)));
-                    }
-                    let transport = Value::Entry(
-                        Box::new(Value::Path(
-                            "/org/bluez/hci0/dev_34_0E_22_BD_75_BE/fd0".into(),
-                        )),
-                        Box::new(Value::Array(
-                            "{sa{sv}}".into(),
-                            vec![Value::Entry(
-                                Box::new(Value::Str("org.bluez.MediaTransport1".into())),
-                                Box::new(Value::properties(properties)),
-                            )],
-                        )),
+                "Get" => {
+                    // BlueZ: whether the remote control's channel is up.
+                    assert_eq!(
+                        call.path.as_deref(),
+                        Some("/org/bluez/hci0/dev_34_0E_22_BD_75_BE")
                     );
-                    Message::reply(&call).arg(Value::Array("{oa{sa{sv}}}".into(), vec![transport]))
+                    assert_eq!(call.body[0].as_str(), Some("org.bluez.MediaControl1"));
+                    assert_eq!(call.body[1].as_str(), Some("Connected"));
+                    let up = !fake.lock().unwrap().no_control;
+                    Message::reply(&call).arg(Value::Variant(Box::new(Value::Bool(up))))
                 }
                 "GetManagedObjects" => {
                     assert_eq!(call.path.as_deref(), Some("/org/bluealsa"));
@@ -214,7 +210,11 @@ fn serve(mut stream: UnixStream, fake: Arc<Mutex<Fake>>) {
                     let mut fake = fake.lock().unwrap();
                     match call.body[2].plain() {
                         Value::U16(volume) if !fake.refuses_volume => {
-                            fake.volumes.push(*volume);
+                            if fake.no_control {
+                                fake.lost += 1;
+                            } else {
+                                fake.volumes.push(*volume);
+                            }
                             Message::reply(&call)
                         }
                         _ => Message::error_reply(&call, "org.test.Refused", "no"),
@@ -266,12 +266,21 @@ fn output_that(
     keep_fed: Duration,
     idle: Duration,
 ) -> (BluealsaOutput, Arc<Mutex<Fake>>) {
-    let socket: PathBuf = std::env::temp_dir().join(format!(
-        "dacos-bt-sound-{}-{}.sock",
+    let name = std::env::temp_dir().join(format!(
+        "dacos-bt-sound-{}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
+    let socket: PathBuf = name.with_extension("sock");
     let _ = std::fs::remove_file(&socket);
+    let records = name.with_extension("records");
+    let _ = std::fs::remove_dir_all(&records);
+    if let Some(record) = fake.record {
+        let kept = records.join("00:11:22:33:44:55/cache");
+        std::fs::create_dir_all(&kept).unwrap();
+        let text = format!("[General]\nName=x\n\n[ServiceRecords]\n0x00010006={record}\n");
+        std::fs::write(kept.join("34:0E:22:BD:75:BE"), text).unwrap();
+    }
     let listener = UnixListener::bind(&socket).unwrap();
     let fake = Arc::new(Mutex::new(fake));
     let model = fake.clone();
@@ -284,6 +293,8 @@ fn output_that(
     let config = SoundConfig {
         socket,
         call: Duration::from_millis(500),
+        records,
+        control: Duration::from_millis(800),
         volume_every: Duration::from_millis(20),
         open: Duration::from_secs(3),
         patience: Duration::from_millis(300),
@@ -408,9 +419,9 @@ fn the_level_is_set_by_scaling_and_starts_at_silence() {
 }
 
 #[test]
-fn headphones_that_tell_their_volume_have_it_set_and_get_the_sound_whole() {
+fn headphones_that_take_a_volume_have_it_set_and_get_the_sound_whole() {
     let mut fake = headphones(44_100);
-    fake.tells_volume = true;
+    fake.record = Some(TAKES_VOLUME);
     let (mut output, fake) = output(fake);
     // Step 28 of 100 is 36 of 127, on both sides.
     output.set_attenuation(volume::attenuation(28)).unwrap();
@@ -437,6 +448,91 @@ fn headphones_that_tell_their_volume_have_it_set_and_get_the_sound_whole() {
     assert_eq!(fake.lock().unwrap().volumes.len(), 3);
 }
 
+/// Every sample at this level, give or take the dither.
+fn all_at(got: &[i16], level: i32) {
+    assert!(
+        got.iter().all(|s| (i32::from(*s) - level).abs() <= 2),
+        "not at {level}: {:?}",
+        &got[..4]
+    );
+}
+
+#[test]
+fn a_speaker_that_would_sit_on_its_volume_has_the_sound_scaled_at_once() {
+    // The owner's JBL: volumes sent to it arrived 40 s later, all in one go.
+    let mut fake = headphones(44_100);
+    fake.record = Some(SAYS_IT_PLAYS_TOO);
+    let (mut output, fake) = output(fake);
+    output.set_attenuation(volume::attenuation(88)).unwrap();
+    output.start(44_100, 2, false).unwrap();
+    output.write(Samples::S16(&[20_000; 200])).unwrap();
+    all_at(&heard(&fake, 400), 10_024);
+    // Each step is heard in the very next sound, up and down, at 0.5 dB a
+    // step also where the DAC's scale goes faster.
+    let mut bytes = 400;
+    for step in [94, 100, 40, 20, 0, 88] {
+        output.set_attenuation(volume::attenuation(step)).unwrap();
+        output.write(Samples::S16(&[20_000; 200])).unwrap();
+        bytes += 400;
+        let got = heard(&fake, bytes);
+        let level = match step {
+            0 => 0.0,
+            step => 20_000.0 * 10f64.powf(-0.5 * f64::from(100 - step) / 20.0),
+        };
+        all_at(&got[got.len() - 200..], level as i32);
+    }
+    // And the speaker's own volume is never touched.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(fake.lock().unwrap().volumes.is_empty());
+}
+
+#[test]
+fn a_volume_waits_for_the_remote_controls_channel_and_the_sound_does_not() {
+    let mut fake = headphones(44_100);
+    fake.record = Some(TAKES_VOLUME);
+    fake.no_control = true;
+    let (mut output, fake) = output(fake);
+    output.set_attenuation(volume::attenuation(88)).unwrap();
+    let asked = Instant::now();
+    output.start(44_100, 2, false).unwrap();
+    for step in [70, 60, 88] {
+        output.set_attenuation(volume::attenuation(step)).unwrap();
+    }
+    assert!(
+        asked.elapsed() < Duration::from_millis(400),
+        "nobody waits: {:?}",
+        asked.elapsed()
+    );
+    // Scaled meanwhile, and nothing given to a BlueZ that would lose it.
+    output.write(Samples::S16(&[20_000; 200])).unwrap();
+    all_at(&heard(&fake, 400), 10_024);
+    fake.lock().unwrap().no_control = false;
+    // 88 of 100 is 112 of 127. Only the newest level is set, and from there
+    // the sound goes whole.
+    given(&fake, 0x7070);
+    std::thread::sleep(Duration::from_millis(50));
+    output.write(Samples::S16(&[20_000; 200])).unwrap();
+    all_at(&heard(&fake, 800)[200..], 20_000);
+    let fake = fake.lock().unwrap();
+    assert_eq!((fake.volumes.as_slice(), fake.lost), (&[0x7070][..], 0));
+}
+
+#[test]
+fn headphones_with_no_remote_control_at_all_have_the_sound_scaled() {
+    let mut fake = headphones(44_100);
+    fake.record = Some(TAKES_VOLUME);
+    fake.no_control = true;
+    let (mut output, fake) = output(fake);
+    output.set_attenuation(12).unwrap();
+    output.start(44_100, 2, false).unwrap();
+    // Longer than the channel is waited for.
+    std::thread::sleep(Duration::from_millis(1_200));
+    fake.lock().unwrap().no_control = false;
+    output.write(Samples::S16(&[20_000; 200])).unwrap();
+    all_at(&heard(&fake, 400), 10_024);
+    assert!(fake.lock().unwrap().volumes.is_empty());
+}
+
 /// Waits until the headphones have been given `volume`.
 fn given(fake: &Arc<Mutex<Fake>>, volume: u16) {
     let start = Instant::now();
@@ -455,7 +551,7 @@ fn a_held_volume_key_does_not_hold_up_the_music() {
     // Headphones that take 100 ms over each change of volume, and a key that
     // asks for a step with every block of music.
     let mut fake = headphones(48_000);
-    fake.tells_volume = true;
+    fake.record = Some(TAKES_VOLUME);
     fake.slow_volume = Duration::from_millis(100);
     let (mut output, fake) = output(fake);
     output.set_attenuation(volume::attenuation(20)).unwrap();
@@ -488,7 +584,7 @@ fn a_held_volume_key_does_not_hold_up_the_music() {
 #[test]
 fn a_volume_refused_in_the_middle_of_a_track_scales_the_sound_from_there() {
     let mut fake = headphones(44_100);
-    fake.tells_volume = true;
+    fake.record = Some(TAKES_VOLUME);
     let (mut output, fake) = output(fake);
     output.set_attenuation(0).unwrap();
     output.start(44_100, 2, false).unwrap();
@@ -509,7 +605,7 @@ fn a_volume_refused_in_the_middle_of_a_track_scales_the_sound_from_there() {
 #[test]
 fn a_volume_that_cannot_be_set_falls_back_to_scaling_the_sound() {
     let mut fake = headphones(44_100);
-    fake.tells_volume = true;
+    fake.record = Some(TAKES_VOLUME);
     fake.refuses_volume = true;
     let (mut output, fake) = output(fake);
     // 12 units of attenuation are 6 dB: half.

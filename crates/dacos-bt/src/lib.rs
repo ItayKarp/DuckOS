@@ -14,10 +14,12 @@
 //! library; what is needed here is a dozen method calls on one socket, and
 //! every megabyte of the executable sits in the player's RAM.
 //! - [`sound`]: music to a connected device, through BlueALSA.
+//! - [`records`]: whether a device takes its volume from the player.
 
 pub mod bluez;
 pub mod bus;
 pub mod diag;
+pub mod records;
 pub mod sound;
 pub mod wire;
 

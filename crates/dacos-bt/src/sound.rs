@@ -15,14 +15,20 @@
 //! The rate and width are fixed when the headphones connect, so every file
 //! is converted to them ([`dacos_audio::Converter`]).
 //!
-//! **The level.** Headphones that tell the player their volume (AVRCP
-//! absolute volume; BlueZ then shows a `Volume` on the transport) have it
-//! set from here, 0 to 127 from the 0 to 100 scale, and the sound is sent
+//! **The level.** Headphones that take their volume from the player and act
+//! on it at once ([`records`](crate::records) says which do) have it set
+//! from here, 0 to 127 from the 0 to 100 scale, and the sound is sent
 //! whole, as a phone does: a lossy codec does badly with sound turned far
 //! down before it. On the player the owner's AirPods came up at 1 of 127,
-//! so leaving their volume alone would have meant silence. Headphones that
-//! do not tell (or a BlueZ that does not answer) keep whatever volume they
-//! have, and the level is set by scaling the samples.
+//! so leaving their volume alone would have meant silence. For every other
+//! device the level is set by scaling the samples, and the device's volume
+//! is never touched: its own buttons set it, and nothing sent from here can
+//! pile up and arrive later, as it did on the owner's JBL speaker.
+//!
+//! BlueZ loses a volume that is set before the remote control's channel to
+//! the headphones is up, which can be seconds after the music's, and says
+//! nothing. So the first one waits for that channel, and until then the
+//! sound is scaled.
 //!
 //! A change of that volume is a call that BlueALSA and BlueZ pass on over
 //! the air, and it takes its time. While music plays it is made by a thread
@@ -42,6 +48,7 @@ use std::time::{Duration, Instant};
 use dacos_audio::{Converter, Output, Samples, volume};
 
 use crate::bus::Bus;
+use crate::records::{self, Level};
 use crate::wire::{Message, Result, Value};
 
 const BLUEALSA: &str = "org.bluealsa";
@@ -50,31 +57,25 @@ const PCM: &str = "org.bluealsa.PCM1";
 const OBJECTS: &str = "org.freedesktop.DBus.ObjectManager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const BLUEZ: &str = "org.bluez";
-const TRANSPORT: &str = "org.bluez.MediaTransport1";
+const CONTROL: &str = "org.bluez.MediaControl1";
+/// How often it is looked whether the remote control's channel is up.
+const CONTROL_LOOK: Duration = Duration::from_millis(200);
 
 /// The far end's volume for a step of the 0 to 100 scale: 0 to 127.
 pub fn far_volume(step: u8) -> u8 {
     ((u16::from(step.min(volume::MAX_STEP)) * 127 + 50) / 100) as u8
 }
 
-/// Whether BlueZ has a volume for the stream to `device`, which it has
-/// when the headphones take their volume from the player.
-fn tells_its_volume(bus: &mut Bus, device: &str, wait: Duration) -> bool {
-    let Ok(reply) = bus.call(
-        Message::call(BLUEZ, "/", OBJECTS, "GetManagedObjects"),
-        wait,
-    ) else {
-        return false;
-    };
-    let Some(objects) = reply.body.first() else {
-        return false;
-    };
-    objects.entries().any(|(_, interfaces)| {
-        interfaces.get(TRANSPORT).is_some_and(|transport| {
-            transport.get("Device").and_then(Value::as_str) == Some(device)
-                && transport.get("Volume").is_some()
-        })
-    })
+/// Whether the remote control's channel to `device` is up. A volume set
+/// before it is lost.
+fn controlled(bus: &mut Bus, device: &str, wait: Duration) -> bool {
+    let get = Message::call(BLUEZ, device, PROPERTIES, "Get")
+        .arg(Value::Str(CONTROL.into()))
+        .arg(Value::Str("Connected".into()));
+    bus.call(get, wait)
+        .ok()
+        .and_then(|reply| reply.body.first()?.plain().as_bool())
+        == Some(true)
 }
 
 /// BlueALSA's number for 16-bit signed samples in two bytes, low byte
@@ -324,28 +325,41 @@ struct DialState {
     set: Option<u8>,
     /// The volume could not be set: the sound is to be scaled instead.
     refused: bool,
+    /// The headphones cannot be given a volume yet: the sound is scaled
+    /// until the first one has been set, and nobody waits for it.
+    later: bool,
     stop: bool,
 }
 
 impl Dial {
-    fn start(bus: Bus, path: String, config: &SoundConfig) -> std::result::Result<Dial, String> {
+    fn start(
+        mut bus: Bus,
+        info: &PcmInfo,
+        config: &SoundConfig,
+    ) -> std::result::Result<Dial, String> {
         let shared = Arc::new(Dialled::default());
         let (its, call, every) = (shared.clone(), config.call, config.volume_every);
+        let (path, device, control) = (info.path.clone(), info.device.clone(), config.control);
         std::thread::Builder::new()
             .name("bluetooth-volume".into())
-            .spawn(move || its.turn(bus, &path, call, every))
+            .spawn(move || {
+                if its.reach(&mut bus, &device, call, control) {
+                    its.turn(bus, &path, call, every);
+                }
+            })
             .map_err(|e| format!("no thread for the headphones' volume: {e}"))?;
         Ok(Dial { shared })
     }
 
     /// Asks for a volume. The first one on a line is waited for: no sound
-    /// may go before the headphones are at the level asked for.
+    /// may go before the headphones are at the level asked for. Where they
+    /// cannot be given one yet it is not, and the sound is scaled.
     fn ask(&self, wanted: u8, wait: Duration) {
         let mut state = self.shared.state.lock().unwrap();
         state.wanted = Some(wanted);
         self.shared.moved.notify_all();
         if state.set.is_none() {
-            let settled = |s: &mut DialState| s.set.is_none() && !s.refused;
+            let settled = |s: &mut DialState| s.set.is_none() && !s.refused && !s.later;
             let (mut state, late) = self
                 .shared
                 .moved
@@ -353,6 +367,11 @@ impl Dial {
                 .unwrap();
             state.refused |= late.timed_out();
         }
+    }
+
+    /// Whether the headphones are at a volume set from here.
+    fn set(&self) -> bool {
+        self.shared.state.lock().unwrap().set.is_some()
     }
 
     fn refused(&self) -> bool {
@@ -370,6 +389,31 @@ impl Drop for Dial {
 }
 
 impl Dialled {
+    /// Waits for the remote control's channel to the headphones, `control`
+    /// at most. Whether there is something to turn then.
+    fn reach(&self, bus: &mut Bus, device: &str, call: Duration, control: Duration) -> bool {
+        let deadline = Instant::now() + control;
+        while !controlled(bus, device, call) {
+            let mut state = self.state.lock().unwrap();
+            if Instant::now() >= deadline {
+                eprintln!(
+                    "bluetooth sound: the headphones took no remote control in {} s; scaling the sound",
+                    control.as_secs_f32()
+                );
+                state.refused = true;
+            }
+            state.later = true;
+            self.moved.notify_all();
+            if state.stop || state.refused {
+                return false;
+            }
+            let _ = self
+                .moved
+                .wait_timeout_while(state, CONTROL_LOOK, |s| !s.stop);
+        }
+        true
+    }
+
     /// The thread: gives the headphones the newest volume asked for, until
     /// told to stop or refused.
     fn turn(&self, mut bus: Bus, path: &str, call: Duration, every: Duration) {
@@ -567,6 +611,12 @@ pub struct SoundConfig {
     /// How long BlueALSA may take over an answer on the bus. Short, because
     /// this is asked from the thread that plays.
     pub call: Duration,
+    /// Where BlueZ keeps what each device can do.
+    pub records: PathBuf,
+    /// How long the remote control's channel may take to come up after the
+    /// music's (3 s was seen on the player) before the sound is scaled for
+    /// good.
+    pub control: Duration,
     /// The least time between two changes of the headphones' volume while a
     /// volume key is held.
     pub volume_every: Duration,
@@ -591,6 +641,8 @@ impl Default for SoundConfig {
         SoundConfig {
             socket: PathBuf::from(crate::SYSTEM_BUS),
             call: Duration::from_millis(1500),
+            records: PathBuf::from("/usr/data/bluetooth"),
+            control: Duration::from_secs(10),
             volume_every: Duration::from_millis(100),
             open: Duration::from_secs(10),
             patience: Duration::from_secs(3),
@@ -657,19 +709,17 @@ impl BluealsaOutput {
         let asked = Instant::now();
         let pcm = Pcm::open(&mut bus, &info.path, self.config.open)?;
         let took = asked.elapsed().as_secs_f32();
-        // Asked once the line is open: BlueZ learns the volume as the
-        // stream is set up.
-        let sets_volume = tells_its_volume(&mut bus, &info.device, self.config.call);
+        let level = records::level_for(&self.config.records, &info.device);
         eprintln!(
             "bluetooth sound: opened in {took:.1} s, playing to {} as {}, {} Hz, {} channels; {}",
             info.device,
             info.codec,
             info.rate,
             info.channels,
-            if sets_volume {
-                "the headphones' own volume is set from here"
-            } else {
-                "the headphones keep their own volume and the sound is scaled"
+            match level {
+                Level::OnTheDevice => "the headphones' own volume is set from here".to_owned(),
+                Level::InTheSound(why) =>
+                    format!("it keeps its own volume and the sound is scaled: {why}"),
             }
         );
         let frame = 2 * usize::from(info.channels);
@@ -686,8 +736,8 @@ impl BluealsaOutput {
                 .spawn(move || self::feed(pipe, feed, bytes_a_second, frame, config))
                 .map_err(|e| format!("no thread to feed the line: {e}"))?
         };
-        let (dial, bus) = if sets_volume {
-            let dial = Dial::start(bus, info.path.clone(), &self.config)?;
+        let (dial, bus) = if level == Level::OnTheDevice {
+            let dial = Dial::start(bus, &info, &self.config)?;
             (Some(dial), None)
         } else {
             (None, Some(bus))
@@ -727,10 +777,10 @@ impl BluealsaOutput {
         if line.dial.as_ref().is_some_and(Dial::refused) {
             line.dial = None;
         }
-        let gain = if line.dial.is_some() {
+        let gain = if line.dial.as_ref().is_some_and(Dial::set) {
             1.0
         } else {
-            volume::gain(self.attenuation)
+            volume::scaled(volume::step(self.attenuation))
         };
         if let Some(converter) = self.converter.as_mut() {
             converter.set_gain(gain);
@@ -877,7 +927,8 @@ impl Output for BluealsaOutput {
     }
 
     fn write(&mut self, samples: Samples<'_>) -> std::result::Result<(), String> {
-        // The headphones may have refused a level since the last block.
+        // The headphones may have taken or refused a level since the last
+        // block.
         self.scale();
         let Some(converter) = self.converter.as_ref() else {
             return Err("no Bluetooth device is taking sound".into());

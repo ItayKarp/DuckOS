@@ -25,6 +25,18 @@ pub fn gain(attenuation: u8) -> f32 {
     }
 }
 
+/// The multiplier for a step of the scale on a Bluetooth device whose own
+/// volume is left alone: half a decibel a step all the way down, so 50 dB
+/// in all, which is about what a phone does. The scale of the DAC goes
+/// down to 78 dB, for earphones right at the ear; on a speaker with a
+/// volume of its own its lower third would be silence.
+pub fn scaled(step: u8) -> f32 {
+    match step.min(MAX_STEP) {
+        0 => 0.0,
+        step => gain(MAX_STEP - step),
+    }
+}
+
 /// Below this step, each step is a whole decibel, not half of one.
 const FINE_FROM: u8 = 40;
 /// Below this step, each step is two decibels.
@@ -137,6 +149,18 @@ mod tests {
         // Between two steps: the quieter one.
         assert_eq!(step(attenuation(50) + 1), 49);
         assert_eq!(step(254), 0);
+    }
+
+    #[test]
+    fn a_scaled_level_is_half_a_decibel_a_step() {
+        assert_eq!((scaled(0), scaled(100), scaled(255)), (0.0, 1.0, 1.0));
+        for step in 1..MAX_STEP {
+            let down = 20.0 * (scaled(step + 1) / scaled(step)).log10();
+            assert!((down - 0.5).abs() < 0.01, "step {step}: {down} dB");
+            // Never quieter than the DAC's scale, and the same at the top.
+            assert!(scaled(step) >= gain(attenuation(step)));
+        }
+        assert_eq!(scaled(40), gain(attenuation(40)));
     }
 
     #[test]
