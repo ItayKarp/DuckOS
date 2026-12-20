@@ -72,7 +72,7 @@ export global Theme {
     out property <color> on-accent-2: #03140cb3;
 
     out property <length> margin: 12px;
-    out property <length> status-h: 20px;
+    out property <length> status-h: 24px;
     out property <length> nav-h: 36px;
     out property <length> large-title-h: 46px;
     // The mini player's band: a capsule of glass with a gap around it.
@@ -99,19 +99,19 @@ export global Theme {
     // around the art and the two glass blocks (see `glass.rs`).
     out property <length> now-art: 132px;
     out property <length> now-art-x: (self.screen-w - self.now-art) / 2;
-    out property <length> now-art-y: 27px;
+    out property <length> now-art-y: 23px;
     out property <length> now-art-radius: 14px;
     // The corners of the small covers.
     out property <length> thumb-radius: 8px;
     // The controls: three blocks as wide together as the text above them.
     // The skip blocks are square.
-    out property <length> now-blocks-y: 235px;
+    out property <length> now-blocks-y: 231px;
     out property <length> now-block: 54px;
     out property <length> now-block-gap: 8px;
     out property <length> now-block-radius: 17px;
     // The play mode's block, at the end of the song's two lines: as wide as
     // the skip block it stands over.
-    out property <length> now-mode-y: 167px;
+    out property <length> now-mode-y: 163px;
     out property <length> now-mode-h: 38px;
     out property <length> now-mode-radius: 13px;
     out property <length> now-text-w: self.page-text-w - self.now-block - self.now-block-gap;
@@ -161,7 +161,7 @@ export global Theme {
     out property <length> power-stock-y: 174px;
     out property <length> power-cancel-low-y: 228px;
     // The keyboard: its first row, and from one row to the next.
-    out property <length> keys-y: 120px;
+    out property <length> keys-y: 116px;
     out property <length> key-step: 45px;
     // The handle at the panel's lower edge.
     out property <length> grab-h: 24px;
@@ -437,6 +437,30 @@ component WifiIcon inherits Rectangle {
     }
 }
 
+// The same for the status bar, drawn for that size so that it is sharp.
+component SmallWifiIcon inherits Rectangle {
+    in property <color> ink: Theme.label;
+    width: 17px;
+    height: 13px;
+    Path {
+        width: 17px;
+        height: 13px;
+        viewbox-width: 17;
+        viewbox-height: 13;
+        commands: "M 1.4 4.6 C 5.4 0.8 11.6 0.8 15.6 4.6 M 4.1 7.7 C 6.6 5.4 10.4 5.4 12.9 7.7";
+        stroke: root.ink;
+        stroke-width: 2px;
+    }
+    Path {
+        width: 17px;
+        height: 13px;
+        viewbox-width: 17;
+        viewbox-height: 13;
+        commands: "M 8.5 12.6 L 6 10 C 7.4 8.8 9.6 8.8 11 10 Z";
+        fill: root.ink;
+    }
+}
+
 // A cogwheel: the way to Settings.
 component SettingsIcon inherits Path {
     in property <color> ink: Theme.label;
@@ -504,6 +528,60 @@ component VolumeBar inherits Rectangle {
         horizontal-alignment: right;
         vertical-alignment: center;
         text: root.volume;
+        font-size: 13px;
+        font-weight: 600;
+        color: Theme.label;
+    }
+}
+
+// How loud it is, for the status bar: a speaker, two waves that light up
+// with the volume (the second from over a half), and the exact number. The
+// waves are curves and not arcs, like the Wi-Fi's.
+component VolumeMark inherits Rectangle {
+    in property <int> level;
+    property <length> figure-w: root.level > 99 ? 22px : root.level > 9 ? 16px : 9px;
+    width: 22px + root.figure-w;
+    height: 15px;
+
+    Path {
+        x: 0px;
+        y: 1px;
+        width: 9px;
+        height: 13px;
+        viewbox-width: 9;
+        viewbox-height: 13;
+        commands: "M 0 5.3 Q 0 4 1.3 4 L 3 4 Q 3.5 4 3.9 3.7 L 7.4 0.7 Q 9 -0.4 9 1.5 L 9 11.5 Q 9 13.4 7.4 12.3 L 3.9 9.3 Q 3.5 9 3 9 L 1.3 9 Q 0 9 0 7.7 Z";
+        fill: Theme.label;
+    }
+    Path {
+        x: 10px;
+        y: 0px;
+        width: 11px;
+        height: 15px;
+        viewbox-width: 11;
+        viewbox-height: 15;
+        commands: "M 2.37 4.29 C 4.01 6.11 4.01 8.89 2.37 10.71";
+        stroke: root.level > 0 ? Theme.label : Theme.label-3;
+        stroke-width: 1.8px;
+    }
+    Path {
+        x: 10px;
+        y: 0px;
+        width: 11px;
+        height: 15px;
+        viewbox-width: 11;
+        viewbox-height: 15;
+        commands: "M 5.49 1.48 C 8.57 4.9 8.57 10.1 5.49 13.52";
+        stroke: root.level > 50 ? Theme.label : Theme.label-3;
+        stroke-width: 1.8px;
+    }
+    Text {
+        x: 22px;
+        width: root.figure-w;
+        height: parent.height;
+        horizontal-alignment: left;
+        vertical-alignment: center;
+        text: root.level;
         font-size: 12px;
         font-weight: 600;
         color: Theme.label;
@@ -512,10 +590,13 @@ component VolumeBar inherits Rectangle {
 
 component StatusBar inherits Rectangle {
     in property <string> clock;
+    // 0 to 100; nothing is drawn for less.
+    in property <int> volume: -1;
     in property <int> battery;
-    in property <bool> playing;
     // 0 off, 1 on, 2 sound is going to a device.
     in property <int> bluetooth;
+    // 0 off, 1 on, 2 joined to a network.
+    in property <int> wifi;
     // It is charging.
     in property <bool> plugged;
     height: Theme.status-h;
@@ -526,35 +607,43 @@ component StatusBar inherits Rectangle {
     property <bool> coloured: root.low || root.plugged;
     // The battery's body, and the body with its terminal. The bolt needs
     // some room beside the figure.
-    property <length> battery-w: root.plugged ? 31px : 25px;
+    property <length> battery-w: root.plugged ? 34px : 28px;
     property <length> bolt-w: root.plugged ? 6px : 0px;
     property <length> battery-all-w: self.battery-w + 3px;
+    property <length> wifi-x: self.width - Theme.margin - self.battery-all-w - 6px - 17px;
 
+    if root.wifi > 0: SmallWifiIcon {
+        x: root.wifi-x;
+        y: round((parent.height - self.height) / 2px) * 1px;
+        ink: root.wifi == 2 ? Theme.label : Theme.label-3;
+    }
+
+    // Beside the Wi-Fi's, or in its place.
     if root.bluetooth > 0: BluetoothIcon {
-        x: parent.width - Theme.margin - root.battery-all-w - 6px - self.width;
-        y: (parent.height - self.height) / 2;
-        width: 7px;
-        height: 11px;
-        stroke-width: 1px;
+        x: (root.wifi > 0 ? root.wifi-x : root.wifi-x + 23px) - 4px - self.width;
+        y: round((parent.height - self.height) / 2px) * 1px;
+        width: 10px;
+        height: 16px;
+        stroke-width: 1.5px;
         ink: root.bluetooth == 2 ? Theme.label : Theme.label-3;
     }
 
-    Text {
+    // Right after the clock, or in its place while the time is not known.
+    property <length> volume-x: Theme.margin + (root.clock == "" ? 0px : ceil(time.preferred-width / 1px) * 1px + 9px);
+    if root.volume >= 0: VolumeMark {
+        x: root.volume-x;
+        y: round((parent.height - self.height) / 2px - 0.5) * 1px;
+        level: root.volume;
+    }
+
+    time := Text {
         x: Theme.margin;
         height: parent.height;
         vertical-alignment: center;
         text: root.clock;
-        font-size: 12px;
-        font-weight: 600;
+        font-size: 15px;
+        font-weight: 700;
         color: Theme.label;
-    }
-
-    if root.playing: PlayIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-        width: 10px;
-        height: 10px;
-        ink: Theme.label-2;
     }
 
     // Battery, as a phone draws it: the figure sits inside the body, which
@@ -563,8 +652,8 @@ component StatusBar inherits Rectangle {
         x: parent.width - Theme.margin - root.battery-all-w;
         y: (parent.height - self.height) / 2;
         width: root.battery-w;
-        height: 12px;
-        border-radius: 4px;
+        height: 14px;
+        border-radius: 4.5px;
         // The empty part: dim, but light enough for the dark figure on it,
         // and dark enough for a white one.
         background: root.plugged ? #4db36a59 : root.low ? #ffffff47 : #ffffff73;
@@ -594,14 +683,14 @@ component StatusBar inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
             text: clamp(root.battery, 0, 100);
-            font-size: 10px;
+            font-size: 11px;
             font-weight: 700;
             color: root.coloured ? Theme.label : Theme.bg;
         }
 
         if root.plugged: BoltIcon {
             x: round((figure.width + figure.preferred-width) / 2px + 0.5) * 1px;
-            y: 1.5px;
+            y: 2.5px;
         }
     }
 
@@ -1094,7 +1183,7 @@ component NowPlayingScreen inherits Rectangle {
     }
 
     Rectangle {
-        height: 30px;
+        height: 26px;
         y: 0px;
         Rectangle {
             x: 0px;
@@ -1157,7 +1246,7 @@ component NowPlayingScreen inherits Rectangle {
 
     ScrollText {
         x: Theme.margin;
-        y: 167px;
+        y: 163px;
         width: Theme.now-text-w;
         height: 23px;
         text: root.title;
@@ -1170,7 +1259,7 @@ component NowPlayingScreen inherits Rectangle {
 
     Text {
         x: Theme.margin;
-        y: 189px;
+        y: 185px;
         width: Theme.now-text-w;
         height: 17px;
         vertical-alignment: center;
@@ -1212,7 +1301,7 @@ component NowPlayingScreen inherits Rectangle {
     // The time gone, the bar, and the time left, on one line.
     Text {
         x: Theme.margin;
-        y: 213px;
+        y: 209px;
         width: Theme.now-time-w;
         height: 14px;
         vertical-alignment: center;
@@ -1224,7 +1313,7 @@ component NowPlayingScreen inherits Rectangle {
 
     Rectangle {
         x: Theme.margin + Theme.now-time-w;
-        y: 217px;
+        y: 213px;
         width: Theme.now-bar-w;
         height: 6px;
         border-radius: 3px;
@@ -1240,7 +1329,7 @@ component NowPlayingScreen inherits Rectangle {
 
     Text {
         x: parent.width - Theme.margin - self.width;
-        y: 213px;
+        y: 209px;
         width: Theme.now-time-w;
         height: 14px;
         horizontal-alignment: right;
@@ -1259,7 +1348,7 @@ component NowPlayingScreen inherits Rectangle {
         x: 0px;
         y: -Theme.status-h;
         width: 120px;
-        height: Theme.status-h + 50px;
+        height: Theme.status-h + 46px;
         clicked => {
             root.back();
         }
@@ -1568,7 +1657,7 @@ component KeyboardScreen inherits Rectangle {
     // types a password right without seeing it. A long one shows its end.
     Rectangle {
         x: Theme.margin;
-        y: Theme.nav-h + 4px;
+        y: Theme.nav-h + 2px;
         width: parent.width - 2 * Theme.margin;
         height: 38px;
         border-radius: 11px;
@@ -1607,7 +1696,7 @@ component KeyboardScreen inherits Rectangle {
 
     Text {
         x: Theme.margin;
-        y: Theme.nav-h + 46px;
+        y: Theme.nav-h + 42px;
         width: parent.width - 2 * Theme.margin;
         height: 24px;
         horizontal-alignment: center;
@@ -1989,6 +2078,7 @@ export component AppWindow inherits Window {
     in property <image> now-glow;
     // For the status bar: 0 off, 1 on, 2 connected.
     in property <int> bt-status;
+    in property <int> wifi-status;
 
     // The keyboard, and what it is typing
     in property <string> key-title;
@@ -2268,8 +2358,9 @@ export component AppWindow inherits Window {
         clock: root.clock;
         battery: root.battery;
         plugged: root.plugged;
-        playing: root.playing;
         bluetooth: root.bt-status;
+        wifi: root.wifi-status;
+        volume: root.volume;
         background: root.screen == 0 ? Theme.bg : transparent;
         opacity: root.volume-visible ? 0 : 1;
         animate opacity { duration: 150ms; }

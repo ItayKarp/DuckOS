@@ -71,7 +71,7 @@ fn the_battery_and_the_way_to_the_other_system() {
 
     // The battery in each of its states: a bolt and green while it charges,
     // red at 20% and less, white from 21%.
-    let rows = 20;
+    let rows = 24;
     let mut strip = Vec::new();
     for state in [
         (100, true),

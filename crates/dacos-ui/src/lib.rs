@@ -2450,6 +2450,11 @@ impl Ui {
         if let Some(clock) = self.app.clock() {
             self.view.set_clock(clock.text().unwrap_or_default().into());
         }
+        self.view.set_wifi_status(match self.app.wifi() {
+            Some(wifi) if wifi.connected().is_some() => 2,
+            Some(wifi) if matches!(wifi.power, Power::TurningOn | Power::On) => 1,
+            _ => 0,
+        });
         let state = self.app.bluetooth();
         self.view
             .set_bt_status(match (state.power, state.connected()) {

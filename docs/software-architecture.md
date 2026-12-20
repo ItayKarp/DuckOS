@@ -364,7 +364,7 @@ Apple's physical sizes do not fit: at about 200 ppi a true 44 pt target is 54 px
 |---|---|
 | Base grid | 4 px |
 | Side margin | 12 px |
-| Status bar | 20 px |
+| Status bar | 24 px (20 until 2026-12-20): the clock in bold, 15 px, and right after it the volume: a speaker whose two waves light up with it, and the exact number; on the right, marks for Bluetooth and Wi-Fi, dim while on without a connection, and the battery |
 | Navigation bar | 36 px (title 17 px semibold; back chevron with a 44 px hit area) |
 | List row | 44 px single line (six visible); 52–56 px with subtitle; optional 32–36 px compact mode for button-only use |
 | Minimum touch target | 40×40 px, prefer 44×44 |
