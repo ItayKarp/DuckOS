@@ -233,10 +233,11 @@ struct Timeout {
     keep: Box<dyn Fn(Option<u32>)>,
 }
 
-/// Paused for this long, the song that stayed on the screen goes off it too.
-const SONG_STAYS_S: u32 = 60;
+/// The song is on a dark screen only while it plays. This long without any
+/// may be one song giving way to the next.
+const BETWEEN_SONGS_MS: u32 = 3_000;
 
-/// The song staying on a screen that went off by itself.
+/// The song staying on a screen that is otherwise off.
 struct SongStays {
     on: bool,
     /// Told what was chosen, to keep it.
@@ -358,8 +359,6 @@ pub struct App {
     version: String,
     timeout: Option<Timeout>,
     song_stays: Option<SongStays>,
-    /// The screen went off by itself, not by the Power key.
-    left_alone: bool,
     /// How long nothing has been playing.
     paused_ms: u32,
     /// How long nothing has been pressed or touched.
@@ -414,7 +413,6 @@ impl App {
             version: String::new(),
             timeout: None,
             song_stays: None,
-            left_alone: false,
             paused_ms: 0,
             idle_ms: 0,
             ending: None,
@@ -690,27 +688,19 @@ impl App {
         self
     }
 
-    /// Settings offers to leave the song on a screen that goes off by itself,
-    /// and `keep` is told what was chosen. Without this it goes dark.
+    /// Settings offers to leave the song on a screen that goes off, and `keep`
+    /// is told what was chosen. Without this it goes dark.
     pub fn with_song_staying(mut self, on: bool, keep: Box<dyn Fn(bool)>) -> App {
         self.song_stays = Some(SongStays { on, keep });
         self
     }
 
-    /// Turns the screen off because nobody is there
-    /// ([`screen_is_due_off`](Self::screen_is_due_off)).
-    pub fn leave_alone(&mut self) -> Effect {
-        let effect = self.handle(Command::ToggleScreen);
-        self.left_alone = !self.screen_on;
-        effect
-    }
-
-    /// The song to leave on the screen although it is off. Not after the
-    /// Power key, and not when the music has been paused for a minute.
+    /// The song to leave on the screen although it is off, by itself or by
+    /// the Power key: the one that plays, if that was asked for in Settings.
     pub fn staying_song(&self) -> Option<TrackId> {
         let wanted = self.song_stays.as_ref().is_some_and(|s| s.on);
-        let heard = self.paused_ms < SONG_STAYS_S * 1000;
-        if self.screen_on || !self.left_alone || !wanted || !heard {
+        let plays = self.player.state().playing || self.paused_ms < BETWEEN_SONGS_MS;
+        if self.screen_on || !wanted || !plays {
             return None;
         }
         self.player.state().track
@@ -957,7 +947,10 @@ impl App {
             }
             Command::ToggleScreen => {
                 self.screen_on = !self.screen_on;
-                self.left_alone = false;
+                if !self.player.state().playing {
+                    // It is not between two songs: there is nothing to wait for.
+                    self.paused_ms = BETWEEN_SONGS_MS;
+                }
                 if !self.screen_on && matches!(self.page(), Page::Power(_)) {
                     // It is not to be there still when the screen comes on.
                     return self.back();
@@ -1405,7 +1398,11 @@ impl App {
                     let mut r = plain(name, Action::ScreenOffAfter(after_s));
                     if after_s == now {
                         r.tone = Tone::Action;
-                        focus = rows.len();
+                        // A page opens scrolled to its focus. Here that would
+                        // put the switch above out of sight.
+                        if self.song_stays.is_none() {
+                            focus = rows.len();
+                        }
                     }
                     rows.push(r);
                 }
@@ -2973,7 +2970,7 @@ mod tests {
     }
 
     #[test]
-    fn the_song_stays_on_a_screen_that_went_off_by_itself() {
+    fn the_song_that_plays_stays_on_a_screen_that_went_off() {
         use std::cell::RefCell;
         use std::rc::Rc;
         let kept = Rc::new(RefCell::new(Vec::new()));
@@ -2984,7 +2981,7 @@ mod tests {
         let leave = |app: &mut App| {
             app.tick(15_000);
             assert!(app.screen_is_due_off());
-            app.leave_alone();
+            app.handle(Command::ToggleScreen);
             assert!(!app.screen_on());
         };
         focus_on(&mut app, "Songs");
@@ -3004,6 +3001,7 @@ mod tests {
         app.handle(Command::Select);
         focus_on(&mut app, "Display");
         app.handle(Command::Select);
+        assert_eq!(list(&app).focus, 0, "it opens with the switch in sight");
         focus_on(&mut app, "Always-On Song");
         assert_eq!(list(&app).rows[0].switch, Some(Switch::Off));
         assert_eq!(app.handle(Command::Select), Effect::Changed);
@@ -3021,9 +3019,10 @@ mod tests {
         assert_ne!(app.player_state().track, first);
         assert_eq!(app.staying_song(), app.player_state().track);
 
-        // Paused for a minute it goes; with the music it is back.
+        // Paused it goes, but not for the moment between two songs; with the
+        // music it is back.
         app.handle(Command::PlayPause);
-        app.tick(59_999);
+        app.tick(2_999);
         assert!(app.staying_song().is_some());
         app.tick(1);
         assert_eq!(app.staying_song(), None);
@@ -3031,9 +3030,14 @@ mod tests {
         app.tick(20);
         assert!(app.staying_song().is_some());
 
-        // Power wakes the screen; pressed again it is dark altogether.
+        // Power wakes the screen; pressed again it leaves the song there as
+        // well, and nothing if none is playing.
         app.handle(Command::ToggleScreen);
         assert!(app.screen_on() && app.staying_song().is_none());
+        app.handle(Command::ToggleScreen);
+        assert!(!app.screen_on() && app.staying_song().is_some());
+        app.handle(Command::ToggleScreen);
+        app.handle(Command::PlayPause);
         app.handle(Command::ToggleScreen);
         assert!(!app.screen_on() && app.staying_song().is_none());
     }

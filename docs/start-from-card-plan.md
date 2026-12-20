@@ -99,9 +99,20 @@ The same program with the two faults above put right, and the power chip's readi
 - The lines of §3 that mount the card were tried on the player by hand, with the card let go of by the stock player: it is mounted as the system does it, with names in Hebrew right.
 - The panel stayed away after the screen had been off (the owner: "it worked it was good"), no crash, and Power Off turned it off.
 
+### 6.3 The third (2026-12-20, 38 minutes)
+
+Meant to be an hour, the same program but for a softer green. Ended by the owner with Power Off.
+
+- **No crash.** Between 27.6 and 33 MB stayed available, and no less at the end than in the middle.
+- **Music went to AirPods (AAC) with Wi-Fi on and joined** the whole time, seven songs in a row to their ends with the screen off. The log has no error and no second opening of the line; whether it ever stuttered, only the owner can say.
+- 4.8% of 1,425 frames came late. The slowest, about 270 ms, are the screen being woken, which takes 241 ms each time.
+- The battery was full from beginning to end, so this says nothing new about charging.
+- **Turned off with the cable in, it stayed off,** with a black screen, for a little over a minute until it was on again.
+- **Not tried:** the wired output. It was never used in this run.
+
 ## 7. Open questions, for step B
 
 - Does the sound work if the stock player has never opened it since the start?
 - Who mounts the card, and when? Seen on a start with the cable in (2026-12-20): it was mounted 6.6 s after the kernel started and let go again at 9.9 s, when the stock player offered it to the computer as a drive. It was not mounted again by itself.
-- Why did the battery not charge in the first run (§6.1), and what does the player do when it is off and the cable is put in?
+- Why did the battery not charge in the first run (§6.1), and what does the player do when the cable is put in while it is off? (With the cable in as it is turned off, it stays off, §6.3.)
 - How long from pressing Power until Home?

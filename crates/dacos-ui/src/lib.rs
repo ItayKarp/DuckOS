@@ -341,7 +341,7 @@ pub const SCROLL_PIXEL_MS: u64 = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dark {
     Black,
-    /// The song that plays, left there by a screen that went off by itself.
+    /// The song that plays, left there when the screen went off.
     Song(TrackId),
 }
 
@@ -1540,8 +1540,7 @@ impl Ui {
             // A finger that rests is there too.
             self.app.touched();
         } else if self.app.screen_is_due_off() {
-            let effect = self.app.leave_alone();
-            self.apply(effect);
+            self.command(Command::ToggleScreen);
         }
         if self.shelf.get_mut().collect() {
             self.sync_window(true);

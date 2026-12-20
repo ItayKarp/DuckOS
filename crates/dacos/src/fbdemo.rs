@@ -457,6 +457,8 @@ pub fn live(
     let (mut moves, mut moved_at): (Vec<f64>, Option<f64>) = (Vec::new(), None);
     let mut began = false;
     let mut lit = true;
+    // The screen is on, or off with the song on it: as last logged.
+    let mut shown = (true, false);
     let mut brightness = ui.app().brightness();
     // Since when it is at a level that has not been kept.
     let mut unkept: Option<f64> = None;
@@ -549,14 +551,17 @@ pub fn live(
         // Off but for the song, the panel goes on showing that. It is not
         // put out while the song is still to be drawn, nor lit before.
         let song = !on && (ui.shows_song() || (lit && ui.app().staying_song().is_some()));
-        if (on || song) != lit {
-            lit = on || song;
-            must_draw |= lit;
-            log(match (on, song) {
+        if (on, song) != shown {
+            shown = (on, song);
+            log(match shown {
                 (true, _) => "screen on",
                 (_, true) => "the song on a dark screen",
                 _ => "screen off",
             });
+        }
+        if (on || song) != lit {
+            lit = on || song;
+            must_draw |= lit;
             if let Err(why) = screen.power(lit) {
                 log(&format!("the screen's power: {why}"));
             }
@@ -629,7 +634,9 @@ pub fn live(
                 log(&format!("the brightness cannot be kept: {why}"));
             }
         }
-        let due = if lit && ui.shows_song() {
+        // Low as soon as Power is pressed, also while the song's cover is
+        // waited for, so that the press is seen to do something.
+        let due = if lit && (song || ui.shows_song()) {
             SONG_LIGHT
         } else if !ui.app().screen_on() {
             // Not up again for the moment before it goes off.
@@ -1610,7 +1617,7 @@ mod tests {
             ui.advance(16);
         }
         let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
-        // In the dark: the next song, a pause of over a minute, and on.
+        // In the dark: the next song, a long pause, and on.
         let keys = [
             press(40_000.0, KEY_PREVIOUSSONG),
             press(60_000.0, KEY_PLAYPAUSE),
@@ -1645,7 +1652,7 @@ mod tests {
             [
                 "light 0", // and nothing for 25 seconds
                 "picture", // the next song
-                "picture", // black, paused for a minute
+                "picture", // black, paused
                 "off", "light 75", // as it is to come on again
                 "on", "light 0", "picture", // the music goes on
                 "picture", // Power: the screen it was on

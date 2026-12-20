@@ -1,4 +1,4 @@
-//! The song on a screen that went off by itself: what it looks like, and that
+//! The song on a screen that went off: what it looks like, and that
 //! it is drawn once a song, whatever else goes on.
 //!
 //! One test: the toolkit allows one interface a process. To accept new images:
@@ -161,7 +161,7 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
     ui.button(Button::VolumeUp, Press::Short);
     ui.set_battery(40);
     ui.button(Button::Play, Press::Short);
-    assert_eq!(pictures(&mut ui, 5_000), 0);
+    assert_eq!(pictures(&mut ui, 2_000), 0);
     ui.button(Button::Play, Press::Short);
     assert_eq!(pictures(&mut ui, 30_000), 0);
     assert!(!ui.app().screen_on() && ui.frame() == picture);
@@ -197,10 +197,19 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
     seen.dedup();
     assert_eq!(seen.len(), 3, "all three songs");
 
-    // Power: back to where it was, and then dark altogether.
+    // Power: back to where it was, and then the song again at once.
+    let picture = ui.frame().to_vec();
     ui.button(Button::Power, Press::Short);
     pictures(&mut ui, 1_000);
     assert!(ui.app().screen_on() && !ui.shows_song());
+    ui.button(Button::Power, Press::Short);
+    assert!(ui.advance(20) && ui.frame() == picture);
+    // Paused, it is dark altogether; also if Power comes after the pause.
+    ui.button(Button::Play, Press::Short);
+    assert_eq!(pictures(&mut ui, 30_000), 1);
+    assert!(!ui.shows_song() && ui.frame().iter().all(|&p| p == 0));
+    ui.button(Button::Power, Press::Short);
+    pictures(&mut ui, 1_000);
     ui.button(Button::Power, Press::Short);
     assert_eq!(pictures(&mut ui, 30_000), 1);
     assert!(!ui.shows_song() && ui.frame().iter().all(|&p| p == 0));
