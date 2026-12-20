@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1](https://github.com/ItayKarp/DuckOS/compare/v0.4.0...v0.4.1) (2026-12-20)
+
+
+### Fixed
+
+* **bt:** The volume keys work on every Bluetooth speaker, with no sudden loud moment ([816e914](https://github.com/ItayKarp/DuckOS/commit/816e914c2dab82a26d8807ad2526c2f31855ff93))
+
 ## [0.4.0](https://github.com/ItayKarp/DuckOS/compare/v0.3.0...v0.4.0) (2026-12-20)
 
 
