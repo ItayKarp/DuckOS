@@ -866,7 +866,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 // Without the commit, which is for the log.
                 .with_version(env!("DACOS_VERSION").split(' ').next().unwrap_or(""))
                 .with_clock(Box::new(time))
-                .with_battery(Box::new(Supplies("/sys/class/power_supply".into())));
+                .with_battery(Box::new(Supplies::new("/sys/class/power_supply".into())));
             if options.alone {
                 app = app.with_stock();
             }
@@ -989,9 +989,35 @@ fn keep_screen_off_after(file: &Path, after_s: Option<u32>) {
 
 /// The power supplies as Linux lists them: a folder each.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-struct Supplies(PathBuf);
+struct Supplies {
+    folder: PathBuf,
+    /// What was last written to the log.
+    said: String,
+}
 
-/// The battery's charge, and whether the cable is in.
+impl Supplies {
+    fn new(folder: PathBuf) -> Supplies {
+        let said = String::new();
+        Supplies { folder, said }
+    }
+
+    /// Logs when the charging begins or ends, or the cable goes in or out.
+    fn say(&mut self, percent: u8, cable: bool, status: &str) {
+        let cable = if cable { "in" } else { "out" };
+        let now = format!("cable {cable}, {status}");
+        if now != self.said {
+            println!("  battery {percent}%: {now}");
+            self.said = now;
+        }
+    }
+}
+
+/// The battery's charge, and whether a cable feeds it.
+///
+/// A cable that is in is not enough: in the run without the stock player
+/// (2026-12-20) it was in for 38 minutes, and the battery said
+/// "Discharging" and went down. What is not being charged must still be
+/// turned off before it is empty.
 ///
 /// Other power supplies (mains, the USB port) have a `capacity` file too,
 /// so only ones that call themselves a battery are read. The Variations V1
@@ -1001,17 +1027,26 @@ impl Gauge for Supplies {
     fn read(&mut self) -> Option<Charge> {
         let mut percent = None;
         let mut plugged = false;
-        for supply in std::fs::read_dir(&self.0).ok()?.flatten() {
+        let mut status = String::new();
+        for supply in std::fs::read_dir(&self.folder).ok()?.flatten() {
             let says = |file: &str| std::fs::read_to_string(supply.path().join(file));
             let number = |file: &str| says(file).ok()?.trim().parse::<u8>().ok();
             match says("type").unwrap_or_default().trim() {
-                "Battery" => percent = percent.max(number("capacity")),
+                "Battery" => {
+                    let charge = number("capacity");
+                    if charge > percent {
+                        percent = charge;
+                        status = says("status").unwrap_or_default().trim().to_string();
+                    }
+                }
                 _ => plugged |= number("online") == Some(1),
             }
         }
+        let percent = percent?.min(100);
+        self.say(percent, plugged, &status);
         Some(Charge {
-            percent: percent?.min(100),
-            plugged,
+            percent,
+            plugged: plugged && status != "Discharging",
         })
     }
 }
@@ -1103,12 +1138,20 @@ mod tests {
         supply("ac", &[("type", "Mains\n"), ("online", "0\n")]);
         supply("usb", &[("type", "USB\n"), ("online", "0\n")]);
         supply("axp_battery", &[("type", "Battery\n"), ("capacity", "0\n")]);
-        let mut supplies = Supplies(folder.clone());
+        let mut supplies = Supplies::new(folder.clone());
         supply("battery", &[("type", "Battery\n"), ("capacity", "92\n")]);
         let says = |percent, plugged| Some(Charge { percent, plugged });
         assert_eq!(supplies.read(), says(92, false));
         supply("usb", &[("online", "1\n")]);
         assert_eq!(supplies.read(), says(92, true));
+        // In, and yet not charging. What the other "battery" says is nothing.
+        supply("battery", &[("status", "Discharging\n")]);
+        supply("axp_battery", &[("status", "Charging\n")]);
+        assert_eq!(supplies.read(), says(92, false));
+        for fed in ["Charging\n", "Full\n", "Not charging\n"] {
+            supply("battery", &[("status", fed)]);
+            assert_eq!(supplies.read(), says(92, true), "{fed}");
+        }
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(supplies.read(), None);
     }

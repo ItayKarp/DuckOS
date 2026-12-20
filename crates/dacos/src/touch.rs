@@ -9,6 +9,11 @@
 //! on this player (it says 720×1280 while the positions are screen pixels),
 //! so the range is taken from the driver's own settings where they can be
 //! read, and from the input device only otherwise.
+//!
+//! When the screen comes on again the panel reports a finger at its corner,
+//! 0,0, that is not there, and says nothing of it leaving: the next real
+//! touch goes on from it (17 times in the logs up to 2026-12-20, after
+//! nearly every wake). So a touch does not begin there.
 
 // Off the player only the tests use most of this: there is no panel to read.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -118,6 +123,10 @@ impl Assembler {
             (EV_ABS, ABS_MT_TRACKING_ID) => self.touching = value >= 0,
             (EV_KEY, BTN_TOUCH) => self.touching = value != 0,
             (EV_SYN, SYN_REPORT) => {
+                if !self.was_touching && self.touching && (self.x, self.y) == (0, 0) {
+                    // It begins where the finger is first seen elsewhere.
+                    return None;
+                }
                 let kind = match (self.was_touching, self.touching) {
                     (false, true) => Touch::Down,
                     (true, true) => Touch::Move,
@@ -359,6 +368,31 @@ mod tests {
         a.feed(EV_KEY, BTN_TOUCH, 1, 0.0);
         let down = a.feed(EV_SYN, SYN_REPORT, 0, 0.0).unwrap();
         assert_eq!((down.kind, down.x, down.y), (Touch::Down, 150.0, 90.0));
+    }
+
+    #[test]
+    fn the_finger_at_the_corner_after_the_screen_came_on_is_not_one() {
+        let mut a = panel().starting_at(150, 90);
+        // As the panel reports it on waking: down at 0,0, and then nothing.
+        a.feed(EV_ABS, ABS_MT_TRACKING_ID, 4, 0.0);
+        a.feed(EV_ABS, ABS_MT_POSITION_X, 0, 0.0);
+        a.feed(EV_ABS, ABS_MT_POSITION_Y, 0, 0.0);
+        assert_eq!(a.feed(EV_SYN, SYN_REPORT, 0, 0.0), None);
+        // A real finger, seconds later, is the same touch to the panel.
+        a.feed(EV_ABS, ABS_MT_POSITION_X, 179, 4_000.0);
+        a.feed(EV_ABS, ABS_MT_POSITION_Y, 71, 4_000.0);
+        let down = a.feed(EV_SYN, SYN_REPORT, 0, 4_000.0).unwrap();
+        assert_eq!((down.kind, down.x, down.y), (Touch::Down, 179.0, 71.0));
+        a.feed(EV_ABS, ABS_MT_TRACKING_ID, -1, 4_080.0);
+        let up = a.feed(EV_SYN, SYN_REPORT, 0, 4_080.0).unwrap();
+        assert_eq!((up.kind, up.x, up.y), (Touch::Up, 179.0, 71.0));
+        // One that does leave by itself was nothing at all.
+        a.feed(EV_ABS, ABS_MT_TRACKING_ID, 5, 5_000.0);
+        a.feed(EV_ABS, ABS_MT_POSITION_X, 0, 5_000.0);
+        a.feed(EV_ABS, ABS_MT_POSITION_Y, 0, 5_000.0);
+        assert_eq!(a.feed(EV_SYN, SYN_REPORT, 0, 5_000.0), None);
+        a.feed(EV_ABS, ABS_MT_TRACKING_ID, -1, 5_020.0);
+        assert_eq!(a.feed(EV_SYN, SYN_REPORT, 0, 5_020.0), None);
     }
 
     #[test]

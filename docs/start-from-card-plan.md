@@ -1,6 +1,6 @@
 # Starting by itself from the memory card
 
-**A plan, written 2026-12-20. Step A is done, on the Mac. Nothing has been done on the player.** It is [roadmap stage 3](PRD.md#8-release-plan): DACOS starts when the player is turned on, from the card, and the stock system stays whole behind it.
+**A plan, written 2026-12-20. Step A is done, on the Mac, and step B was run once. Nothing on the player has been changed.** It is [roadmap stage 3](PRD.md#8-release-plan): DACOS starts when the player is turned on, from the card, and the stock system stays whole behind it.
 
 ## 1. What was found
 
@@ -57,7 +57,7 @@ All built on 2026-12-20, and tested on the Mac only. Before, it had always run f
 - [x] Run without an end: `dacos run --alone`. It then logs no keys and touches, both volume keys together do not end it, and the timings it keeps for its report are limited, or they would have filled the memory in some hours.
 - [x] Wait for Bluetooth: until the system's `/tmp/bt_init_ok` is there, because the last thing the system does before that is to switch the radio **off** again. A tap on the switch meanwhile is done as soon as it can be.
 - [x] Read the battery every 20 s, and see whether the cable is in (the battery is then green)
-- [x] "Battery Low" in the status bar at 10% and at 5%; at 2%, read three times in a row, the player is turned off
+- [x] The battery is red at 20% and less (the words "Battery Low" were taken out again on the owner's wish); at 2%, read three times in a row, the player is turned off
 - [x] Paused and left alone for 30 minutes, the player turns itself off, unless the cable is in
 - [x] "Start TempoTec" in the power menu
 - [x] `start.sh`, and its tests (`crates/dacos/tests/start_script.rs`)
@@ -70,16 +70,38 @@ Not there afterwards either, and found in the stock player: the card as a drive 
 | | What | Writes to the flash | Goes on when |
 |---|---|---|---|
 | A | §5, on the Mac. **Done 2026-12-20.** | No | Every test passes |
-| B | **Rehearsal.** Over ADB, soon after turning on, the stock player is ended, not frozen, and `start.sh` is run as the hook would run it. Restarting brings the stock player back. | No | Screen, keys, touch, sound, Bluetooth, Wi-Fi, charging and turning off all work without the stock player, for an hour of music |
+| B | **Rehearsal.** Over ADB, soon after turning on, the stock player is ended, not frozen, and `start.sh` is run as the hook would run it. Restarting brings the stock player back. | No | Screen, keys, touch, sound, Bluetooth, Wi-Fi, charging and turning off all work without the stock player, for an hour of music. **Run twice 2026-12-20, 38 and 12 minutes (§6.1, §6.2)**. Left: an hour in one go, the wired output, and charging seen once more after a day of being on |
 | C | The patched 1.1 is built, and compared: one file differs | No | It does |
 | D | **The flash.** Battery above 80%, the card's contents on the Mac, the maker's 1.1 ready | **Yes: `rootfs`, once** | The owner says yes to this step by name |
 | E | Some days of daily use | No | The owner says so |
 
 **The order was told to the owner differently before: first starting from the card, and a flash only some days later.** That cannot be: starting by itself needs step D. What can come before it is step B. The flash that replaces the stock system is another one, after step E.
 
+### 6.1 The first rehearsal (2026-12-20)
+
+DACOS ran for 38 minutes with the stock player ended, until the owner chose Power Off, which turned the player off. No crash, no restart by `start.sh`.
+
+| | |
+|---|---|
+| Sound | Songs played to AirPods (AAC), one after another to their ends, also with the screen off. The log does not say whether the wired output was used. |
+| Wi-Fi and Bluetooth | Switched on and off from the player; the clock set itself |
+| Memory | 27 to 30 MB free all along, not going down |
+| Screen | Off and on seven times; the remembered song and place were written at the end |
+| **Charging** | **Not seen.** With the cable in, the battery said "Discharging" in every one of 76 readings, and went from 92 to 91%. Under the stock player, minutes later, it said "Charging" at 92%. Why is not known: the stock player writes the charging limits in `/sys/class/power_supply/usb/` when a cable goes in, and the power chip may also simply not begin again this close to full. |
+| Found by the owner | The panel opened after every waking of the screen, and short swipes to the right pressed songs. Both are put right on the Mac, not yet tried. |
+
+### 6.2 The second (2026-12-20, 12 minutes)
+
+The same program with the two faults above put right, and the power chip's readings written down every 30 s.
+
+- **It charged all the time the cable was in**, from 94 to 97%, also after the cable had been out for a minute and a half. The charging limits were the same before and after the stock player was ended, so it is not the stock player that makes it charge. What was different in the first run is **not known**: the player had then been on for 21 hours, and whether it was charging before DACOS started was not looked at. DACOS now logs each change of it.
+- **The song came back.** Turned off 298 s into a song of 426 s in the first run, it went on from there: the log has it played for another 127 s, to its end.
+- The lines of §3 that mount the card were tried on the player by hand, with the card let go of by the stock player: it is mounted as the system does it, with names in Hebrew right.
+- No false touch, no crash, and Power Off turned it off.
+
 ## 7. Open questions, for step B
 
 - Does the sound work if the stock player has never opened it since the start?
-- Who mounts the card, and when?
-- Does the battery charge without the stock player, and what does the player do when it is off and the cable is put in?
+- Who mounts the card, and when? Seen on a start with the cable in (2026-12-20): it was mounted 6.6 s after the kernel started and let go again at 9.9 s, when the stock player offered it to the computer as a drive. It was not mounted again by itself.
+- Why did the battery not charge in the first run (§6.1), and what does the player do when it is off and the cable is put in?
 - How long from pressing Power until Home?

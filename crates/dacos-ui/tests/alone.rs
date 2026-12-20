@@ -10,7 +10,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::Path;
 use std::rc::Rc;
 
-use dacos_ui::{HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
+use dacos_ui::{Touch, Ui, WIDTH, rgb565_to_rgb888};
 use dacos_ui_model::battery::{Charge, Gauge};
 use dacos_ui_model::{App, Button, Ending, FakeClock, FakePlayer, Page, Press, catalog};
 
@@ -24,12 +24,17 @@ impl Gauge for Says {
 }
 
 fn check(ui: &Ui, name: &str, failures: &mut Vec<String>) {
+    check_pixels(ui.frame(), name, failures);
+}
+
+/// A picture as wide as the screen, however many rows it has.
+fn check_pixels(pixels: &[u16], name: &str, failures: &mut Vec<String>) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/golden/{name}.png"));
-    let frame = ui.frame().iter();
-    let actual: Vec<u8> = frame.flat_map(|&p| rgb565_to_rgb888(p)).collect();
+    let rows = pixels.len() / WIDTH;
+    let actual: Vec<u8> = pixels.iter().flat_map(|&p| rgb565_to_rgb888(p)).collect();
     if std::env::var_os("DACOS_BLESS").is_some() {
         let file = BufWriter::new(File::create(&path).unwrap());
-        let mut encoder = png::Encoder::new(file, WIDTH as u32, HEIGHT as u32);
+        let mut encoder = png::Encoder::new(file, WIDTH as u32, rows as u32);
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().unwrap();
@@ -64,14 +69,26 @@ fn the_battery_and_the_way_to_the_other_system() {
     pass(&mut ui, 500);
     check(&ui, "alone_charging", &mut failures);
 
-    // Low: said for some seconds, where the clock is.
-    battery.set((9, false));
-    pass(&mut ui, 21_000);
-    check(&ui, "alone_battery_low", &mut failures);
-    let told = ui.frame().to_vec();
-    pass(&mut ui, 6_000);
-    assert!(ui.frame() != told, "the clock is back");
-    assert!(!ui.app().battery_is_low());
+    // The battery in each of its states: a bolt and green while it charges,
+    // red at 20% and less, white from 21%.
+    let rows = 20;
+    let mut strip = Vec::new();
+    for state in [
+        (100, true),
+        (85, true),
+        (20, true),
+        (7, true),
+        (100, false),
+        (85, false),
+        (21, false),
+        (20, false),
+        (11, false),
+    ] {
+        battery.set(state);
+        pass(&mut ui, 20_000);
+        strip.extend_from_slice(&ui.frame()[..rows * WIDTH]);
+    }
+    check_pixels(&strip, "alone_batteries", &mut failures);
 
     // The power menu, and each of its buttons under a finger.
     for (y, ending) in [(250.0, None), (216.0, Some(Ending::Stock))] {

@@ -81,6 +81,27 @@ fn swipes_go_back_open_now_playing_and_skip_tracks() {
     swipe(&mut ui, (200.0, 120.0), (60.0, 118.0));
     assert_eq!(ui.app().depth(), 1);
 
+    // Too far for a tap and too short for a swipe, whichever way it went:
+    // the row under it is not opened either.
+    for to in [(48.0, 121.0), (12.0, 120.0), (42.0, 130.0), (32.0, 135.0)] {
+        swipe(&mut ui, (30.0, 120.0), to);
+        assert_eq!(ui.app().depth(), 1, "to {to:?}");
+    }
+
+    // The screen goes off under a finger, which lifts while it is dark. When
+    // it is on again nothing is left of that touch: a finger that moves
+    // without having come down does nothing, and the panel stays away.
+    ui.touch(Touch::Down, 120.0, 5.0);
+    ui.advance(16);
+    ui.button(Button::Power, Press::Short);
+    ui.touch(Touch::Up, 120.0, 5.0);
+    ui.advance(16);
+    ui.button(Button::Power, Press::Short);
+    ui.touch(Touch::Move, 120.0, 200.0);
+    settle(&mut ui);
+    assert!(is_list(&ui), "no panel");
+    assert_eq!(ui.app().depth(), 1);
+
     // Into Artists with the buttons, as the golden test does. The touches
     // hid the focus bar, and the first press only brings it back.
     press(&mut ui, Button::Next);
@@ -98,8 +119,8 @@ fn swipes_go_back_open_now_playing_and_skip_tracks() {
     ui.touch(Touch::Move, 50.0, 151.0);
     ui.advance(16);
     assert_eq!(ui.app().depth(), 2, "20 pixels is not yet a swipe");
-    ui.touch(Touch::Move, 75.0, 152.0);
-    assert_eq!(ui.app().depth(), 1, "45 pixels is");
+    ui.touch(Touch::Move, 60.0, 152.0);
+    assert_eq!(ui.app().depth(), 1, "30 pixels is");
     ui.advance(16);
     assert!(ui.is_animating(), "the screen slides back");
     // The finger carries on and lifts; nothing more comes of it.
@@ -148,12 +169,12 @@ fn swipes_go_back_open_now_playing_and_skip_tracks() {
     let playing_depth = ui.app().depth();
     ui.touch(Touch::Down, 200.0, 120.0);
     ui.advance(16);
-    ui.touch(Touch::Move, 175.0, 121.0);
+    ui.touch(Touch::Move, 180.0, 121.0);
     ui.advance(16);
     assert_eq!(
         ui.app().player_state().track,
         track,
-        "25 pixels is not yet a swipe"
+        "20 pixels is not yet a swipe"
     );
     let old = ui.frame().to_vec();
     ui.touch(Touch::Move, 155.0, 122.0);

@@ -88,6 +88,7 @@ export global Theme {
     out property <length> nav-text-w: self.screen-w - 88px;
 
     out property <color> danger: #ff453a;
+    out property <color> charging: #30d158;
 
     // Now Playing, below the status bar. Rust needs these to paint the glow
     // around the art and the two glass blocks (see `glass.rs`).
@@ -253,6 +254,17 @@ component PlayIcon inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     commands: "M 6 5.6 Q 6 2.4 8.8 4 L 19.4 10.2 Q 22.2 12 19.4 13.8 L 8.8 20 Q 6 21.6 6 18.4 Z";
+    fill: ink;
+}
+
+// Beside the battery's figure while it charges. Straight lines only.
+component BoltIcon inherits Path {
+    in property <color> ink: Theme.label;
+    width: 6px;
+    height: 9px;
+    viewbox-width: 6;
+    viewbox-height: 9;
+    commands: "M 3.9 0 L 0.3 5 L 2.7 5 L 2.1 9 L 5.7 3.8 L 3.3 3.8 Z";
     fill: ink;
 }
 
@@ -495,16 +507,18 @@ component StatusBar inherits Rectangle {
     in property <bool> playing;
     // 0 off, 1 on, 2 sound is going to a device.
     in property <int> bluetooth;
-    // The cable is in.
+    // It is charging.
     in property <bool> plugged;
-    // That the battery is low stands where the clock is.
-    in property <bool> told;
     height: Theme.status-h;
 
-    // The charge is low: the fill turns red and the figure white.
-    property <bool> low: root.battery <= 15 && !root.plugged;
-    // The battery's body, and the body with its terminal.
-    property <length> battery-w: 25px;
+    // The colours are a phone's: green while it charges, whatever the
+    // charge; red at 20% or less; white otherwise, with a dark figure.
+    property <bool> low: root.battery <= 20 && !root.plugged;
+    property <bool> coloured: root.low || root.plugged;
+    // The battery's body, and the body with its terminal. The bolt needs
+    // some room beside the figure.
+    property <length> battery-w: root.plugged ? 31px : 25px;
+    property <length> bolt-w: root.plugged ? 6px : 0px;
     property <length> battery-all-w: self.battery-w + 3px;
 
     if root.bluetooth > 0: BluetoothIcon {
@@ -520,10 +534,10 @@ component StatusBar inherits Rectangle {
         x: Theme.margin;
         height: parent.height;
         vertical-alignment: center;
-        text: root.told ? "Battery Low" : root.clock;
+        text: root.clock;
         font-size: 12px;
         font-weight: 600;
-        color: root.told ? Theme.danger : Theme.label;
+        color: Theme.label;
     }
 
     if root.playing: PlayIcon {
@@ -542,8 +556,9 @@ component StatusBar inherits Rectangle {
         width: root.battery-w;
         height: 12px;
         border-radius: 4px;
-        // The empty part: dim, but light enough for the dark figure on it.
-        background: #ffffff73;
+        // The empty part: dim, but light enough for the dark figure on it,
+        // and dark enough for a white one.
+        background: root.plugged ? #30d15859 : root.low ? #ffffff47 : #ffffff73;
 
         // A window as wide as the charge, over a body-sized shape: the fill
         // keeps the body's round left end and has a straight right edge.
@@ -559,19 +574,25 @@ component StatusBar inherits Rectangle {
                 width: battery-body.width;
                 height: battery-body.height;
                 border-radius: battery-body.border-radius;
-                background: root.low ? Theme.danger : root.plugged ? Theme.accent : Theme.label;
+                background: root.low ? Theme.danger : root.plugged ? Theme.charging : Theme.label;
             }
         }
 
-        Text {
-            width: parent.width;
+        figure := Text {
+            x: 0px;
+            width: parent.width - root.bolt-w;
             height: parent.height;
             horizontal-alignment: center;
             vertical-alignment: center;
             text: clamp(root.battery, 0, 100);
             font-size: 10px;
             font-weight: 700;
-            color: root.low ? Theme.label : Theme.bg;
+            color: root.coloured ? Theme.label : Theme.bg;
+        }
+
+        if root.plugged: BoltIcon {
+            x: round((figure.width + figure.preferred-width) / 2px + 0.5) * 1px;
+            y: 1.5px;
         }
     }
 
@@ -582,7 +603,7 @@ component StatusBar inherits Rectangle {
         width: 2px;
         height: 4px;
         border-radius: 1px;
-        background: #ffffff73;
+        background: battery-body.background;
     }
 }
 
@@ -1778,7 +1799,6 @@ export component AppWindow inherits Window {
     in property <string> clock: "12:00";
     in property <int> battery: 100;
     in property <bool> plugged;
-    in property <bool> battery-told;
     in property <bool> screen-on: true;
 
     // Which screen: 0 = list, 1 = Now Playing, 2 = the pull-down panel,
@@ -2068,7 +2088,6 @@ export component AppWindow inherits Window {
         clock: root.clock;
         battery: root.battery;
         plugged: root.plugged;
-        told: root.battery-told;
         playing: root.playing;
         bluetooth: root.bt-status;
         background: root.screen == 0 ? Theme.bg : transparent;

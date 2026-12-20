@@ -257,7 +257,7 @@ struct Typing {
 const PRESS_MS: u64 = 450;
 /// The power menu among the view's screens.
 const POWER_SCREEN: i32 = 4;
-const PRESS_SLOP: f32 = 10.0;
+const PRESS_SLOP: f32 = gesture::TAP_SLOP;
 
 /// How long Delete is held before it goes on by itself, and how fast then.
 const DELETE_AFTER_MS: u64 = 450;
@@ -883,7 +883,6 @@ impl Ui {
         };
         self.view.set_battery(i32::from(charge.percent));
         self.view.set_plugged(charge.plugged);
-        self.view.set_battery_told(self.app.battery_is_low());
     }
 
     /// Shows the volume bar, or keeps it showing, for [`VOLUME_BAR_MS`].
@@ -928,7 +927,12 @@ impl Ui {
     /// which way it goes from there (`pull.rs`).
     pub fn touch(&mut self, kind: Touch, x: f32, y: f32) {
         if !self.app.screen_on() {
+            self.forget_touch();
             return;
+        }
+        if kind == Touch::Up && self.gesture.is_elsewhere(x, y) {
+            // The last of the way it went came with its lifting.
+            self.touch(Touch::Move, x, y);
         }
         self.app.touched();
         let position = LogicalPosition::new(x, y);
@@ -1013,6 +1017,7 @@ impl Ui {
                 }
             }
             Touch::Up => {
+                let strayed = self.gesture.strayed();
                 self.gesture.up();
                 self.frost_wanted = false;
                 self.frosted = None;
@@ -1037,6 +1042,12 @@ impl Ui {
                     button: PointerEventButton::Left,
                 });
                 window.dispatch_event(WindowEvent::PointerExited);
+                if strayed {
+                    // It went too far to be a tap and not far enough, or not
+                    // straight enough, to be a swipe. A list may have
+                    // scrolled under it; nothing is pressed.
+                    self.requests.borrow_mut().clear();
+                }
             }
         }
         let requests: Vec<Request> = self.requests.borrow_mut().drain(..).collect();
@@ -1285,6 +1296,24 @@ impl Ui {
         });
         window.dispatch_event(WindowEvent::PointerExited);
         self.requests.borrow_mut().clear();
+    }
+
+    /// The screen went off with a finger on it. What it does from here on
+    /// is not seen, so it ends now, as nothing.
+    fn forget_touch(&mut self) {
+        if self.gesture.start().is_none() {
+            return;
+        }
+        self.gesture.up();
+        self.take_touch();
+        self.frost_wanted = false;
+        self.frosted = None;
+        self.pressing = None;
+        self.slide = None;
+        if self.typing.take().is_some() {
+            self.view.set_key_pressed(-1);
+        }
+        self.let_go();
     }
 
     /// Takes hold of the panel if that is what the finger, now at `(x, y)`,

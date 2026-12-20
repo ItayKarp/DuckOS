@@ -497,16 +497,11 @@ impl App {
         self.battery.as_ref()?.charge()
     }
 
-    /// The listener is to be told that the battery is low.
-    pub fn battery_is_low(&self) -> bool {
-        self.battery.as_ref().is_some_and(Battery::telling)
-    }
-
     fn tend_battery(&mut self, elapsed_ms: u32) {
         let Some(battery) = &mut self.battery else {
             return;
         };
-        battery.tick(elapsed_ms, self.screen_on);
+        battery.tick(elapsed_ms);
         let resting = !battery.plugged() && !self.player.state().playing;
         self.rest_ms = if resting {
             self.rest_ms.saturating_add(elapsed_ms)
