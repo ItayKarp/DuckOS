@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.0](https://github.com/ItayKarp/DuckOS/compare/v0.3.0...v0.4.0) (2026-12-20)
+
+
+### New
+
+* **audio:** The song, the place in it, the queue and the volume come back after a restart ([3e79af5](https://github.com/ItayKarp/DuckOS/commit/3e79af529ed4415a0a56338e32bd4c735d68c6aa))
+* DACOS is ready to run without the stock player ([3e79af5](https://github.com/ItayKarp/DuckOS/commit/3e79af529ed4415a0a56338e32bd4c735d68c6aa))
+* Software Update in Settings, with a way back to the version before ([c042445](https://github.com/ItayKarp/DuckOS/commit/c04244546b9a752cd25e0e50e583ea0c096a2ac7))
+* **ui:** A power menu on the held power button, with Power Off and Restart ([3e79af5](https://github.com/ItayKarp/DuckOS/commit/3e79af529ed4415a0a56338e32bd4c735d68c6aa))
+* **ui:** The battery shows a bolt while it charges, in the colours of iOS ([03761e0](https://github.com/ItayKarp/DuckOS/commit/03761e0049b30dd8f22420a7c8fdf2bebc87e0be))
+* **ui:** The screen dims and goes off by itself, after a time set in Settings ([3e79af5](https://github.com/ItayKarp/DuckOS/commit/3e79af529ed4415a0a56338e32bd4c735d68c6aa))
+* **ui:** The song can stay on a screen that went off by itself ([c042445](https://github.com/ItayKarp/DuckOS/commit/c04244546b9a752cd25e0e50e583ea0c096a2ac7))
+
+
+### Fixed
+
+* A battery that is not charging is no longer shown as charging ([03761e0](https://github.com/ItayKarp/DuckOS/commit/03761e0049b30dd8f22420a7c8fdf2bebc87e0be))
+* **ui:** A short swipe to the right goes back, and no longer presses the song under it ([03761e0](https://github.com/ItayKarp/DuckOS/commit/03761e0049b30dd8f22420a7c8fdf2bebc87e0be))
+* **ui:** The battery's green while it charges is softer ([ca2bd7a](https://github.com/ItayKarp/DuckOS/commit/ca2bd7a70391d6391866632a2ae6b93bf1060a09))
+* **ui:** The pull-down panel no longer opens by itself after the screen was off ([03761e0](https://github.com/ItayKarp/DuckOS/commit/03761e0049b30dd8f22420a7c8fdf2bebc87e0be))
+
 ## [0.3.0](https://github.com/ItayKarp/DuckOS/compare/v0.2.0...v0.3.0) (2026-12-19)
 
 
