@@ -5,48 +5,48 @@
 
 ### New
 
-* **ui:** A clock, with date, time and time zone in Settings ([ce2be83](https://github.com/ItayKarp/DuckOS/commit/ce2be83333e0c8826edcb7f6c310bc4b1d1373f3))
-* **ui:** Long song names scroll in their own space ([56cf6ed](https://github.com/ItayKarp/DuckOS/commit/56cf6edc18ce454a2ffebc4f21966ac190ef643a))
-* **ui:** One button for shuffle, loop and loop one ([56cf6ed](https://github.com/ItayKarp/DuckOS/commit/56cf6edc18ce454a2ffebc4f21966ac190ef643a))
-* **ui:** Round buttons, brightness and volume on the pull-down panel ([77d5d0a](https://github.com/ItayKarp/DuckOS/commit/77d5d0ac258e718d7783a6d19da15bd6ee18cd01))
-* **ui:** The build number in Settings ([72e1ed7](https://github.com/ItayKarp/DuckOS/commit/72e1ed7f6f59fa0cd8a46ad407f668a34eb1d46f))
-* **ui:** The panel's buttons are squares with round corners ([561a62d](https://github.com/ItayKarp/DuckOS/commit/561a62d75f0b168c985ff5067b21a162d62b82d6))
-* Wi-Fi, a first-time setup, and Wi-Fi on the pull-down panel ([068e6ef](https://github.com/ItayKarp/DuckOS/commit/068e6ef982aae41d8dbaaa9a6ca6fe157c5966eb))
+* **ui:** A clock, with date, time and time zone in Settings ([7b0709b](https://github.com/ItayKarp/DuckOS/commit/7b0709b75cc16c435e8b508ba47f9fdeb2bf08d6))
+* **ui:** Long song names scroll in their own space ([5d1072c](https://github.com/ItayKarp/DuckOS/commit/5d1072ca1e2f91359f3b67cfb9bd11c2d3f260df))
+* **ui:** One button for shuffle, loop and loop one ([5d1072c](https://github.com/ItayKarp/DuckOS/commit/5d1072ca1e2f91359f3b67cfb9bd11c2d3f260df))
+* **ui:** Round buttons, brightness and volume on the pull-down panel ([c4e05ab](https://github.com/ItayKarp/DuckOS/commit/c4e05ab895deebd0547a35ddcacf8008fc9442f8))
+* **ui:** The build number in Settings ([41619e6](https://github.com/ItayKarp/DuckOS/commit/41619e6ef35a09ad2faf4c34e532e91c0c199b90))
+* **ui:** The panel's buttons are squares with round corners ([ff6f11c](https://github.com/ItayKarp/DuckOS/commit/ff6f11c9cb6babb4084968e8e13f0fb87cdc0f3c))
+* Wi-Fi, a first-time setup, and Wi-Fi on the pull-down panel ([ea49b00](https://github.com/ItayKarp/DuckOS/commit/ea49b00b071417c3240b36646327d18b031a73e3))
 
 
 ### Fixed
 
-* **audio:** Music plays on through a long volume hold ([3932b01](https://github.com/ItayKarp/DuckOS/commit/3932b01a53d96ee5b4e16588dbf6b1a21863aadb))
-* **audio:** The last song of a list can be played again ([3932b01](https://github.com/ItayKarp/DuckOS/commit/3932b01a53d96ee5b4e16588dbf6b1a21863aadb))
-* **ui:** The Bluetooth and Wi-Fi switches answer at once ([6d0e54a](https://github.com/ItayKarp/DuckOS/commit/6d0e54a744f65629b66fa35b49b60afa9164a929))
-* **ui:** The power button turns the screen off, light and all ([52a6d5a](https://github.com/ItayKarp/DuckOS/commit/52a6d5a34fdee29fe6fd4597f8d31e29fc4ae0be))
-* Wi-Fi reaches the internet again after it was off ([a80a9c5](https://github.com/ItayKarp/DuckOS/commit/a80a9c5f5d5b618b3882eae7d6e3c455d01528e3))
-* Wi-Fi that was just switched off comes back on without a wait ([b504861](https://github.com/ItayKarp/DuckOS/commit/b50486156d80c944f7331d20c3879be851299800))
+* **audio:** Music plays on through a long volume hold ([78e8cca](https://github.com/ItayKarp/DuckOS/commit/78e8cca25f6b6bbc95df4c234ada2a45b341fd3a))
+* **audio:** The last song of a list can be played again ([78e8cca](https://github.com/ItayKarp/DuckOS/commit/78e8cca25f6b6bbc95df4c234ada2a45b341fd3a))
+* **ui:** The Bluetooth and Wi-Fi switches answer at once ([132878a](https://github.com/ItayKarp/DuckOS/commit/132878a59de12a782ade9f7fdd6e68b2af04d326))
+* **ui:** The power button turns the screen off, light and all ([eef535c](https://github.com/ItayKarp/DuckOS/commit/eef535ccc2993534e249b23ee0182f2508df3065))
+* Wi-Fi reaches the internet again after it was off ([04970ad](https://github.com/ItayKarp/DuckOS/commit/04970adeba71b3a91406e5395e1079ae410a55c9))
+* Wi-Fi that was just switched off comes back on without a wait ([305010d](https://github.com/ItayKarp/DuckOS/commit/305010df447d6003dbb5e7c736103d4d6504243c))
 
 
 ### Faster
 
-* **ui:** Lists and slides move at 60 pictures a second ([860955c](https://github.com/ItayKarp/DuckOS/commit/860955c8c615561d7b496688c13da24a9330b483))
-* **ui:** Screens open without a catch ([e6b0435](https://github.com/ItayKarp/DuckOS/commit/e6b0435d35aad7ca265d5cd491900806ddbcf03b))
+* **ui:** Lists and slides move at 60 pictures a second ([f367878](https://github.com/ItayKarp/DuckOS/commit/f367878f31f819a4bfcafe3742369d7a6fce2109))
+* **ui:** Screens open without a catch ([2e65993](https://github.com/ItayKarp/DuckOS/commit/2e6599315a166df4386e03bd6bc06cdce2803e30))
 
 ## [0.2.0](https://github.com/ItayKarp/DuckOS/compare/v0.1.0...v0.2.0) (2026-12-19)
 
 
 ### New
 
-* **bt:** One Bluetooth page for Settings and the panel, with known devices and forget ([f212083](https://github.com/ItayKarp/DuckOS/commit/f21208337654cfe4c67f86534fdc90e914611045))
-* **os:** Every build says which one it is, and a release comes with DACOS for the player ([91f4d51](https://github.com/ItayKarp/DuckOS/commit/91f4d510bf335ac9d5379a21342228abe2be240f))
-* **ui:** A glass look, a panel that follows the finger, and Now Playing's controls as blocks ([776bb97](https://github.com/ItayKarp/DuckOS/commit/776bb97da7430bd270d0febcaaa9a3768b057c73))
-* **ui:** Album covers in the lists, the mini player and Now Playing ([84834bf](https://github.com/ItayKarp/DuckOS/commit/84834bf3b492c2b5db3c846a64b3dd91c6eaee07))
-* versions and a release workflow ([0b059c3](https://github.com/ItayKarp/DuckOS/commit/0b059c331241e0fd5b2a7cae43117c6cc6a70289))
+* **bt:** One Bluetooth page for Settings and the panel, with known devices and forget ([698c810](https://github.com/ItayKarp/DuckOS/commit/698c8103344cfddad41631632666ca3981533939))
+* **os:** Every build says which one it is, and a release comes with DACOS for the player ([37816a4](https://github.com/ItayKarp/DuckOS/commit/37816a4cdee9e63a91076a5b2b47efb880089a36))
+* **ui:** A glass look, a panel that follows the finger, and Now Playing's controls as blocks ([4e39146](https://github.com/ItayKarp/DuckOS/commit/4e39146805c6d615c89b72c06b378895465dc3a0))
+* **ui:** Album covers in the lists, the mini player and Now Playing ([a48c611](https://github.com/ItayKarp/DuckOS/commit/a48c611058f7ce08083c69b29ac3022c622e3c94))
+* versions and a release workflow ([99de701](https://github.com/ItayKarp/DuckOS/commit/99de7010453be4cf7b92a8e870d7e3fba506f3fa))
 
 
 ### Fixed
 
-* **audio:** Bluetooth sound that does not answer no longer holds up quitting and skipping ([c0c39fe](https://github.com/ItayKarp/DuckOS/commit/c0c39fec588dd5e2637d97cf42df7252bd21b6c3))
-* **rec:** One artist no longer fills a mix, and mixes of one or two songs are gone ([19da170](https://github.com/ItayKarp/DuckOS/commit/19da170e4e5137be93d17b90b4f02638bdfd909b))
+* **audio:** Bluetooth sound that does not answer no longer holds up quitting and skipping ([20b08dc](https://github.com/ItayKarp/DuckOS/commit/20b08dcf402b4a876a4e212e279f9c8163ba3afe))
+* **rec:** One artist no longer fills a mix, and mixes of one or two songs are gone ([31ac44c](https://github.com/ItayKarp/DuckOS/commit/31ac44c2daa09b3ead8522cebe99170c786b53b7))
 
 
 ### Faster
 
-* **ui:** A held volume key speeds up much sooner, and a tap is still one step ([f212083](https://github.com/ItayKarp/DuckOS/commit/f21208337654cfe4c67f86534fdc90e914611045))
+* **ui:** A held volume key speeds up much sooner, and a tap is still one step ([698c810](https://github.com/ItayKarp/DuckOS/commit/698c8103344cfddad41631632666ca3981533939))

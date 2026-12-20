@@ -46,7 +46,7 @@ Each is a list of questions with a yes or a no. No commit raises it.
 | `0.2.0+23.edited` | That, with changes to the code not committed |
 | `0.2.0+unknown` | Built without the repository's history |
 
-`dacos version` prints it with the commit it was made from, and so does the first line of every `dacos run` log: `dacos 0.2.0+23 (19da170)`. On the player it stands in Settings, beside "About", without the commit. The count is made by `crates/dacos/build.rs`, from the commit that last changed `.release-please-manifest.json`, which is the last release. It is in no file and on GitHub only in the name of a build made by hand.
+`dacos version` prints it with the commit it was made from, and so does the first line of every `dacos run` log: `dacos 0.2.0+23 (31ac44c)`. On the player it stands in Settings, beside "About", without the commit. The count is made by `crates/dacos/build.rs`, from the commit that last changed `.release-please-manifest.json`, which is the last release. It is in no file and on GitHub only in the name of a build made by hand.
 
 ### A change that asks something of the owner
 

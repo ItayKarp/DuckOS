@@ -30,7 +30,7 @@ The first line of a commit says what kind of change it is, because the version n
 
 Do not change the version by hand in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` or the tracker's header: the release pull request does that.
 
-The release pull request stays open and collects work until the owner merges it themselves: never merge it, and do not offer or suggest a release, however well a test went. The first number is a milestone with a checklist (`docs/versioning.md` §2): never raise it, and write `Release-As:` only when the owner names the number. To tell which build is on the player, read `dacos version`: `0.2.0+23 (19da170)`.
+The release pull request stays open and collects work until the owner merges it themselves: never merge it, and do not offer or suggest a release, however well a test went. The first number is a milestone with a checklist (`docs/versioning.md` §2): never raise it, and write `Release-As:` only when the owner names the number. To tell which build is on the player, read `dacos version`: `0.2.0+23 (31ac44c)`.
 
 ## Personal data
 
