@@ -32,7 +32,7 @@ pub fn from_network(server: &str, resolv_conf: &Path) -> io::Result<u32> {
     Err(last)
 }
 
-fn name_servers(text: &str) -> Vec<IpAddr> {
+pub(crate) fn name_servers(text: &str) -> Vec<IpAddr> {
     text.lines()
         .filter_map(|line| line.strip_prefix("nameserver ")?.split_whitespace().next())
         .filter_map(|address| address.parse().ok())
@@ -65,7 +65,7 @@ fn token() -> u64 {
     hasher.finish()
 }
 
-fn look_up(name: &str, server: SocketAddr) -> io::Result<Ipv4Addr> {
+pub(crate) fn look_up(name: &str, server: SocketAddr) -> io::Result<Ipv4Addr> {
     let id = (token() as u16).to_be_bytes();
     let mut question = vec![id[0], id[1], 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
     for part in name.split('.') {
@@ -76,7 +76,7 @@ fn look_up(name: &str, server: SocketAddr) -> io::Result<Ipv4Addr> {
     let mut answer = [0; 512];
     let length = exchange(server, &question, &mut answer)?;
     first_address(&answer[..length], id)
-        .ok_or_else(|| io::Error::other("the name server does not know the time server"))
+        .ok_or_else(|| io::Error::other("the name server does not know that name"))
 }
 
 /// The first IPv4 address in a name server's answer.

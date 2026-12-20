@@ -7,3 +7,7 @@ publish.workspace = true
 
 [dependencies]
 dacos-ui-model.workspace = true
+libc = "0.2"
+# The exact version: the part that looks names up is not promised to stay.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+ring = "0.17"

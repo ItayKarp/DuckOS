@@ -63,6 +63,8 @@ struct Slot {
     album: AlbumId,
     tint: Tint,
     making: Making,
+    /// Of its cover, once that has been looked at.
+    palette: Option<Palette>,
 }
 
 /// The covers at hand, and where the others come from.
@@ -130,6 +132,7 @@ impl Shelf {
                         album,
                         tint,
                         making: Making::Asked,
+                        palette: None,
                     }
                 }
             });
@@ -143,6 +146,12 @@ impl Shelf {
             Making::Ready(setting) => Some(setting),
             _ => None,
         }
+    }
+
+    /// The colours of `album`'s cover, if it is ready and has one.
+    pub fn palette(&self, album: AlbumId) -> Option<Palette> {
+        let slot = self.settings.iter().find(|slot| slot.album == album)?;
+        slot.palette
     }
 
     /// There are covers to be had, so a setting is worth waiting for.
@@ -160,6 +169,9 @@ impl Shelf {
         let Some(slot) = self.settings.iter_mut().find(can) else {
             return false;
         };
+        if let Making::Come(cover) = &slot.making {
+            slot.palette = Some(palette_of(cover));
+        }
         slot.making = match std::mem::replace(&mut slot.making, Making::NoCover) {
             Making::Come(cover) => Making::Framed(framed(&cover, self.full_radius), cover),
             Making::Framed(image, cover) => Making::Dimmed(image, dimmed(&cover)),
@@ -284,6 +296,102 @@ fn colour_of(cover: &Cover) -> Tint {
     mean.map(|c| (grey + (c - grey) * 7 / 4).clamp(0, 255) as u8)
 }
 
+/// The colours a cover is remembered by, the foremost first.
+pub(crate) type Palette = [Tint; 4];
+
+/// Finds them: much of the cover, strong in colour, and unlike each other.
+fn palette_of(cover: &Cover) -> Palette {
+    // Pixels alike enough to be one colour: 8 steps of red, green and blue.
+    let mut bins = vec![(0i32, [0i32; 3]); 512];
+    for &pixel in &cover.pixels {
+        let rgb = rgb565_to_rgb888(pixel);
+        let at = rgb.iter().fold(0, |at, &c| at * 8 + usize::from(c >> 5));
+        bins[at].0 += 1;
+        for (sum, c) in bins[at].1.iter_mut().zip(rgb) {
+            *sum += i32::from(c);
+        }
+    }
+    // A speck is no colour of the cover; a few bright letters are.
+    let all = cover.pixels.len() as i32;
+    bins.retain(|&(count, sum)| {
+        count > all / 250 || (count > all / 800 && chroma(sum.map(|s| (s / count) as u8)) > 150)
+    });
+    let mut colours: Vec<(f32, Tint)> = bins
+        .iter()
+        .map(|&(count, sum)| {
+            let colour = sum.map(|s| (s / count) as u8);
+            let strong = f32::from(chroma(colour)) / 255.0;
+            ((count as f32).sqrt() * (0.08 + strong), colour)
+        })
+        .collect();
+    // Its white, its black and its greys count only if there is nothing else.
+    if colours.iter().any(|&(_, colour)| is_colour(colour)) {
+        colours.retain(|&(_, colour)| is_colour(colour));
+    }
+    let mut found: Vec<Tint> = Vec::new();
+    while found.len() < 4 {
+        // How far it is from the nearest one that was taken.
+        let apart = |colour: Tint| {
+            let far = |other: &Tint| {
+                let d = |c: usize| (f32::from(colour[c]) - f32::from(other[c])).powi(2);
+                (d(0) + d(1) + d(2)).sqrt()
+            };
+            found.iter().map(far).fold(200.0, f32::min)
+        };
+        let best = colours
+            .iter()
+            .map(|&(score, colour)| (score * apart(colour), apart(colour), colour))
+            .filter(|&(_, apart, _)| apart > 48.0)
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        match best {
+            Some((_, _, colour)) => found.push(colour),
+            None => break,
+        }
+    }
+    palette(&found)
+}
+
+/// How strong a colour is: 0 is a grey.
+fn chroma(colour: Tint) -> u8 {
+    colour.iter().max().unwrap() - colour.iter().min().unwrap()
+}
+
+fn is_colour(colour: Tint) -> bool {
+    chroma(colour) > 40
+}
+
+/// `colours`, made vivid, and a palette even if they are few: the same ones
+/// come again, darker.
+pub(crate) fn palette(colours: &[Tint]) -> Palette {
+    std::array::from_fn(|n| match colours.get(n) {
+        Some(&colour) => vivid(colour),
+        None if colours.is_empty() => [0; 3],
+        None => vivid(colours[n % colours.len()]).map(|c| (u32::from(c) * 5 / 9) as u8),
+    })
+}
+
+/// `colour` as it glows behind white text: stronger, and no lighter than the
+/// text can be read on, nor, if it is a colour at all, lost in the dark.
+fn vivid(colour: Tint) -> Tint {
+    const LIGHTEST: f32 = 0.16;
+    const DARKEST: f32 = 0.07;
+    let is_colour = is_colour(colour);
+    let rgb = colour.map(|c| f32::from(c) / 255.0);
+    let grey = 0.3 * rgb[0] + 0.6 * rgb[1] + 0.1 * rgb[2];
+    let more = if is_colour { 1.5 } else { 1.0 };
+    let [r, g, b] = rgb.map(|c| (grey + (c - grey) * more).clamp(0.0, 1.0));
+    // How light it is to the eye, near enough.
+    let light = 0.21 * r * r + 0.72 * g * g + 0.07 * b * b;
+    let part = if light > LIGHTEST {
+        (LIGHTEST / light).sqrt()
+    } else if light < DARKEST && is_colour {
+        (DARKEST / light.max(0.001)).sqrt().min(2.0)
+    } else {
+        1.0
+    };
+    [r, g, b].map(|c| (c * part * 255.0).min(255.0) as u8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,6 +488,42 @@ mod tests {
         shelf.expect([(3, tint), (2, tint)]);
         assert!(shelf.setting(3).is_some() && shelf.setting(2).is_some());
         assert_eq!(fake.asked.borrow().len(), 3);
+    }
+
+    #[test]
+    fn a_covers_colours_are_found_and_made_fit_for_white_text() {
+        // Mostly white, with a red field, a blue one and a green speck.
+        let mut cover = plain(40, 0xffff);
+        cover.pixels[..400].fill(0xf800);
+        cover.pixels[400..600].fill(0x001f);
+        cover.pixels[600] = 0x07e0;
+        let [first, second, third, again] = palette_of(&cover);
+        let most = |t: Tint| (0..3).max_by_key(|&c| t[c]).unwrap();
+        assert_eq!((most(first), chroma(first) > 90), (0, true), "{first:?}");
+        assert_eq!((most(second), chroma(second) > 90), (2, true), "{second:?}");
+        // Neither the white nor the speck: the same two again, darker.
+        assert!(most(third) == 0 && third[0] < first[0], "{third:?}");
+        assert!(most(again) == 2 && again[2] < second[2], "{again:?}");
+        let grey = palette_of(&plain(40, 0xffff))[0];
+        assert!(chroma(grey) < 8 && grey[0] > 80, "{grey:?}");
+
+        let light = |t: Tint| {
+            let [r, g, b] = t.map(|c| (f32::from(c) / 255.0).powf(2.2));
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for colour in [
+            [255; 3],
+            [255, 0, 0],
+            [0, 255, 0],
+            [250, 220, 40],
+            [90, 160, 255],
+        ] {
+            let contrast = 1.05 / (light(vivid(colour)) + 0.05);
+            assert!(contrast > 4.5, "{colour:?}: {contrast}");
+        }
+        assert_eq!(vivid([12, 10, 9]), [12, 10, 9], "black stays black");
+        assert!(light(vivid([60, 10, 20])) > light([60, 10, 20]));
+        assert_eq!(palette(&[]), [[0; 3]; 4]);
     }
 
     #[test]

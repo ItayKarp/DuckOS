@@ -162,6 +162,10 @@ fn note(timings: &mut Vec<f64>, ms: f64) {
 /// About to go off, the screen is at this part of its brightness.
 const DIM: u8 = 3;
 
+/// The brightness of the song on a screen that is otherwise off: the least
+/// there is. The light is nearly all that such a screen costs.
+const SONG_LIGHT: u8 = 0;
+
 /// A frame this long is seen as a catch, and is told of by itself.
 const SLOW_MS: f64 = 50.0;
 
@@ -542,22 +546,31 @@ pub fn live(
         }
         last = tick_start;
         let on = ui.app().screen_on();
-        if on != lit {
-            lit = on;
-            must_draw |= on;
-            log(if on { "screen on" } else { "screen off" });
-            if let Err(why) = screen.power(on) {
+        // Off but for the song, the panel goes on showing that. It is not
+        // put out while the song is still to be drawn, nor lit before.
+        let song = !on && (ui.shows_song() || (lit && ui.app().staying_song().is_some()));
+        if (on || song) != lit {
+            lit = on || song;
+            must_draw |= lit;
+            log(match (on, song) {
+                (true, _) => "screen on",
+                (_, true) => "the song on a dark screen",
+                _ => "screen off",
+            });
+            if let Err(why) = screen.power(lit) {
                 log(&format!("the screen's power: {why}"));
             }
-            // It comes on again as bright as it was before it was dimmed.
-            if !on && light != brightness {
-                light = brightness;
+            // It comes on again as bright as it was before it was dimmed,
+            // or low for the song. Set now, it is not seen to change.
+            let next = if song { SONG_LIGHT } else { brightness };
+            if !on && light != next {
+                light = next;
                 let _ = screen.brightness(light);
             }
         }
         // While it is off time still passes (the music, the volume), but
         // there is nothing to show a picture on.
-        let changed = (ui.advance(step.max(1)) || must_draw) && on;
+        let changed = (ui.advance(step.max(1)) || must_draw) && lit;
         began = changed && ui.motion_began();
         let rendered = now_ms();
         let spent = cost::so_far().since(before);
@@ -616,7 +629,9 @@ pub fn live(
                 log(&format!("the brightness cannot be kept: {why}"));
             }
         }
-        let due = if !ui.app().screen_on() {
+        let due = if lit && ui.shows_song() {
+            SONG_LIGHT
+        } else if !ui.app().screen_on() {
             // Not up again for the moment before it goes off.
             light
         } else if ui.app().dimmed() {
@@ -1133,7 +1148,7 @@ pub fn run_live_with(
     seconds: u32,
 ) -> Result<Report, String> {
     let mut screen = panel::Panel::open(device)?;
-    run_live_on(ui, &mut screen, device, Some(seconds))
+    run_live_on(ui, &mut screen, device, Some(seconds), &mut || ())
 }
 
 /// The panel, opened. When it is dropped the screen goes back to what it
@@ -1159,8 +1174,13 @@ pub fn run_live_on(
     screen: &mut dyn Screen,
     device: &std::path::Path,
     seconds: Option<u32>,
+    runs_well: &mut dyn FnMut(),
 ) -> Result<Report, String> {
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    /// This long without ending or hanging is well enough for a version
+    /// that is on trial (docs/update-plan.md §5).
+    const WELL: Duration = Duration::from_secs(60);
 
     let mut keys = crate::keys::Keys::open()?;
     println!("buttons: {}", keys.describe());
@@ -1176,6 +1196,7 @@ pub fn run_live_on(
         }
     };
     let clock = Instant::now();
+    let mut said = false;
     live(
         ui,
         screen,
@@ -1188,7 +1209,15 @@ pub fn run_live_on(
                 .duration_since(UNIX_EPOCH)
                 .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
         },
-        std::thread::sleep,
+        |pause| {
+            // Here and not in a thread of its own: that would say it of a
+            // screen that has stopped.
+            if !said && clock.elapsed() >= WELL {
+                said = true;
+                runs_well();
+            }
+            std::thread::sleep(pause);
+        },
         |line| println!("  {line}"),
         &device.display().to_string(),
     )
@@ -1537,6 +1566,91 @@ mod tests {
             "dimmed, off, the old brightness for when it is on again"
         );
         assert_eq!(report.ending, None);
+    }
+
+    #[test]
+    fn the_song_on_a_dark_screen_is_one_picture_a_song() {
+        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER, KEY_PREVIOUSSONG};
+
+        /// Every picture, level and switch, with none left out.
+        #[derive(Default)]
+        struct All(Vec<String>);
+        impl Screen for All {
+            fn present(&mut self, _: &[u16]) -> Result<(Duration, Duration), String> {
+                self.0.push("picture".into());
+                Ok((Duration::ZERO, Duration::ZERO))
+            }
+            fn power(&mut self, on: bool) -> Result<(), String> {
+                self.0.push(if on { "on" } else { "off" }.into());
+                Ok(())
+            }
+            fn brightness(&mut self, level: u8) -> Result<(), String> {
+                self.0.push(format!("light {level}"));
+                Ok(())
+            }
+            fn describe(&self) -> String {
+                "all".into()
+            }
+        }
+
+        let library = demo::library();
+        let app = App::new(catalog(&library, None, NOW, 0), Box::new(FakePlayer::new()))
+            .with_screen_off_after(Some(15), Box::new(|_| ()))
+            .with_song_staying(true, Box::new(|_| ()));
+        let mut ui = Ui::new(app).unwrap();
+        // Any song of the library, then nobody is there.
+        while ui.app().page().list().unwrap().rows[ui.app().page().list().unwrap().focus].title
+            != "Songs"
+        {
+            ui.button(Button::Next, Press::Short);
+        }
+        ui.button(Button::Play, Press::Short);
+        ui.button(Button::Play, Press::Short);
+        for _ in 0..80 {
+            ui.advance(16);
+        }
+        let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
+        // In the dark: the next song, a pause of over a minute, and on.
+        let keys = [
+            press(40_000.0, KEY_PREVIOUSSONG),
+            press(60_000.0, KEY_PLAYPAUSE),
+            press(150_000.0, KEY_PLAYPAUSE),
+            press(160_000.0, KEY_POWER),
+        ]
+        .concat();
+        let mut screen = All::default();
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let mut keys = Script(keys, clock.clone());
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        live(
+            &mut ui,
+            &mut screen,
+            &mut keys,
+            &mut crate::touch::NoTouch,
+            Some(161),
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |_| {},
+            "test",
+        )
+        .unwrap();
+        let dimmed = screen.0.iter().position(|s| s == "light 25").unwrap();
+        let after: Vec<&str> = screen.0[dimmed..].iter().map(String::as_str).collect();
+        let dark = after.iter().position(|&s| s == "light 0").unwrap();
+        assert_eq!(after[dark - 1], "picture", "the song, then the light");
+        let end = after.iter().rposition(|&s| s == "light 75").unwrap();
+        assert_eq!(
+            after[dark..end],
+            [
+                "light 0", // and nothing for 25 seconds
+                "picture", // the next song
+                "picture", // black, paused for a minute
+                "off", "light 75", // as it is to come on again
+                "on", "light 0", "picture", // the music goes on
+                "picture", // Power: the screen it was on
+            ]
+        );
     }
 
     #[test]

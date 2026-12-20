@@ -557,6 +557,7 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 | Off | Power menu / critical battery |
 
 - **The screen goes off by itself** (2026-12-20) after a time chosen in Settings → Display, 30 s unless changed, and is dimmed to a third of its level for the last 5 s. The model counts the time (`App::tick`, `App::touched`); the loop that owns the light follows `dimmed` and `screen_on`.
+- **The song can stay on that dark screen** (2026-12-20, `App::staying_song`, `Ui::sync_dark`; Settings → Display → Always-On Song, off at first). To everything but the panel the screen is off: touch is ignored, the keys are the transport, and they are looked at every 20 ms. One picture is drawn a song, with the cover, title, artist and battery as they are then; the cover is waited for, 3 s at most. Behind them are up to four colours found in the cover (`art::palette_of`: the strong ones, its greys only if it has no others), made stronger but no lighter than white text can be read on, and run into each other (`glass::colours`); on this panel a coloured ground takes no more power than a black one. The panel keeps its picture without being sent it again, so the light, held at its lowest, is nearly the whole cost. Only a screen that went off by itself keeps the song, not one put out with Power; a minute's pause puts it out too.
 - **Where the listener was** (2026-12-20) is one small text file on the card, `.dacos/last`: queue, place in it, position, shuffled order, mode, volume (`last.rs`). A thread of its own writes it to `last.tmp`, has it brought onto the card, and renames it; at the start the first of the two that is whole is read. The playback thread takes it up as `Request::Resume`: paused, nothing opened until Play.
 - **Off and restart** are a page of the model like any other (`Page::Power`), over the blurred screen. What is chosen is only noted (`App::ending`); the loop sees it, ends, and the last thing the program does is to ask `init` with `poweroff` or `reboot` (`power.rs`). `init` ends the other programs and unmounts the card. The screen is left dark, where any other end gives back what was on it.
 
@@ -576,7 +577,7 @@ Stock firmware measured 12.5 h (3.5 mm) and 10 h (4.4 mm) from the 1400 mAh cell
 - **Why the event log is backed up:** it is the one dataset that cannot be regenerated.
 - **Boot (stages 3–4):** U-Boot → stock kernel → BusyBox init → stock module scripts → hook → `dacos` from the card. Fallback to the stock player if DACOS exits within 15 s. Worked out in [start-from-card-plan.md](start-from-card-plan.md).
 - **Boot (stage 5 onward):** U-Boot → stock kernel → `dacos init` → load vendor modules → `audiod` → `shell`.
-- **Updates of DACOS itself** (planned, [update-plan.md](update-plan.md)): the program on the card is replaced over Wi-Fi by a signed one, on trial until it has shown that it works, with the version before kept beside it. No flash.
+- **Updates of DACOS itself** (partly built, [update-plan.md](update-plan.md)): the program on the card is replaced over Wi-Fi by a signed one, on trial until it has shown that it works, with the version before kept beside it. No flash. A thread in `dacos-net` looks, downloads and checks, behind the music; the interface asks it for things and shows its state, as with the two radios.
 - **Updates of the system:** an unsigned `v1.upt` on the card, applied by the stock recovery OS. No A/B slots of our own; the stock recovery pair is the rescue slot. There is no verified boot and DACOS cannot add one without touching the bootloader.
 - **Boot time:** unmeasured. On the sibling R1 with a mainline kernel, userspace is reachable 7–11 s after reset.
 
@@ -653,7 +654,7 @@ DACOS/
 | Logging | `log` + a RAM ring buffer | |
 | **Companion only (macOS)** | `ort` (ONNX Runtime, Core ML provider), `rustfft`/`realfft`, `ebur128`, `ureq`, `rusqlite` | Runs Discogs-EffNet and the DSP features |
 
-Dropped from v0.1: `gpui`, `tokio`, `tract-onnx` on the device, `bluer`, `ntpd-rs`, `ed25519-dalek` (the system's updates are unsigned; DACOS's own are planned to be checked with `ring`), `rusty-chromaprint` on the device.
+Dropped from v0.1: `gpui`, `tokio`, `tract-onnx` on the device, `bluer`, `ntpd-rs`, `ed25519-dalek` (the system's updates are unsigned; DACOS's own are checked with `ring`), `rusty-chromaprint` on the device.
 
 ---
 

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Packs the compiled C parts for the player; see zig-cc-mipsel beside it.
+exec zig ar "$@"

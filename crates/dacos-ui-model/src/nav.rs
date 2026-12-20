@@ -12,6 +12,7 @@ use crate::input::{Command, Context};
 use crate::keyboard::{Key, Keyboard};
 use crate::order::PlayMode;
 use crate::player::{PlayedFrom, Player, PlayerState};
+use crate::updates::{self, News, Stage, Trouble, Updates};
 use crate::wifi::{self, Lock, Wifi};
 
 /// One row of a list.
@@ -35,6 +36,10 @@ pub struct Row {
     pub tone: Tone,
     /// The row is a switch, and how it stands.
     pub switch: Option<Switch>,
+    /// Something new is behind the row: a red mark at its right end.
+    pub badge: bool,
+    /// How far something has got, of 100: a bar along the row.
+    pub progress: Option<u8>,
     action: Action,
 }
 
@@ -60,6 +65,8 @@ pub enum Tone {
     Bad,
     /// Nothing to choose: greyed.
     Muted,
+    /// A line of a text, on a page of nothing else.
+    Text,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,9 +97,26 @@ enum Action {
     NextStep,
     /// The screen goes off by itself after this many seconds, or never.
     ScreenOffAfter(Option<u32>),
+    /// The song stays on the screen that went off by itself, or does not.
+    SongStays,
     End(Ending),
     /// Leaves the page, as going back does.
     Cancel,
+    Update(Update),
+}
+
+/// Something asked about the versions of DACOS from a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Update {
+    Look,
+    Download,
+    Stop,
+    /// Looks by itself if it did not, and the other way round.
+    ByItself,
+    /// Opens what is new in the version offered.
+    Notes,
+    Install,
+    GoBack,
 }
 
 /// Something asked of Wi-Fi from a row.
@@ -157,6 +181,11 @@ enum Live {
     Network(wifi::Network),
     /// When the screen goes off by itself.
     Display,
+    /// Software Update, and from there what is new, in lines that fit, and
+    /// the way back to the version before.
+    Updates,
+    Notes(Vec<String>),
+    Before,
 }
 
 /// How DACOS is to end.
@@ -166,6 +195,15 @@ pub enum Ending {
     Restart,
     /// Started again as the system DACOS stands in front of, once.
     Stock,
+    /// DACOS alone, started again as another version of itself.
+    Change,
+}
+
+/// Something said in passing, over whatever list is showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub title: String,
+    pub text: String,
 }
 
 /// What the time after which the screen goes off can be set to, in seconds.
@@ -195,6 +233,16 @@ struct Timeout {
     keep: Box<dyn Fn(Option<u32>)>,
 }
 
+/// Paused for this long, the song that stayed on the screen goes off it too.
+const SONG_STAYS_S: u32 = 60;
+
+/// The song staying on a screen that went off by itself.
+struct SongStays {
+    on: bool,
+    /// Told what was chosen, to keep it.
+    keep: Box<dyn Fn(bool)>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Target {
     Artists,
@@ -217,6 +265,8 @@ pub struct ListPage {
     pub mix: Option<u8>,
     /// What playing a track from this page is playing from.
     pub from: PlayedFrom,
+    /// Its rows are the lines of a text.
+    pub text: bool,
     live: Option<Live>,
 }
 
@@ -288,6 +338,9 @@ pub struct NowPlaying {
     pub state: PlayerState,
 }
 
+/// Breaks a text into lines.
+type Wrap = Box<dyn Fn(&str) -> Vec<String>>;
+
 pub struct App {
     catalog: Catalog,
     player: Box<dyn Player>,
@@ -304,6 +357,11 @@ pub struct App {
     /// What About in Settings says DACOS is; nothing if it was not told.
     version: String,
     timeout: Option<Timeout>,
+    song_stays: Option<SongStays>,
+    /// The screen went off by itself, not by the Power key.
+    left_alone: bool,
+    /// How long nothing has been playing.
+    paused_ms: u32,
     /// How long nothing has been pressed or touched.
     idle_ms: u32,
     ending: Option<Ending>,
@@ -319,6 +377,17 @@ pub struct App {
     /// And the clock's.
     clock_seen: Option<clock::State>,
     wifi_seen: Option<wifi::State>,
+    /// Newer versions of DACOS, if this one can change itself.
+    updates: Option<Box<dyn Updates>>,
+    updates_seen: Option<updates::State>,
+    /// When it last looked for one by itself, whatever came of it.
+    looked_s: Option<u32>,
+    /// One has been downloaded while another page was showing.
+    fetched: bool,
+    /// The battery is too low to change the version.
+    low_seen: bool,
+    /// Breaks a text into lines as wide as the screen.
+    wrap: Wrap,
     /// Counts the changes of any of them.
     live_version: u32,
     /// While the player is being set up for the first time: what to do once
@@ -344,6 +413,9 @@ impl App {
             brightness: 75,
             version: String::new(),
             timeout: None,
+            song_stays: None,
+            left_alone: false,
+            paused_ms: 0,
             idle_ms: 0,
             ending: None,
             battery: None,
@@ -353,6 +425,12 @@ impl App {
             radio_seen: bluetooth::State::default(),
             clock_seen: None,
             wifi_seen: None,
+            updates: None,
+            updates_seen: None,
+            looked_s: None,
+            fetched: false,
+            low_seen: false,
+            wrap: Box::new(|text| vec![text.to_string()]),
             live_version: 0,
             set_up: None,
         };
@@ -382,6 +460,139 @@ impl App {
         self.wifi = Some(wifi);
         self.follow();
         self
+    }
+
+    /// Gives the app a way to newer versions of DACOS. Without it Settings
+    /// has no Software Update.
+    pub fn with_updates(mut self, updates: Box<dyn Updates>) -> App {
+        self.updates = Some(updates);
+        self.follow();
+        self
+    }
+
+    /// How the versions stand, if they can be changed.
+    pub fn updates(&self) -> Option<&updates::State> {
+        self.updates_seen.as_ref()
+    }
+
+    /// Only whoever draws a text knows how wide it is.
+    pub fn set_wrap(&mut self, wrap: impl Fn(&str) -> Vec<String> + 'static) {
+        self.wrap = Box::new(wrap);
+    }
+
+    /// Looks for a newer version if it is time: once a day, with a network
+    /// and a clock that is right, which a secure connection needs.
+    fn look_for_updates(&mut self) {
+        let on_its_page = self.on_updates();
+        let (Some(updates), Some(clock)) = (&mut self.updates, &self.clock_seen) else {
+            return;
+        };
+        let state = updates.state();
+        if on_its_page && state.news.is_none() && state.untold {
+            // It is there to be read.
+            updates.told();
+            return;
+        }
+        let online = self
+            .wifi_seen
+            .as_ref()
+            .is_some_and(|w| w.connected().is_some());
+        let resting = !matches!(state.stage, Stage::Looking | Stage::Downloading(_));
+        if !(state.by_itself && resting && online && clock.is_set()) || self.set_up.is_some() {
+            return;
+        }
+        // A clock that was put back does not stop it for good.
+        let now = clock.utc;
+        let due = |at: Option<u32>, every| at.is_none_or(|at| now.abs_diff(at) >= every);
+        if due(state.looked, updates::LOOK_EVERY_S) && due(self.looked_s, updates::LOOK_AGAIN_S) {
+            self.looked_s = Some(now);
+            updates.look(false);
+        }
+    }
+
+    fn on_updates(&self) -> bool {
+        let live = self.page().list().and_then(|list| list.live.as_ref());
+        matches!(live, Some(Live::Updates | Live::Notes(_)))
+    }
+
+    /// Something to be said in passing, until
+    /// [`message_shown`](Self::message_shown). Only over a list: never over
+    /// a song's controls, a password or the set-up.
+    pub fn message(&self) -> Option<Message> {
+        let state = self.updates_seen.as_ref()?;
+        let free = matches!(self.page(), Page::List(_)) && self.screen_on && !self.setting_up();
+        if !free {
+            return None;
+        }
+        let version = number(&state.version);
+        let (title, text) = match (&state.news, &state.offer) {
+            (Some(News::Installed), _) => (
+                format!("DACOS is now {version}"),
+                "The update is installed".to_string(),
+            ),
+            (Some(News::WentBack(other)), _) => (
+                format!("Back on DACOS {version}"),
+                format!("{other} didn't work"),
+            ),
+            _ if self.on_updates() => return None,
+            (None, Some(offer)) if state.untold => (
+                "Software Update".to_string(),
+                format!("DACOS {} is available", offer.version),
+            ),
+            (None, Some(offer)) if self.fetched && state.stage == Stage::Ready => (
+                "Software Update".to_string(),
+                format!("DACOS {} is ready", offer.version),
+            ),
+            _ => return None,
+        };
+        Some(Message { title, text })
+    }
+
+    /// The message is on screen, and is not shown again.
+    pub fn message_shown(&mut self) {
+        let Some(updates) = &mut self.updates else {
+            return;
+        };
+        let state = updates.state();
+        if state.news.is_some() || state.untold {
+            updates.told();
+        } else {
+            self.fetched = false;
+        }
+        self.follow();
+    }
+
+    /// Opens Software Update, as touching a message does.
+    pub fn open_updates(&mut self) -> Effect {
+        if self.updates.is_none() || self.on_updates() {
+            return Effect::None;
+        }
+        self.open_live(Live::Updates)
+    }
+
+    fn ask_updates(&mut self, asked: Update) -> Effect {
+        let (Some(updates), Some(state)) = (&mut self.updates, &self.updates_seen) else {
+            return Effect::None;
+        };
+        let mut changes = false;
+        match asked {
+            Update::Look => updates.look(true),
+            Update::Download => updates.download(),
+            Update::Stop => updates.stop(),
+            Update::ByItself => updates.look_by_itself(!state.by_itself),
+            Update::Notes => {
+                let notes = state.offer.iter().flat_map(|offer| &offer.notes);
+                let lines = notes.flat_map(|line| (self.wrap)(line)).collect();
+                return self.open_live(Live::Notes(lines));
+            }
+            Update::Install => changes = updates.install(),
+            Update::GoBack => changes = updates.go_back(),
+        }
+        if changes {
+            self.ending = Some(Ending::Change);
+        }
+        self.follow();
+        Effect::Changed
     }
 
     /// Starts with the first-time set-up, over Home: a network, which can be
@@ -479,6 +690,32 @@ impl App {
         self
     }
 
+    /// Settings offers to leave the song on a screen that goes off by itself,
+    /// and `keep` is told what was chosen. Without this it goes dark.
+    pub fn with_song_staying(mut self, on: bool, keep: Box<dyn Fn(bool)>) -> App {
+        self.song_stays = Some(SongStays { on, keep });
+        self
+    }
+
+    /// Turns the screen off because nobody is there
+    /// ([`screen_is_due_off`](Self::screen_is_due_off)).
+    pub fn leave_alone(&mut self) -> Effect {
+        let effect = self.handle(Command::ToggleScreen);
+        self.left_alone = !self.screen_on;
+        effect
+    }
+
+    /// The song to leave on the screen although it is off. Not after the
+    /// Power key, and not when the music has been paused for a minute.
+    pub fn staying_song(&self) -> Option<TrackId> {
+        let wanted = self.song_stays.as_ref().is_some_and(|s| s.on);
+        let heard = self.paused_ms < SONG_STAYS_S * 1000;
+        if self.screen_on || !self.left_alone || !wanted || !heard {
+            return None;
+        }
+        self.player.state().track
+    }
+
     /// The status bar shows this battery. The player turns itself off before
     /// it is empty, and when it has been paused and left alone for long,
     /// unless the cable is in.
@@ -566,9 +803,22 @@ impl App {
             focus: 0,
             mix: None,
             from: PlayedFrom::Library,
+            text: false,
             live: None,
         }));
         Effect::Pushed
+    }
+
+    /// Makes the rows of the Display page again after `row` was chosen.
+    fn remake_display(&mut self, row: usize) -> Effect {
+        let mut page = self.live_page(Live::Display);
+        page.focus = row;
+        if let Some(list) = self.stack.last_mut().and_then(Page::list_mut) {
+            *list = page;
+        }
+        // Its rows have changed, as when a radio's do.
+        self.live_version = self.live_version.wrapping_add(1);
+        Effect::Changed
     }
 
     /// Tells the app how bright the screen already is.
@@ -677,7 +927,16 @@ impl App {
         if let Some(wifi) = &mut self.wifi {
             wifi.tick(elapsed_ms);
         }
+        if let Some(updates) = &mut self.updates {
+            updates.tick(elapsed_ms);
+        }
+        self.paused_ms = if self.player.state().playing {
+            0
+        } else {
+            self.paused_ms.saturating_add(elapsed_ms)
+        };
         self.tend_battery(elapsed_ms);
+        self.look_for_updates();
         self.follow();
         self.player.state().track != before
     }
@@ -698,6 +957,7 @@ impl App {
             }
             Command::ToggleScreen => {
                 self.screen_on = !self.screen_on;
+                self.left_alone = false;
                 if !self.screen_on && matches!(self.page(), Page::Power(_)) {
                     // It is not to be there still when the screen comes on.
                     return self.back();
@@ -824,20 +1084,21 @@ impl App {
                     timeout.after_s = after_s;
                     (timeout.keep)(after_s);
                 }
-                let mut page = self.live_page(Live::Display);
-                page.focus = row;
-                if let Some(list) = self.stack.last_mut().and_then(Page::list_mut) {
-                    *list = page;
+                self.remake_display(row)
+            }
+            Action::SongStays => {
+                if let Some(stays) = &mut self.song_stays {
+                    stays.on = !stays.on;
+                    (stays.keep)(stays.on);
                 }
-                // Its rows have changed, as when a radio's do.
-                self.live_version = self.live_version.wrapping_add(1);
-                Effect::Changed
+                self.remake_display(row)
             }
             Action::End(ending) => {
                 self.ending = Some(ending);
                 Effect::Changed
             }
             Action::Cancel => self.back(),
+            Action::Update(asked) => self.ask_updates(asked),
             Action::SetClock(part, to) => {
                 self.set_clock(part, to);
                 self.follow();
@@ -1034,22 +1295,48 @@ impl App {
         self.open_live(Live::Clock)
     }
 
+    /// A newer version is there to be had.
+    fn update_waits(&self) -> bool {
+        self.updates_seen.as_ref().is_some_and(|u| u.waiting())
+    }
+
     /// Makes the live pages again if what they show has changed since they
     /// were made: all of them, so that going back shows
     /// what is true.
     fn follow(&mut self) {
         let clock = self.clock.as_ref().map(|clock| clock.state());
         let wifi = self.wifi.as_ref().map(|wifi| wifi.state());
+        let updates = self.updates.as_ref().map(|updates| updates.state());
+        let low = self
+            .charge()
+            .is_some_and(|c| !c.plugged && c.percent < updates::ENOUGH_PERCENT);
         if *self.bluetooth.state() == self.radio_seen
             && clock == self.clock_seen
             && wifi == self.wifi_seen.as_ref()
+            && updates == self.updates_seen.as_ref()
+            && low == self.low_seen
         {
             return;
         }
+        let was_fetching = self
+            .updates_seen
+            .as_ref()
+            .is_some_and(|u| matches!(u.stage, Stage::Downloading(_)));
+        if was_fetching && updates.is_some_and(|u| u.stage == Stage::Ready) {
+            self.fetched = !self.on_updates();
+        }
+        self.updates_seen = updates.cloned();
+        self.low_seen = low;
         self.wifi_seen = wifi.cloned();
         self.radio_seen = self.bluetooth.state().clone();
         self.clock_seen = clock;
         self.live_version = self.live_version.wrapping_add(1);
+        let badge = self.update_waits();
+        if let Page::List(home) = &mut self.stack[0]
+            && let Some(settings) = home.rows.last_mut()
+        {
+            settings.badge = badge;
+        }
         for i in 0..self.stack.len() {
             let Some(list) = self.stack[i].list() else {
                 continue;
@@ -1094,6 +1381,12 @@ impl App {
                     display.chevron = true;
                 }
                 rows.push(display);
+                if self.updates_seen.is_some() {
+                    let mut r = plain("Software Update", Action::OpenLive(Live::Updates));
+                    r.chevron = true;
+                    r.badge = self.update_waits();
+                    rows.push(r);
+                }
                 let mut about = plain("About", Action::None);
                 about.value = self.version.clone();
                 rows.push(about);
@@ -1101,7 +1394,13 @@ impl App {
             }
             Live::Display => {
                 let now = self.timeout.as_ref().and_then(|t| t.after_s);
-                let mut rows = vec![muted("Turn off the screen after")];
+                let mut rows = Vec::new();
+                if let Some(stays) = &self.song_stays {
+                    let mut r = plain("Always-On Song", Action::SongStays);
+                    r.switch = Some(if stays.on { Switch::On } else { Switch::Off });
+                    rows.push(r);
+                }
+                rows.push(muted("Turn off the screen after"));
                 for (after_s, name) in SCREEN_OFF_AFTER {
                     let mut r = plain(name, Action::ScreenOffAfter(after_s));
                     if after_s == now {
@@ -1111,6 +1410,40 @@ impl App {
                     rows.push(r);
                 }
                 (Live::Display, "Display".to_string(), rows)
+            }
+            Live::Updates => {
+                let online = self
+                    .wifi_seen
+                    .as_ref()
+                    .is_some_and(|w| w.connected().is_some());
+                let rows = self.updates_seen.as_ref();
+                let rows = rows.map(|state| update_rows(state, online, self.low_seen));
+                (
+                    Live::Updates,
+                    "Software Update".to_string(),
+                    rows.unwrap_or_default(),
+                )
+            }
+            Live::Notes(lines) => {
+                let rows = lines.iter().map(|line| {
+                    let mut r = plain(line, Action::None);
+                    r.tone = Tone::Text;
+                    r
+                });
+                let rows = rows.collect();
+                (Live::Notes(lines), "What's New".to_string(), rows)
+            }
+            Live::Before => {
+                let before = self.updates_seen.as_ref().and_then(|u| u.before.clone());
+                let mut r = plain("Go Back and Restart", Action::Update(Update::GoBack));
+                r.subtitle = "Your music and settings stay".to_string();
+                r.tone = Tone::Danger;
+                let mut rows = vec![r, plain("Cancel", Action::Cancel)];
+                if before.is_none() {
+                    rows.remove(0);
+                }
+                let title = format!("DACOS {}", before.unwrap_or_default());
+                (Live::Before, title, rows)
             }
             Live::Panel => {
                 let rows = vec![
@@ -1299,6 +1632,7 @@ impl App {
             focus,
             mix: None,
             from: PlayedFrom::Library,
+            text: matches!(live, Live::Notes(_)),
             live: Some(live),
         }
     }
@@ -1359,8 +1693,11 @@ impl App {
         ] {
             rows.push(row(title, "", true, None, None, Action::Open(target)));
         }
+        // The last row: `follow` finds it there.
         let settings = Action::OpenLive(Live::Settings);
-        rows.push(row("Settings", "", true, None, None, settings));
+        let mut settings = row("Settings", "", true, None, None, settings);
+        settings.badge = self.update_waits();
+        rows.push(settings);
         ListPage {
             title: "Today".to_string(),
             large_title: true,
@@ -1368,6 +1705,7 @@ impl App {
             focus: 0,
             mix: None,
             from: PlayedFrom::Library,
+            text: false,
             live: None,
         }
     }
@@ -1485,6 +1823,7 @@ impl App {
                 Target::Album(_) => PlayedFrom::Album,
                 _ => PlayedFrom::Library,
             },
+            text: false,
             live: None,
         }
     }
@@ -1508,6 +1847,8 @@ fn row(
         value: String::new(),
         tone: Tone::Normal,
         switch: None,
+        badge: false,
+        progress: None,
         action,
     }
 }
@@ -1565,6 +1906,100 @@ fn wifi_row(state: &wifi::State) -> Row {
     }
     .to_string();
     r
+}
+
+/// A version without what says which build of it it is.
+fn number(version: &str) -> &str {
+    version.split(['+', ' ']).next().unwrap_or(version)
+}
+
+/// Software Update: the version it is about and how that stands, what can be
+/// done now, and what can be set.
+fn update_rows(state: &updates::State, online: bool, low: bool) -> Vec<Row> {
+    let act = |title: &str, asked: Update| {
+        let mut r = plain(title, Action::Update(asked));
+        r.tone = Tone::Action;
+        r
+    };
+    let version = match &state.offer {
+        Some(offer) => &offer.version,
+        None => number(&state.version),
+    };
+    let mut head = plain(&format!("DACOS {version}"), Action::None);
+    (head.subtitle, head.tone) = match (&state.stage, &state.offer, &state.unfit) {
+        (Stage::Looking, ..) => ("Looking for updates…".to_string(), Tone::Normal),
+        (Stage::Downloading(percent), ..) => (format!("Downloading… {percent}%"), Tone::Normal),
+        (Stage::Ready, ..) => ("Downloaded and checked".to_string(), Tone::Good),
+        (Stage::Failed(trouble), ..) => (trouble_text(trouble), Tone::Bad),
+        (Stage::Rest, Some(offer), _) => {
+            let megabytes = (offer.bytes as f64 / 1e6).round();
+            (format!("New · {megabytes} MB"), Tone::Good)
+        }
+        (Stage::Rest, None, Some(unfit)) => (format!("{unfit} didn't work here"), Tone::Normal),
+        (Stage::Rest, None, None) if state.looked.is_some() => {
+            ("Up to date".to_string(), Tone::Normal)
+        }
+        (Stage::Rest, None, None) => ("The version in use".to_string(), Tone::Normal),
+    };
+    if let Stage::Downloading(percent) = state.stage {
+        head.progress = Some(percent);
+    }
+    let mut rows = vec![head];
+    let busy = matches!(state.stage, Stage::Looking | Stage::Downloading(_));
+    match (&state.stage, &state.offer) {
+        (Stage::Looking, _) => {}
+        (Stage::Downloading(_), _) => rows.push(act("Stop", Update::Stop)),
+        (Stage::Ready, _) if low => {
+            let mut r = muted("Restart and Install");
+            r.subtitle = "Low battery: plug in the cable".to_string();
+            rows.push(r);
+        }
+        (Stage::Ready, _) => {
+            let mut r = act("Restart and Install", Update::Install);
+            r.subtitle = "Takes a few seconds".to_string();
+            rows.push(r);
+        }
+        _ if !online => {
+            let mut r = plain("Connect to Wi-Fi", Action::OpenLive(Live::Wifi));
+            r.tone = Tone::Action;
+            r.chevron = true;
+            rows.push(r);
+        }
+        (Stage::Failed(_), Some(_)) => rows.push(act("Try Again", Update::Download)),
+        (Stage::Rest, Some(_)) => rows.push(act("Download", Update::Download)),
+        (_, None) => rows.push(act("Look Now", Update::Look)),
+    }
+    if state.offer.as_ref().is_some_and(|o| !o.notes.is_empty()) {
+        let mut r = plain("What's New", Action::Update(Update::Notes));
+        r.chevron = true;
+        rows.push(r);
+    }
+    let mut r = plain("Look by Itself", Action::Update(Update::ByItself));
+    r.subtitle = "Once a day, on Wi-Fi".to_string();
+    r.switch = Some(if state.by_itself {
+        Switch::On
+    } else {
+        Switch::Off
+    });
+    rows.push(r);
+    if let Some(before) = state.before.as_ref().filter(|_| !busy) {
+        let mut r = plain(
+            &format!("Go Back to {before}"),
+            Action::OpenLive(Live::Before),
+        );
+        r.chevron = true;
+        rows.push(r);
+    }
+    rows
+}
+
+fn trouble_text(trouble: &Trouble) -> String {
+    match trouble {
+        Trouble::NoAnswer => "No answer".to_string(),
+        Trouble::NotGenuine => "Could not be checked".to_string(),
+        Trouble::NoRoom(megabytes) => format!("{megabytes} MB more needed on the card"),
+        Trouble::Card => "The card cannot be written".to_string(),
+    }
 }
 
 /// How a network stands, as it is said under its name.
@@ -2535,6 +2970,72 @@ mod tests {
         app.tick(u32::MAX);
         assert!(!app.screen_is_due_off() && !app.dimmed());
         assert_eq!(*kept.borrow(), [Some(60), None]);
+    }
+
+    #[test]
+    fn the_song_stays_on_a_screen_that_went_off_by_itself() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app()
+            .with_screen_off_after(Some(15), Box::new(|_| ()))
+            .with_song_staying(false, Box::new(move |on| told.borrow_mut().push(on)));
+        let leave = |app: &mut App| {
+            app.tick(15_000);
+            assert!(app.screen_is_due_off());
+            app.leave_alone();
+            assert!(!app.screen_on());
+        };
+        focus_on(&mut app, "Songs");
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        let first = app.player_state().track;
+        assert!(first.is_some() && app.player_state().playing);
+
+        // Not before it is asked for.
+        leave(&mut app);
+        assert_eq!(app.staying_song(), None);
+        app.handle(Command::ToggleScreen);
+        while app.depth() > 1 {
+            app.back();
+        }
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Display");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Always-On Song");
+        assert_eq!(list(&app).rows[0].switch, Some(Switch::Off));
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(list(&app).rows[0].switch, Some(Switch::On));
+        assert_eq!(list(&app).focus, 0);
+        assert_eq!(*kept.borrow(), [true]);
+        assert_eq!(app.staying_song(), None, "the screen is on");
+
+        // The keys work as with the screen off, and it follows the song.
+        leave(&mut app);
+        assert_eq!(app.staying_song(), app.player_state().track);
+        assert_eq!(app.context(), Context::ScreenOff);
+        app.handle(Command::NextTrack);
+        assert!(!app.screen_on());
+        assert_ne!(app.player_state().track, first);
+        assert_eq!(app.staying_song(), app.player_state().track);
+
+        // Paused for a minute it goes; with the music it is back.
+        app.handle(Command::PlayPause);
+        app.tick(59_999);
+        assert!(app.staying_song().is_some());
+        app.tick(1);
+        assert_eq!(app.staying_song(), None);
+        app.handle(Command::PlayPause);
+        app.tick(20);
+        assert!(app.staying_song().is_some());
+
+        // Power wakes the screen; pressed again it is dark altogether.
+        app.handle(Command::ToggleScreen);
+        assert!(app.screen_on() && app.staying_song().is_none());
+        app.handle(Command::ToggleScreen);
+        assert!(!app.screen_on() && app.staying_song().is_none());
     }
 
     #[test]

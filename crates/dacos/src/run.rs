@@ -875,6 +875,12 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 screen_off_after(&timeout),
                 Box::new(move |after_s| keep_screen_off_after(&timeout, after_s)),
             );
+            // Not unless it was asked for: the light costs battery.
+            let stays = data_folder(options).join("song-stays");
+            app = app.with_song_staying(
+                stays.exists(),
+                Box::new(move |on| keep_song_staying(&stays, on)),
+            );
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.
             let radio = dacos_bt::Config {
@@ -914,6 +920,22 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                     Ok(wifi) => app = app.with_wifi(Box::new(wifi)),
                     Err(why) => println!("wifi     not available: {why}"),
                 }
+                // Another version is put in by what started this one, which
+                // only `start.sh` does.
+                if options.alone {
+                    let updates = dacos_net::updater::Config {
+                        folder: data_folder(options),
+                        version: env!("DACOS_VERSION").to_string(),
+                        address: dacos_net::update::ADDRESS.to_string(),
+                        keys: dacos_net::update::KEYS.to_vec(),
+                        resolv_conf: dacos_net::time::RESOLV_CONF.into(),
+                        begin: behind_the_music,
+                    };
+                    match dacos_net::updater::Updater::start(updates) {
+                        Ok(updates) => app = app.with_updates(Box::new(updates)),
+                        Err(why) => println!("updates  not available: {why}"),
+                    }
+                }
             }
             // The first time on this card, the player is set up. Remove the
             // file and it is again.
@@ -949,7 +971,14 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
         Ok(Err(why)) => println!("boot     {why}"),
         Err(_) => println!("boot     the film stopped early"),
     }
-    crate::fbdemo::run_live_on(&mut ui, &mut screen, &options.device, options.seconds)
+    let (alone, data) = (options.alone, data_folder(options));
+    let mut runs_well = || {
+        if alone && let Err(why) = dacos_net::update::works(&data) {
+            println!("  that this version works cannot be kept: {why}");
+        }
+    };
+    let (device, seconds) = (&options.device, options.seconds);
+    crate::fbdemo::run_live_on(&mut ui, &mut screen, device, seconds, &mut runs_well)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -984,6 +1013,19 @@ fn keep_screen_off_after(file: &Path, after_s: Option<u32>) {
     let text = after_s.map_or("never".to_string(), |s| s.to_string());
     if let Err(why) = std::fs::write(file, text) {
         println!("  the time until the screen goes off is not kept: {why}");
+    }
+}
+
+/// The song stays on a dark screen if there is this file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_song_staying(file: &Path, on: bool) {
+    let kept = if on {
+        std::fs::write(file, "")
+    } else {
+        std::fs::remove_file(file)
+    };
+    if let Err(why) = kept {
+        println!("  whether the song stays on the screen is not kept: {why}");
     }
 }
 
@@ -1171,6 +1213,17 @@ mod tests {
             assert_eq!(screen_off_after(&file), Some(30), "{spoilt:?}");
         }
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn that_the_song_stays_is_kept() {
+        let name = format!("dacos-song-stays-{}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&file);
+        for on in [true, false, true, false] {
+            keep_song_staying(&file, on);
+            assert_eq!(file.exists(), on);
+        }
     }
 
     #[test]

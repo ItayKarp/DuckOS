@@ -88,7 +88,7 @@ DACOS ran for 38 minutes with the stock player ended, until the owner chose Powe
 | Memory | 27 to 30 MB free all along, not going down |
 | Screen | Off and on seven times; the remembered song and place were written at the end |
 | **Charging** | **Not seen.** With the cable in, the battery said "Discharging" in every one of 76 readings, and went from 92 to 91%. Under the stock player, minutes later, it said "Charging" at 92%. Why is not known: the stock player writes the charging limits in `/sys/class/power_supply/usb/` when a cable goes in, and the power chip may also simply not begin again this close to full. |
-| Found by the owner | The panel opened after every waking of the screen, and short swipes to the right pressed songs. Both are put right on the Mac, not yet tried. |
+| Found by the owner | The panel opened after every waking of the screen, and short swipes to the right pressed songs. Both were put right the same day (§6.2). |
 
 ### 6.2 The second (2026-12-20, 12 minutes)
 
@@ -97,7 +97,7 @@ The same program with the two faults above put right, and the power chip's readi
 - **It charged all the time the cable was in**, from 94 to 97%, also after the cable had been out for a minute and a half. The charging limits were the same before and after the stock player was ended, so it is not the stock player that makes it charge. What was different in the first run is **not known**: the player had then been on for 21 hours, and whether it was charging before DACOS started was not looked at. DACOS now logs each change of it.
 - **The song came back.** Turned off 298 s into a song of 426 s in the first run, it went on from there: the log has it played for another 127 s, to its end.
 - The lines of §3 that mount the card were tried on the player by hand, with the card let go of by the stock player: it is mounted as the system does it, with names in Hebrew right.
-- No false touch, no crash, and Power Off turned it off.
+- The panel stayed away after the screen had been off (the owner: "it worked it was good"), no crash, and Power Off turned it off.
 
 ## 7. Open questions, for step B
 

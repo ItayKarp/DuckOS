@@ -24,6 +24,8 @@ mod power;
 mod run;
 mod selftest;
 mod touch;
+#[cfg(target_os = "linux")]
+mod update;
 
 use std::process::ExitCode;
 
@@ -204,6 +206,24 @@ fn main() -> ExitCode {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        Some("update") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            let done = match args.as_slice() {
+                ["look"] => update::look(None),
+                ["get", "--data", folder] => update::look(Some(folder.as_ref())),
+                ["try", address] => update::try_out(address),
+                _ => Err(update::USAGE.to_string()),
+            };
+            match done {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(why) => {
+                    eprintln!("dacos update: {why}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("covers") => {
             let args = std::env::args().skip(2).collect::<Vec<_>>();
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -289,7 +309,7 @@ fn main() -> ExitCode {
                         return ExitCode::SUCCESS;
                     };
                     match power::end(ending, &run::data_folder(&options)) {
-                        Ok(()) => ExitCode::from(power::GOING_DOWN),
+                        Ok(code) => ExitCode::from(code),
                         Err(why) => {
                             eprintln!("dacos run: {why}");
                             ExitCode::FAILURE
@@ -416,6 +436,10 @@ fn main() -> ExitCode {
             eprintln!(
                 "  {:<10}the player's Bluetooth (BlueZ): status; scan [--seconds <n>]; connect <address> [--seconds <n>]. The radio is left as found",
                 "bt"
+            );
+            eprintln!(
+                "  {:<10}newer versions: look; get --data <folder>; try <https address>, to time a secure download",
+                "update"
             );
             eprintln!(
                 "  {:<10}draw Hebrew, Latin and Cyrillic titles off-screen and print a checksum",

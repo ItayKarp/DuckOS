@@ -128,6 +128,34 @@ pub(crate) fn glow(tint: [u8; 3], art: (i32, i32, i32)) -> Vec<u16> {
     out
 }
 
+/// Colours that run into each other over the whole screen, each from its own
+/// corner. Under the two lines of text (`SongScreen` in app.slint) they are a
+/// little darker.
+pub(crate) fn colours(palette: &[[u8; 3]; 4]) -> Vec<u16> {
+    // Where each is at its purest: none at the same height or side as the
+    // next, so that it does not look like a pattern.
+    const FROM: [(f32, f32); 4] = [(40.0, 50.0), (225.0, 275.0), (215.0, 20.0), (10.0, 240.0)];
+    let mut field = vec![[0; 3]; FIELD_W * FIELD_H];
+    for (at, point) in field.iter_mut().enumerate() {
+        let x = (at % FIELD_W * CELL + CELL / 2) as f32;
+        let y = (at / FIELD_W * CELL + CELL / 2) as f32;
+        let parts = FROM.map(|(left, top)| {
+            let away = (x - left).powi(2) + (y - top).powi(2);
+            1.0 / (away + 2_500.0).powi(2)
+        });
+        let all: f32 = parts.iter().sum();
+        let text = ((y - 165.0) / 40.0).clamp(0.0, 1.0);
+        let level = (1.0 - 0.2 * text) * 16.0 / all;
+        for (c, point) in point.iter_mut().enumerate() {
+            let sum: f32 = (0..4).map(|n| parts[n] * f32::from(palette[n][c])).sum();
+            *point = ((sum * level) as i32).min(FULL);
+        }
+    }
+    let mut out = vec![0; WIDTH * HEIGHT];
+    enlarge(&field, &[], &mut out);
+    out
+}
+
 /// Lays `cards` on a finished picture, whatever it was made from.
 pub(crate) fn lay(cards: &[Card], picture: &mut [u16]) {
     for card in cards {

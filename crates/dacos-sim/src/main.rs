@@ -40,7 +40,8 @@ use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
 use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
 use dacos_ui_model::{
-    App, Button, Catalog, FakeBluetooth, FakeClock, FakePlayer, FakeWifi, PressDetector,
+    App, Button, Catalog, FakeBluetooth, FakeClock, FakePlayer, FakeUpdates, FakeWifi,
+    PressDetector,
 };
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
@@ -333,7 +334,9 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .with_brightness(100)
         .with_version(env!("CARGO_PKG_VERSION"))
         .with_screen_off_after(Some(30), Box::new(|_| ()))
+        .with_song_staying(true, Box::new(|_| ()))
         .with_wifi(Box::new(FakeWifi::new()))
+        .with_updates(Box::new(FakeUpdates::new()))
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
     if let Some(covers) = covers {
@@ -465,8 +468,12 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
         if dirty || warm_up > 0 {
             warm_up = warm_up.saturating_sub(1);
-            let dim = if ui.app().dimmed() { 3 } else { 1 };
-            to_window(&mut pixels, ui.frame(), ui.app().brightness() / dim);
+            let brightness = match ui.app() {
+                _ if ui.shows_song() => 0,
+                app if app.dimmed() => app.brightness() / 3,
+                app => app.brightness(),
+            };
+            to_window(&mut pixels, ui.frame(), brightness);
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             dirty = false;
         } else {

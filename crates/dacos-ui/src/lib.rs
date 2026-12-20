@@ -65,6 +65,12 @@ pub const PULL_BAND: f32 = 32.0;
 
 const ROW_HEIGHT: f32 = 44.0;
 const ROW_HEIGHT_TWO_LINE: f32 = 54.0;
+/// A line of a text.
+const ROW_HEIGHT_TEXT: f32 = 22.0;
+
+/// How long a message stays, and how far up it is pushed to go sooner.
+pub const BANNER_MS: u64 = 6_000;
+const BANNER_PUSH: f32 = 8.0;
 
 /// How many rows of a list the renderer holds at a time. A list of any
 /// length costs the same to draw; the window follows the scroll position.
@@ -331,6 +337,18 @@ pub const MODE_NAME_MS: u64 = 1_500;
 pub const SCROLL_REST_MS: u64 = 2_500;
 pub const SCROLL_PIXEL_MS: u64 = 50;
 
+/// What a screen that is off has on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dark {
+    Black,
+    /// The song that plays, left there by a screen that went off by itself.
+    Song(TrackId),
+}
+
+/// The song on a dark screen is drawn once, so its cover is waited for, but
+/// no longer than this.
+const SONG_COVER_WAIT_MS: u64 = 3_000;
+
 struct Transition {
     motion: Motion,
     /// The frame that was on screen when the transition began.
@@ -438,6 +456,14 @@ pub struct Ui {
     swallow_touch: bool,
     /// The first-time set-up was on screen at the last change of screens.
     setting_up: bool,
+    /// Until when a message is showing.
+    banner_until: Option<u64>,
+    /// Where on it a finger went down.
+    on_banner: Option<f32>,
+    /// What was drawn for a screen that is off; nothing while it is on.
+    dark: Option<Dark>,
+    /// The song to be drawn next there, and until when its cover may come.
+    song_wait: Option<(TrackId, u64)>,
 }
 
 #[derive(Default)]
@@ -460,6 +486,7 @@ struct Metrics {
     nav_text_w: f32,
     /// The width of a switch in a list row.
     switch_w: f32,
+    badge_w: f32,
     /// Between a row's title and the value or switch at its right end.
     trail_gap: f32,
     /// The width of Now Playing's progress bar.
@@ -498,6 +525,7 @@ struct Metrics {
 // says for the element, and must: a text is measured as it will be drawn.
 const ROW_TITLE: fit::Style = fit::Style::new(17.0, 400);
 const ROW_TITLE_PLAYING: fit::Style = fit::Style::new(17.0, 600);
+const ROW_TEXT: fit::Style = fit::Style::new(15.0, 400);
 const ROW_SUBTITLE: fit::Style = fit::Style::new(13.0, 400);
 const LARGE_TITLE: fit::Style = fit::Style {
     size: 28.0,
@@ -621,6 +649,7 @@ impl Ui {
             page_text_w: theme.get_page_text_w(),
             nav_text_w: theme.get_nav_text_w(),
             switch_w: theme.get_switch_w(),
+            badge_w: theme.get_badge_w(),
             trail_gap: theme.get_trail_gap(),
             now_bar_w: theme.get_now_bar_w(),
             card_x: theme.get_card_x(),
@@ -705,8 +734,15 @@ impl Ui {
             shown_bluetooth: None,
             gesture: gesture::Recognizer::default(),
             swallow_touch: false,
+            dark: None,
+            song_wait: None,
             setting_up: false,
+            banner_until: None,
+            on_banner: None,
         };
+        let (ruler, width) = (ui.view.clone_strong(), ui.metrics.page_text_w);
+        ui.app
+            .set_wrap(move |text| fit::wrap(text, width, |line| measure(&ruler, line, ROW_TEXT)));
         // Started with the set-up, which lies over Home.
         if ui.app.setting_up() {
             ui.setting_up = true;
@@ -773,6 +809,9 @@ impl Ui {
     pub fn doing(&self) -> &'static str {
         if self.began {
             return "the first of a motion";
+        }
+        if self.shows_song() {
+            return "the song alone";
         }
         if self.pull.is_some() {
             return "the panel moving";
@@ -927,6 +966,7 @@ impl Ui {
     /// which way it goes from there (`pull.rs`).
     pub fn touch(&mut self, kind: Touch, x: f32, y: f32) {
         if !self.app.screen_on() {
+            self.on_banner = None;
             self.forget_touch();
             return;
         }
@@ -935,6 +975,9 @@ impl Ui {
             self.touch(Touch::Move, x, y);
         }
         self.app.touched();
+        if self.touch_banner(kind, x, y) {
+            return;
+        }
         let position = LogicalPosition::new(x, y);
         match kind {
             Touch::Down => {
@@ -1080,6 +1123,78 @@ impl Ui {
             };
             self.apply(effect);
         }
+    }
+
+    /// A finger on a message: lifted from it, it opens what the message is
+    /// about; going up, it takes it away. Returns true if it is the
+    /// message's.
+    fn touch_banner(&mut self, kind: Touch, x: f32, y: f32) -> bool {
+        if kind == Touch::Down {
+            let theme = self.view.global::<Theme>();
+            let (left, top) = (theme.get_card_x(), theme.get_banner_y());
+            let across = left..WIDTH as f32 - left;
+            let on = across.contains(&x) && (top..top + theme.get_banner_h()).contains(&y);
+            self.on_banner = (on && self.banner_until.is_some()).then_some(y);
+        }
+        let Some(began) = self.on_banner else {
+            return false;
+        };
+        match kind {
+            Touch::Down => {
+                if std::mem::take(&mut self.show_focus) {
+                    self.rows_view().set_focus(-1);
+                }
+            }
+            Touch::Move => {
+                if began - y >= BANNER_PUSH {
+                    self.hide_banner(true);
+                }
+            }
+            Touch::Up => {
+                self.on_banner = None;
+                if self.banner_until.is_some() {
+                    self.hide_banner(false);
+                    let effect = self.app.open_updates();
+                    self.apply(effect);
+                }
+            }
+        }
+        true
+    }
+
+    fn hide_banner(&mut self, slides: bool) {
+        if self.banner_until.take().is_some() {
+            self.view.set_banner_moves(slides);
+            self.view.set_banner_shown(false);
+        }
+    }
+
+    /// Shows what the app has to say, when nothing else is going on, and
+    /// takes it away again. It stays under a finger.
+    fn sync_banner(&mut self) {
+        let now = self.clock_ms.get();
+        if let Some(until) = self.banner_until {
+            let listing = matches!(self.app.page(), Page::List(_)) && self.app.screen_on();
+            if !listing {
+                self.hide_banner(false);
+            } else if now >= until && self.on_banner.is_none() {
+                self.hide_banner(true);
+            }
+            return;
+        }
+        let still = self.transition.is_none() && self.pull.is_none() && !self.begins;
+        if !still || self.gesture.start().is_some() {
+            return;
+        }
+        let Some(message) = self.app.message() else {
+            return;
+        };
+        self.app.message_shown();
+        self.view.set_banner_title(message.title.into());
+        self.view.set_banner_text(message.text.into());
+        self.view.set_banner_moves(true);
+        self.view.set_banner_shown(true);
+        self.banner_until = Some(now + BANNER_MS);
     }
 
     /// The bar at a place on the panel, if there is one: each takes half of
@@ -1425,7 +1540,8 @@ impl Ui {
             // A finger that rests is there too.
             self.app.touched();
         } else if self.app.screen_is_due_off() {
-            self.command(Command::ToggleScreen);
+            let effect = self.app.leave_alone();
+            self.apply(effect);
         }
         if self.shelf.get_mut().collect() {
             self.sync_window(true);
@@ -1434,6 +1550,7 @@ impl Ui {
         self.sync_scroll();
         self.sync_volume();
         self.sync_battery();
+        self.sync_banner();
         self.sync_live();
         self.sync_typing();
         self.sync_pressing();
@@ -1444,6 +1561,7 @@ impl Ui {
         }
         self.began = std::mem::take(&mut self.begins);
 
+        let wanted = self.sync_dark();
         slint::platform::update_timers_and_animations();
         // A flick may have scrolled the list since the last frame.
         self.sync_window(false);
@@ -1453,6 +1571,7 @@ impl Ui {
         let unseen = std::mem::take(&mut self.panel_undrawn)
             && self.pull.as_ref().is_some_and(|pull| pull.shown() < 0.3);
         let drew = !unseen
+            && wanted
             && self.window.draw_if_needed(|renderer| {
                 renderer.render(scene.as_mut_slice(), WIDTH);
             });
@@ -1528,6 +1647,78 @@ impl Ui {
             self.shelf.get_mut().step();
         }
         changed
+    }
+
+    /// The frame is the song alone, on a screen that is otherwise off.
+    pub fn shows_song(&self) -> bool {
+        matches!(self.dark, Some(Dark::Song(_)))
+    }
+
+    /// Whether the screen is to be drawn at all now. One that is off is drawn
+    /// once: black, or with the song on it, and then not before the next
+    /// song, whatever goes on underneath. That is what makes it cost nothing.
+    fn sync_dark(&mut self) -> bool {
+        if self.app.screen_on() {
+            if self.dark.take().is_some() || self.view.get_song_stays() {
+                self.view.set_song_stays(false);
+                self.view.set_song_cover(slint::Image::default());
+                self.view.set_song_ground(slint::Image::default());
+            }
+            self.song_wait = None;
+            return true;
+        }
+        let wanted = self.app.staying_song().map_or(Dark::Black, Dark::Song);
+        if self.dark == Some(wanted) {
+            return false;
+        }
+        if let Dark::Song(track) = wanted
+            && !self.lay_song(track)
+        {
+            return false;
+        }
+        self.view.set_song_stays(wanted != Dark::Black);
+        self.dark = Some(wanted);
+        self.song_wait = None;
+        true
+    }
+
+    /// Gives the dark screen its song. False if that has to wait for the
+    /// cover.
+    fn lay_song(&mut self, track: TrackId) -> bool {
+        let Some(np) = self.app.now_playing() else {
+            return false;
+        };
+        if np.state.track != Some(track) {
+            return false;
+        }
+        let now = self.clock_ms.get();
+        let until = match self.song_wait {
+            Some((of, until)) if of == track => until,
+            _ => now + SONG_COVER_WAIT_MS,
+        };
+        self.song_wait = Some((track, until));
+        let shelf = self.shelf.get_mut();
+        let setting = shelf.setting(np.album_id);
+        if setting.is_none() && shelf.has_source() && now < until {
+            return false;
+        }
+        let cover = setting.and_then(|s| s.cover.clone());
+        let palette = match cover.is_some() {
+            true => shelf.palette(np.album_id),
+            false => None,
+        };
+        let palette = palette.unwrap_or_else(|| art::palette(&[np.tint]));
+        let ground = glass::picture(&glass::colours(&palette));
+        let width = self.metrics.page_text_w;
+        self.view
+            .set_song_title(self.fit(&np.title, NOW_TITLE, width));
+        self.view
+            .set_song_artist(self.fit(&np.artist, NOW_BYLINE, width));
+        self.view.set_song_tint(color(np.tint));
+        self.view.set_song_ground(ground);
+        self.view.set_song_has_cover(cover.is_some());
+        self.view.set_song_cover(cover.unwrap_or_default());
+        true
     }
 
     /// Moves the panel on and writes its frame, if it is on its way or in
@@ -1677,6 +1868,8 @@ impl Ui {
             }
             Effect::Pushed | Effect::Popped => {
                 let from = self.frame().to_vec();
+                // It goes with the screen it was on.
+                self.hide_banner(false);
                 let left_at = -self.rows_view().viewport_y();
                 // Now Playing is a sheet: it comes up over the list and goes
                 // back down, however it was opened or closed. Every other
@@ -1828,6 +2021,8 @@ impl Ui {
             let mut value = slint::SharedString::default();
             let trail = if row.switch.is_some() {
                 metrics.switch_w + gap
+            } else if row.badge {
+                metrics.badge_w + gap
             } else if row.value.is_empty() {
                 0.0
             } else {
@@ -1839,7 +2034,9 @@ impl Ui {
             let width = full - trail;
             // The playing row is drawn heavier, so wider, unless it has the
             // focus bar; measured heavy either way, it fits both.
-            let title_style = if playing {
+            let title_style = if row.tone == Tone::Text {
+                ROW_TEXT
+            } else if playing {
                 ROW_TITLE_PLAYING
             } else {
                 ROW_TITLE
@@ -1865,7 +2062,10 @@ impl Ui {
                     Tone::Good => 3,
                     Tone::Bad => 4,
                     Tone::Muted => 5,
+                    Tone::Text => 6,
                 },
+                badge: row.badge,
+                progress: row.progress.map_or(-1, i32::from),
                 toggle: toggle_code(row.switch),
                 trail,
             }
@@ -1934,7 +2134,9 @@ impl Ui {
         // The rows, which a list screen and the panel have alike.
         if let Some(list) = self.app.page().list() {
             let two_line = list.rows.iter().any(|r| !r.subtitle.is_empty());
-            self.rows_view().set_row_height(if two_line {
+            self.rows_view().set_row_height(if list.text {
+                ROW_HEIGHT_TEXT
+            } else if two_line {
                 ROW_HEIGHT_TWO_LINE
             } else {
                 ROW_HEIGHT
@@ -2238,7 +2440,11 @@ impl Ui {
         // A page made of the radio's state has new rows: perhaps more or
         // fewer, perhaps of another height. The list stays where it was
         // scrolled to, as far as it still reaches.
-        if self.app.page().list().is_some_and(|list| list.is_live()) {
+        let home = self.app.depth() == 1;
+        if home {
+            // Only the mark on Settings can have changed.
+            self.sync_window(true);
+        } else if self.app.page().list().is_some_and(|list| list.is_live()) {
             self.sync_page(true);
             if let Some((_, max_scroll)) = self.list_extent() {
                 let scroll = -self.rows_view().viewport_y();
@@ -2315,7 +2521,10 @@ impl Ui {
         let top = list.focus as f32 * row_height;
         let bottom = top + row_height;
         let mut scroll = -self.rows_view().viewport_y();
-        if top < scroll {
+        if list.text {
+            // Nothing is chosen there: the buttons move the text.
+            scroll = top;
+        } else if top < scroll {
             scroll = top;
         } else if bottom > scroll + visible {
             scroll = bottom - visible;

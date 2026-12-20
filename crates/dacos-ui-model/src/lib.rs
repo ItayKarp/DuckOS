@@ -14,6 +14,8 @@
 //!   [`bluetooth::FakeBluetooth`] that finds invented ones.
 //! * [`clock`]: the time, the time zones, and a [`clock::FakeClock`].
 //! * [`wifi`]: the networks in reach, and a [`wifi::FakeWifi`].
+//! * [`updates`]: newer versions of DACOS, and an
+//!   [`updates::FakeUpdates`].
 //! * [`keyboard`]: the keys on the screen a password is typed with.
 //! * [`covers`]: album covers, asked for and collected when ready.
 //! * [`nav`]: the drill-down stack. [`nav::App`] takes commands and says which
@@ -29,6 +31,7 @@ pub mod keyboard;
 pub mod nav;
 pub mod order;
 pub mod player;
+pub mod updates;
 pub mod wifi;
 
 pub use bluetooth::{Bluetooth, FakeBluetooth, NoBluetooth};
@@ -37,7 +40,8 @@ pub use clock::{Clock, FakeClock};
 pub use covers::{Cover, Covers};
 pub use input::{Button, Command, Context, Press, PressDetector};
 pub use keyboard::{Key, Keyboard, Layer};
-pub use nav::{App, Effect, Ending, ListPage, Page, Row, SCREEN_OFF_AFTER, Switch, Tone};
+pub use nav::{App, Effect, Ending, ListPage, Message, Page, Row, SCREEN_OFF_AFTER, Switch, Tone};
 pub use order::{Order, PlayMode};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};
+pub use updates::{FakeUpdates, Updates};
 pub use wifi::{FakeWifi, Wifi};

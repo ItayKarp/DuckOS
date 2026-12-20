@@ -28,8 +28,13 @@ export struct RowData {
     // Said small at the right end ("Headphones"); empty for most rows.
     value: string,
     // 0 plain, 1 something to do, 2 something that cannot be undone,
-    // 3 the second line is good news, 4 it is bad news, 5 nothing to choose.
+    // 3 the second line is good news, 4 it is bad news, 5 nothing to choose,
+    // 6 a line of a text.
     tone: int,
+    // A red mark at the right end: something new is behind the row.
+    badge: bool,
+    // A bar along the bottom, of 100; below 0 there is none.
+    progress: int,
     // 0 not a switch, 1 off, 2 on.
     toggle: int,
     // How much of the row's right end the value or the switch takes, so
@@ -162,6 +167,10 @@ export global Theme {
     out property <length> grab-h: 24px;
     // A switch in a list row.
     out property <length> switch-w: 40px;
+    out property <length> badge-w: 20px;
+    // A message: a card that comes down from the top over a list.
+    out property <length> banner-y: self.status-h + 4px;
+    out property <length> banner-h: 54px;
     // Between a row's title and the value or switch at its right end.
     out property <length> trail-gap: 8px;
     pure public function row-text-x(has-art: bool) -> length {
@@ -622,7 +631,7 @@ component ListRow inherits Rectangle {
 
     // The focus bar, and the feedback to a finger: drawn on touch-down, not
     // on release.
-    if root.focused || touch.pressed: Rectangle {
+    if (root.focused || touch.pressed) && data.tone != 6: Rectangle {
         x: 4px;
         y: 1px;
         width: parent.width - 8px;
@@ -651,9 +660,9 @@ component ListRow inherits Rectangle {
         vertical-alignment: center;
         text: data.title;
         horizontal-alignment: data.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: 17px;
+        font-size: data.tone == 6 ? 15px : 17px;
         font-weight: data.playing && !root.focused ? 600 : 400;
-        color: root.ink;
+        color: data.tone == 6 ? Theme.label : root.ink;
         overflow: elide;
     }
 
@@ -706,13 +715,43 @@ component ListRow inherits Rectangle {
         }
     }
 
+    if data.badge: Rectangle {
+        x: root.right-end - self.width;
+        y: (parent.height - self.height) / 2;
+        width: Theme.badge-w;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Theme.danger;
+        Text {
+            text: "1";
+            font-size: 13px;
+            font-weight: 600;
+            color: #ffffff;
+        }
+    }
+
+    if data.progress >= 0: Rectangle {
+        x: root.text-x;
+        y: parent.height - 6px;
+        width: parent.width - root.text-x - Theme.margin;
+        height: 3px;
+        border-radius: 1.5px;
+        background: root.focused ? Theme.on-accent.with-alpha(0.3) : #48484a;
+        Rectangle {
+            x: 0px;
+            width: max(parent.height, parent.width * data.progress / 100);
+            border-radius: parent.border-radius;
+            background: root.focused ? Theme.on-accent : Theme.accent;
+        }
+    }
+
     // Inset separator, starting at the text edge.
     Rectangle {
         x: root.text-x;
         y: parent.height - 1px;
         width: parent.width - root.text-x;
         height: 1px;
-        background: root.focused || touch.pressed ? transparent : Theme.separator;
+        background: root.focused || touch.pressed || data.tone == 6 || data.progress >= 0 ? transparent : Theme.separator;
     }
 
     touch := TouchArea {
@@ -1647,6 +1686,63 @@ component KeyboardScreen inherits Rectangle {
 
 // One of the power menu's buttons. Its glass is in the picture, like the
 // panel's.
+// Down into a tray: something to be fetched.
+component UpdateIcon inherits Path {
+    width: 20px;
+    height: 20px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    stroke: #ffffff;
+    stroke-width: 2px;
+    commands: "M 10 3 L 10 12.5 M 6 8.5 L 10 12.5 L 14 8.5 M 3.5 16.5 L 16.5 16.5";
+}
+
+// Something said in passing. The finger on it is followed in Rust.
+component Banner inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+
+    border-radius: Theme.card-radius;
+    border-width: 1px;
+    border-color: #ffffff1f;
+    background: @linear-gradient(180deg, #3a3a3d 0%, #2a2a2c 100%);
+
+    Rectangle {
+        x: 9px;
+        y: 9px;
+        width: 36px;
+        height: 36px;
+        border-radius: 9px;
+        background: @linear-gradient(180deg, Theme.accent 0%, Theme.accent.darker(0.35) 100%);
+        UpdateIcon { }
+    }
+
+    Text {
+        x: 55px;
+        y: 9px;
+        width: parent.width - self.x - Theme.margin;
+        height: 18px;
+        vertical-alignment: center;
+        text: root.title;
+        font-size: 14px;
+        font-weight: 600;
+        color: Theme.label;
+        overflow: elide;
+    }
+
+    Text {
+        x: 55px;
+        y: 27px;
+        width: parent.width - self.x - Theme.margin;
+        height: 17px;
+        vertical-alignment: center;
+        text: root.text;
+        font-size: 13px;
+        color: Theme.label-2;
+        overflow: elide;
+    }
+}
+
 component PowerButton inherits Rectangle {
     in property <color> fill: transparent;
     in property <bool> focused;
@@ -1788,6 +1884,75 @@ component PowerScreen inherits Rectangle {
     }
 }
 
+// All that is left on a screen nobody is looking after: which song it is, and
+// the battery. Nothing on it moves. It is drawn once a song (`sync_dark` in
+// lib.rs), however the rest changes meanwhile.
+component SongScreen inherits Rectangle {
+    in property <string> title;
+    in property <string> artist;
+    in property <color> tint;
+    in property <bool> has-cover;
+    in property <image> cover;
+    in property <int> battery;
+    in property <bool> plugged;
+    // The cover's colours, running into each other (`colours` in glass.rs).
+    in property <image> ground;
+
+    Image {
+        x: 0px;
+        y: 0px;
+        width: 240px;
+        height: 320px;
+        source: root.ground;
+    }
+
+    StatusBar {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        battery: root.battery;
+        plugged: root.plugged;
+    }
+
+    Cover {
+        x: Theme.now-art-x;
+        y: 62px;
+        width: Theme.now-art;
+        height: Theme.now-art;
+        tint: root.tint;
+        has-picture: root.has-cover;
+        picture: root.cover;
+    }
+
+    Text {
+        x: Theme.margin;
+        y: 210px;
+        width: Theme.page-text-w;
+        height: 24px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.title;
+        font-size: 18px;
+        font-weight: 700;
+        color: Theme.label;
+        overflow: elide;
+    }
+
+    Text {
+        x: Theme.margin;
+        y: 235px;
+        width: Theme.page-text-w;
+        height: 18px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.artist;
+        font-size: 13px;
+        // Lighter than a second line is elsewhere: the light is low here.
+        color: #ffffffd0;
+        overflow: elide;
+    }
+}
+
 export component AppWindow inherits Window {
     width: Theme.screen-w;
     height: 320px;
@@ -1800,6 +1965,14 @@ export component AppWindow inherits Window {
     in property <int> battery: 100;
     in property <bool> plugged;
     in property <bool> screen-on: true;
+    // The screen is off but for the song (see SongScreen).
+    in property <bool> song-stays;
+    in property <string> song-title;
+    in property <string> song-artist;
+    in property <color> song-tint;
+    in property <image> song-ground;
+    in property <bool> song-has-cover;
+    in property <image> song-cover;
 
     // Which screen: 0 = list, 1 = Now Playing, 2 = the pull-down panel,
     // 3 = the keyboard, 4 = the power menu
@@ -1906,6 +2079,13 @@ export component AppWindow inherits Window {
     // The volume bar: shown for a moment after the volume keys are used.
     in property <bool> volume-visible;
     in property <int> volume;
+
+    // The message: whether it is down, and whether it comes and goes by
+    // sliding or at once.
+    in property <bool> banner-shown;
+    in property <bool> banner-moves: true;
+    in property <string> banner-title;
+    in property <string> banner-text;
 
     callback row-tapped(int);
     callback back();
@@ -2104,9 +2284,38 @@ export component AppWindow inherits Window {
         animate opacity { duration: 150ms; }
     }
 
+    Banner {
+        x: Theme.card-x;
+        y: root.banner-shown ? Theme.banner-y : -Theme.banner-h - 4px;
+        width: parent.width - 2 * Theme.card-x;
+        height: Theme.banner-h;
+        title: root.banner-title;
+        text: root.banner-text;
+        visible: root.banner-title != "";
+        animate y {
+            duration: root.banner-moves ? 260ms : 0ms;
+            easing: ease-out;
+        }
+    }
+
     // Screen off: black, and touch is swallowed. Buttons stay live in Rust.
     if !root.screen-on: Rectangle {
         background: #000000;
         TouchArea { }
+    }
+
+    if root.song-stays: SongScreen {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        title: root.song-title;
+        artist: root.song-artist;
+        tint: root.song-tint;
+        ground: root.song-ground;
+        has-cover: root.song-has-cover;
+        cover: root.song-cover;
+        battery: root.battery;
+        plugged: root.plugged;
     }
 }

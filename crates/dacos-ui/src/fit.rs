@@ -204,6 +204,32 @@ impl Fitter {
     }
 }
 
+/// `text` in lines no wider than `width`, broken between words. A word that
+/// is wider than that has a line to itself. `measure` gives a text's width;
+/// it is asked about each word once, since asking takes the player long.
+pub fn wrap(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    // A space at the end of a text may not be counted.
+    let space = measure("a a") - 2.0 * measure("a");
+    let mut lines = vec![String::new()];
+    let mut used = 0.0;
+    for word in text.split_whitespace() {
+        let line = lines.last_mut().expect("there is one from the start");
+        let wide = measure(word);
+        if line.is_empty() {
+            line.push_str(word);
+            used = wide;
+        } else if used + space + wide <= width {
+            line.push(' ');
+            line.push_str(word);
+            used += space + wide;
+        } else {
+            lines.push(word.to_string());
+            used = wide;
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +332,14 @@ mod tests {
         // Another box is another answer.
         let wider = fitter.fit(title, style, 20.0, |t, _| width(t));
         assert_ne!(first, wider);
+    }
+
+    #[test]
+    fn a_text_is_broken_between_words() {
+        let ten = |text: &str| text.chars().count() as f32;
+        let lines = |text| wrap(text, 10.0, ten);
+        assert_eq!(lines("one two three four"), ["one two", "three four"]);
+        assert_eq!(lines("a considerable one"), ["a", "considerable", "one"]);
+        assert_eq!(lines(""), [""], "an empty line stays one");
     }
 }

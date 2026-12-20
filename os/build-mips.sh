@@ -30,6 +30,11 @@ if ! rustup toolchain list | grep -q "^$NIGHTLY"; then
   exit 1
 fi
 
+# `ring`, which checks signatures and secure connections, is partly in C.
+CC_mipsel_unknown_linux_gnu="$PWD/os/toolchain/zig-cc-mipsel"
+AR_mipsel_unknown_linux_gnu="$PWD/os/toolchain/zig-ar"
+export CC_mipsel_unknown_linux_gnu AR_mipsel_unknown_linux_gnu
+
 run() {
   cargo "+$NIGHTLY" "$@" -Zbuild-std=std,panic_abort --target "$TARGET" --target-dir target/mips
 }

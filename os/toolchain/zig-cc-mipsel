@@ -1,5 +1,6 @@
 #!/bin/sh
-# Linker for the player's processor, used by cargo (see .cargo/config.toml).
+# Linker for the player's processor, used by cargo (see .cargo/config.toml),
+# and compiler for the C parts of `ring` (see os/build-mips.sh).
 #
 # zig's bundled clang and C library stubs stand in for a MIPS GCC toolchain:
 # MIPS32r2, little-endian, hard-float, linked against the glibc version the
@@ -12,6 +13,8 @@ for arg do
   shift
   case "$arg" in
     -lgcc_s) set -- "$@" -lunwind ;;
+    # The target by Rust's name, which zig does not know; it is given below.
+    --target=*) ;;
     *) set -- "$@" "$arg" ;;
   esac
 done
