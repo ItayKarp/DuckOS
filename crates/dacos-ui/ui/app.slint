@@ -88,7 +88,7 @@ export global Theme {
     out property <length> nav-text-w: self.screen-w - 88px;
 
     out property <color> danger: #ff453a;
-    out property <color> charging: #30d158;
+    out property <color> charging: #4db36a;
 
     // Now Playing, below the status bar. Rust needs these to paint the glow
     // around the art and the two glass blocks (see `glass.rs`).
@@ -558,7 +558,7 @@ component StatusBar inherits Rectangle {
         border-radius: 4px;
         // The empty part: dim, but light enough for the dark figure on it,
         // and dark enough for a white one.
-        background: root.plugged ? #30d15859 : root.low ? #ffffff47 : #ffffff73;
+        background: root.plugged ? #4db36a59 : root.low ? #ffffff47 : #ffffff73;
 
         // A window as wide as the charge, over a body-sized shape: the fill
         // keeps the body's round left end and has a straight right edge.
