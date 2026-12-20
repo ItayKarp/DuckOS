@@ -263,6 +263,11 @@ pub trait Screen {
     fn sending(&self) -> Duration {
         Duration::ZERO
     }
+    /// Sends the panel the last picture a few times more: for one that is
+    /// not followed by another.
+    fn send_again(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Turns the whole screen off, light and all, or on again. While it is
     /// off it is shown nothing; on again, the light comes with the next
     /// `present`.
@@ -583,6 +588,12 @@ pub fn live(
         if changed {
             must_draw = false;
             let (copied, flipped) = screen.present(ui.frame())?;
+            if let Some((track, bare)) = ui.dark_song() {
+                // The only picture for minutes: it has to arrive.
+                screen.send_again()?;
+                let without = if bare { ", its cover to come" } else { "" };
+                log(&format!("on the dark screen: track {track}{without}"));
+            }
             let took = rendered - tick_start + (copied + flipped).as_secs_f64() * 1000.0;
             if let Some(pressed_at) = answering.take() {
                 let waited = wall_ms() - pressed_at;
@@ -1049,6 +1060,13 @@ mod panel {
 
         fn sending(&self) -> Duration {
             SENDING
+        }
+
+        fn send_again(&mut self) -> Result<(), String> {
+            for _ in 0..AGAIN {
+                self.flip_to((self.showing * HEIGHT) as u32)?;
+            }
+            Ok(())
         }
 
         fn brightness(&mut self, level: u8) -> Result<(), String> {

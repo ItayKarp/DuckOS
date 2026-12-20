@@ -171,21 +171,27 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
         &format!("song_stays_{}", ui.app().player_state().track.unwrap()),
     );
 
-    // One picture for each of the others. The first one's cover does not
-    // come, and the song before stays while it is waited for.
+    // A skip is seen at once, also when the new song's cover takes long: it
+    // is drawn without, and the song before does not stay.
+    let track = ui.app().player_state().track.unwrap();
+    assert_eq!(ui.dark_song(), Some((track, false)));
     ui.button(Button::Next, Press::Short);
-    assert_eq!(pictures(&mut ui, 1_000), 0);
-    assert!(ui.frame() == picture);
-    // After three seconds it is given up on, and the song is drawn without.
-    assert_eq!(pictures(&mut ui, 1_900), 0);
-    assert_eq!(pictures(&mut ui, 200), 1);
+    let track = ui.app().player_state().track.unwrap();
+    assert_eq!(pictures(&mut ui, 380), 0);
+    assert_eq!(pictures(&mut ui, 60), 1);
+    assert_eq!(ui.dark_song(), Some((track, true)));
+    let bare = ui.frame().to_vec();
+    assert!(bare != picture);
+    check(&ui, &format!("song_stays_{track}"));
+    assert_eq!(pictures(&mut ui, 20_000), 0);
+    // Once more when the cover is there, if it has one.
     *open.borrow_mut() = true;
-    assert_eq!(pictures(&mut ui, 20_000), 0, "too late for this one");
+    let again = usize::from(track != 3);
+    assert_eq!(pictures(&mut ui, 20_000), again);
+    assert_eq!(ui.frame() != bare, again == 1);
+    assert_eq!(ui.dark_song(), Some((track, false)));
     seen.push(titled(&ui));
-    check(
-        &ui,
-        &format!("song_stays_{}", ui.app().player_state().track.unwrap()),
-    );
+    check(&ui, &format!("song_stays_{track}_covered"));
     ui.button(Button::Next, Press::Short);
     assert_eq!(pictures(&mut ui, 20_000), 1);
     seen.push(titled(&ui));

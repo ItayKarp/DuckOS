@@ -342,12 +342,16 @@ pub const SCROLL_PIXEL_MS: u64 = 50;
 enum Dark {
     Black,
     /// The song that plays, left there when the screen went off.
-    Song(TrackId),
+    Song {
+        track: TrackId,
+        /// Its cover is still to come, and is worth drawing it again for.
+        bare: bool,
+    },
 }
 
-/// The song on a dark screen is drawn once, so its cover is waited for, but
-/// no longer than this.
-const SONG_COVER_WAIT_MS: u64 = 3_000;
+/// The song on a dark screen is best drawn once, so its cover is waited for,
+/// but no longer than this: a skip is to be seen to do something.
+const SONG_COVER_WAIT_MS: u64 = 400;
 
 struct Transition {
     motion: Motion,
@@ -1650,7 +1654,16 @@ impl Ui {
 
     /// The frame is the song alone, on a screen that is otherwise off.
     pub fn shows_song(&self) -> bool {
-        matches!(self.dark, Some(Dark::Song(_)))
+        self.dark_song().is_some()
+    }
+
+    /// The song on a screen that is otherwise off, and whether its cover is
+    /// still to come.
+    pub fn dark_song(&self) -> Option<(TrackId, bool)> {
+        match self.dark {
+            Some(Dark::Song { track, bare }) => Some((track, bare)),
+            _ => None,
+        }
     }
 
     /// Whether the screen is to be drawn at all now. One that is off is drawn
@@ -1666,24 +1679,25 @@ impl Ui {
             self.song_wait = None;
             return true;
         }
-        let wanted = self.app.staying_song().map_or(Dark::Black, Dark::Song);
-        if self.dark == Some(wanted) {
+        let Some(track) = self.app.staying_song() else {
+            let new = self.dark != Some(Dark::Black);
+            self.view.set_song_stays(false);
+            self.dark = Some(Dark::Black);
+            self.song_wait = None;
+            return new;
+        };
+        let shown = self.dark_song().filter(|&(of, _)| of == track);
+        if matches!(shown, Some((_, false))) {
             return false;
         }
-        if let Dark::Song(track) = wanted
-            && !self.lay_song(track)
-        {
-            return false;
-        }
-        self.view.set_song_stays(wanted != Dark::Black);
-        self.dark = Some(wanted);
-        self.song_wait = None;
-        true
+        self.lay_song(track, shown.is_some())
     }
 
-    /// Gives the dark screen its song. False if that has to wait for the
-    /// cover.
-    fn lay_song(&mut self, track: TrackId) -> bool {
+    /// Gives the dark screen its song. A cover that takes long does not keep
+    /// the song before it there: it is drawn without, and once more when the
+    /// cover has come. `shown` is whether it is there without one. True if
+    /// there is something to draw.
+    fn lay_song(&mut self, track: TrackId, shown: bool) -> bool {
         let Some(np) = self.app.now_playing() else {
             return false;
         };
@@ -1698,10 +1712,17 @@ impl Ui {
         self.song_wait = Some((track, until));
         let shelf = self.shelf.get_mut();
         let setting = shelf.setting(np.album_id);
-        if setting.is_none() && shelf.has_source() && now < until {
+        let bare = setting.is_none() && shelf.has_source();
+        if bare && (shown || now < until) {
             return false;
         }
         let cover = setting.and_then(|s| s.cover.clone());
+        self.dark = Some(Dark::Song { track, bare });
+        self.song_wait = None;
+        if shown && cover.is_none() {
+            // It has none, and is there without it already.
+            return false;
+        }
         let palette = match cover.is_some() {
             true => shelf.palette(np.album_id),
             false => None,
@@ -1717,6 +1738,7 @@ impl Ui {
         self.view.set_song_ground(ground);
         self.view.set_song_has_cover(cover.is_some());
         self.view.set_song_cover(cover.unwrap_or_default());
+        self.view.set_song_stays(true);
         true
     }
 
