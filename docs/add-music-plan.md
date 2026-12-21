@@ -231,7 +231,7 @@ In this order, each through the same queue. None is planned in detail, and none 
 
 ## 12. For the owner to decide
 
-- [x] Register DACOS at my.telegram.org. Each phone number can have [one ID](https://core.telegram.org/api/obtaining_api_id). Done 2026-12-21: the owner had one from before, and it is used. It is kept on the owner's Mac, outside the repository, and `os/with-telegram.sh` builds with it; to be put into GitHub's secrets before a release that has this.
+- [x] Register DACOS at my.telegram.org. Each phone number can have [one ID](https://core.telegram.org/api/obtaining_api_id). Done 2026-12-21: the owner had one from before, and it is used. It is kept on the owner's Mac, outside the repository, and `os/with-telegram.sh` builds with it; in GitHub's secrets since the same day, for releases.
 - [x] Sponsored messages: a small mark in the status bar (the owner, 2026-12-21: "a small logo in the top bar and thats it"). What may come of it is in §7.
 - [ ] Whether channels are left out before a release, so that DACOS keeps to Telegram's terms. Bots, people and groups would stay.
 - [x] Whether "Download new songs" may also run with the screen off and no cable: yes, down to 15% (put to the owner as a suggestion, who said "Yes, build it", 2026-12-21). A look at one chat takes less than 10 ms of the processor (measured on the player, 2026-12-21); what it costs in battery without a cable is to be measured.
