@@ -60,6 +60,14 @@ export struct KeyData {
     on: bool,
 }
 
+// A letter of the large times over the progress bar.
+export struct Glyph {
+    text: string,
+    x: length,
+    width: length,
+    faint: bool,
+}
+
 export global Theme {
     out property <color> bg: #000000;
     out property <color> bg-elevated: #1c1c1e;
@@ -126,6 +134,8 @@ export global Theme {
     out property <length> scroll-gap: 36px;
     // The progress bar, with room for a time on either side of it.
     out property <length> now-time-w: 40px;
+    out property <length> now-byline-y: 185px;
+    out property <length> now-byline-h: 17px;
     out property <length> now-bar-w: self.screen-w - 2 * self.margin - 2 * self.now-time-w;
 
     // The pull-down panel: cards of clear glass on the frosted screen.
@@ -1237,9 +1247,19 @@ component NowPlayingScreen inherits Rectangle {
     in property <bool> byline-rtl;
     in property <color> tint;
     in property <bool> playing;
-    in property <length> progress-px;
+    // How much of the song's length is filled in, 0 to 1.
+    in property <float> progress;
     in property <string> elapsed;
     in property <string> remaining;
+    // A place in the song is being chosen: the bar is as wide as the page,
+    // and that place's two times stand over its ends, instead of the song's
+    // names. A line in the bar is where the song plays, if that is elsewhere.
+    in property <bool> seeking;
+    in property <[Glyph]> seek-glyphs;
+    in property <float> seek-mark;
+    in property <bool> seek-away;
+    property <float> grown: root.seeking ? 1 : 0;
+    animate grown { duration: 120ms; easing: ease-out; }
     in property <string> queue-text;
     in property <int> mode;
     in property <length> title-run;
@@ -1253,6 +1273,8 @@ component NowPlayingScreen inherits Rectangle {
     callback like();
 
     in property <image> glow;
+    // What of it is under the play mode's block, without that glass.
+    in property <image> bare;
     in property <bool> has-cover;
     in property <image> cover;
 
@@ -1333,6 +1355,7 @@ component NowPlayingScreen inherits Rectangle {
         y: 163px;
         width: Theme.now-text-w;
         height: 23px;
+        opacity: 1 - root.grown;
         text: root.title;
         rtl: root.title-rtl;
         font-size: 18px;
@@ -1343,15 +1366,35 @@ component NowPlayingScreen inherits Rectangle {
 
     Text {
         x: Theme.margin;
-        y: 185px;
+        y: Theme.now-byline-y;
         width: Theme.now-text-w;
-        height: 17px;
+        height: Theme.now-byline-h;
+        opacity: 1 - root.grown;
         vertical-alignment: center;
         text: root.byline;
         horizontal-alignment: root.byline-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         font-size: 13px;
         color: Theme.label-2;
         overflow: elide;
+    }
+
+    // Nothing to see: it has everything between the art and the bar drawn as
+    // one while that comes and goes. Drawn as several pieces that overlap,
+    // the two icons there would be drawn twice where they do, and stay too
+    // bright (Slint 1.19 does so with every Path).
+    Rectangle {
+        y: Theme.now-mode-y - 3px;
+        height: 208px - self.y;
+        background: #ffffff.with-alpha(root.grown * 0);
+    }
+
+    if root.grown > 0: Image {
+        x: parent.width - Theme.margin - Theme.now-block;
+        y: Theme.now-mode-y;
+        width: Theme.now-block;
+        height: Theme.now-mode-h;
+        source: root.bare;
+        opacity: root.grown;
     }
 
     // The play mode. Its glass is part of the glow picture, like the skip
@@ -1361,6 +1404,7 @@ component NowPlayingScreen inherits Rectangle {
         y: Theme.now-mode-y;
         width: Theme.now-block;
         height: Theme.now-mode-h;
+        opacity: 1 - root.grown;
         border-radius: Theme.now-mode-radius;
         background: root.mode > 0 ? root.tint.mix(#ffffff, 0.3) : now-mode-area.pressed ? #ffffff30 : transparent;
         ModeIcon {
@@ -1378,6 +1422,7 @@ component NowPlayingScreen inherits Rectangle {
         y: Theme.now-mode-y;
         width: Theme.now-heart-w;
         height: Theme.now-mode-h;
+        opacity: 1 - root.grown;
         border-radius: Theme.now-mode-radius;
         background: heart-area.pressed ? #ffffff22 : transparent;
         HeartIcon {
@@ -1416,24 +1461,50 @@ component NowPlayingScreen inherits Rectangle {
         height: 14px;
         vertical-alignment: center;
         text: root.elapsed;
+        opacity: 1 - root.grown;
         font-size: 12px;
         font-weight: 500;
         color: Theme.label-2;
     }
 
-    Rectangle {
-        x: Theme.margin + Theme.now-time-w;
-        y: 213px;
-        width: Theme.now-bar-w;
-        height: 6px;
-        border-radius: 3px;
+    bar := Rectangle {
+        x: Theme.margin + Theme.now-time-w * (1 - root.grown);
+        y: 213px - 3px * root.grown;
+        width: Theme.now-bar-w + 2 * Theme.now-time-w * root.grown;
+        height: 6px + 6px * root.grown;
+        border-radius: self.height / 2;
         background: #ffffff2e;
         // Never less than a round dot.
-        Rectangle {
+        filled := Rectangle {
             x: 0px;
-            width: clamp(root.progress-px, 6px, parent.width);
-            border-radius: 3px;
+            width: clamp(parent.width * root.progress, parent.height, parent.width);
+            border-radius: parent.border-radius;
             background: Theme.label;
+        }
+        if root.seeking && root.seek-away: Rectangle {
+            x: clamp(parent.width * root.seek-mark - 1px, 4px, parent.width - 6px);
+            width: 2px;
+            background: self.x < filled.width ? #000000 : Theme.label;
+        }
+    }
+
+    // The place's two times. Each letter is where Rust put it.
+    if root.grown > 0: Rectangle {
+        x: Theme.margin;
+        y: 178px;
+        width: Theme.page-text-w;
+        height: 28px;
+        opacity: root.grown;
+        for glyph in root.seek-glyphs: Text {
+            x: glyph.x;
+            width: glyph.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: glyph.text;
+            font-size: 22px;
+            font-weight: 600;
+            color: glyph.faint ? Theme.label-2 : Theme.label;
         }
     }
 
@@ -1445,6 +1516,7 @@ component NowPlayingScreen inherits Rectangle {
         horizontal-alignment: right;
         vertical-alignment: center;
         text: root.remaining;
+        opacity: 1 - root.grown;
         font-size: 12px;
         font-weight: 500;
         color: Theme.label-2;
@@ -2387,9 +2459,14 @@ export component AppWindow inherits Window {
     in property <image> mini-cover;
     in property <bool> now-has-cover;
     in property <image> now-cover;
-    in property <length> progress-px;
+    in-out property <float> progress;
     in property <string> elapsed;
     in property <string> remaining;
+    in property <bool> seeking;
+    in property <[Glyph]> seek-glyphs;
+    in property <float> seek-mark;
+    in property <bool> seek-away;
+    in property <image> now-bare;
     in property <string> queue-text;
 
     // A ruler for Rust: the width `measure-text` would take if drawn at this
@@ -2556,7 +2633,12 @@ export component AppWindow inherits Window {
         has-cover: root.now-has-cover;
         cover: root.now-cover;
         playing: root.playing;
-        progress-px: root.progress-px;
+        progress: root.progress;
+        seeking: root.seeking;
+        seek-glyphs: root.seek-glyphs;
+        seek-mark: root.seek-mark;
+        seek-away: root.seek-away;
+        bare: root.now-bare;
         elapsed: root.elapsed;
         remaining: root.remaining;
         queue-text: root.queue-text;

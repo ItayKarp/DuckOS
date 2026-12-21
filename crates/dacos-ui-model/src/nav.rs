@@ -466,6 +466,8 @@ pub struct App {
     /// Previous was pressed this long ago at most: a hidden song it comes to
     /// is passed going back, not forward to where it came from.
     backwards_ms: u32,
+    /// A place in the song that is on is being chosen.
+    choosing: Option<Choosing>,
 }
 
 impl App {
@@ -521,6 +523,7 @@ impl App {
             taste: Taste::new(),
             chosen: None,
             backwards_ms: 0,
+            choosing: None,
         };
         let home = app.home();
         app.stack.push(Page::List(home));
@@ -1206,6 +1209,7 @@ impl App {
         } else {
             self.paused_ms.saturating_add(elapsed_ms)
         };
+        self.drop_choosing();
         if self.player.state().track != before {
             let back = std::mem::take(&mut self.backwards_ms) > 0;
             self.pass_barred(back);
@@ -1216,6 +1220,71 @@ impl App {
         self.look_for_arrivals();
         self.follow();
         self.player.state().track != before
+    }
+
+    /// Somebody begins to choose a place in the song that is on, which is
+    /// not left at its end from here on. Says where in it that begins, or
+    /// `None` if there is no song or its length is not known.
+    ///
+    /// The music plays on where it was until [`App::end_choosing`]: a song
+    /// that jumps along with the finger cannot be listened to, and going to
+    /// a place takes the headphones a moment.
+    pub fn begin_choosing(&mut self) -> Option<u32> {
+        let state = self.player.state();
+        let track = state.track.filter(|_| state.duration_ms > 0)?;
+        self.choosing = Some(Choosing {
+            at: (track, state.queue_index),
+            to_ms: None,
+        });
+        self.player.stay(true);
+        Some(state.position_ms)
+    }
+
+    /// The place that is being chosen in the song, or where it plays while
+    /// that is the place.
+    pub fn choosing(&self) -> Option<u32> {
+        let choosing = self.choosing?;
+        Some(
+            choosing
+                .to_ms
+                .unwrap_or_else(|| self.player.state().position_ms),
+        )
+    }
+
+    /// The place chosen so far; `None` is where the song plays, which goes on.
+    pub fn choose(&mut self, to_ms: Option<u32>) {
+        let length = self.player.state().duration_ms;
+        if let Some(choosing) = &mut self.choosing {
+            let last = length.saturating_sub(BEFORE_END_MS);
+            choosing.to_ms = to_ms.map(|to| to.min(last));
+        }
+    }
+
+    /// The choosing is over: the song goes to the place, or stays where it is.
+    pub fn end_choosing(&mut self, go: bool) -> Effect {
+        let Some(choosing) = self.choosing.take() else {
+            return Effect::None;
+        };
+        let state = self.player.state();
+        let go = go
+            && state
+                .track
+                .is_some_and(|t| choosing.at == (t, state.queue_index));
+        // Before it is let go of, or one at its end would be left.
+        if go && let Some(to) = choosing.to_ms {
+            self.player.seek_to(to);
+        }
+        self.player.stay(false);
+        Effect::Changed
+    }
+
+    /// A place was being chosen in a song that is no longer on.
+    fn drop_choosing(&mut self) {
+        let state = self.player.state();
+        let gone = |c: Choosing| state.track.is_none_or(|t| c.at != (t, state.queue_index));
+        if self.choosing.is_some_and(gone) {
+            self.end_choosing(false);
+        }
     }
 
     pub fn handle(&mut self, command: Command) -> Effect {
@@ -1241,7 +1310,15 @@ impl App {
                 }
                 return effect;
             }
-            Command::Seek(seconds) => return self.changed(|p| p.seek_by(i32::from(seconds))),
+            Command::Seek(seconds) => {
+                let Some(from) = self.choosing().or_else(|| self.begin_choosing()) else {
+                    return Effect::None;
+                };
+                let to = i64::from(from) + i64::from(seconds) * 1000;
+                self.choose(Some(to.max(0) as u32));
+                return Effect::Changed;
+            }
+            Command::SeekDone => return self.end_choosing(true),
             Command::NextMode => {
                 let mode = self.player.state().mode.after();
                 return self.changed(|p| p.set_mode(mode));
@@ -2340,6 +2417,18 @@ impl App {
 /// How many songs in a row are passed over at most, so that a queue of
 /// nothing but hidden songs cannot keep the app busy.
 const PASS_AT_MOST: usize = 500;
+/// The last place in a song that can be chosen is this long before its end,
+/// so that going there is never a skip.
+const BEFORE_END_MS: u32 = 2_000;
+
+/// A place being chosen in a song.
+#[derive(Debug, Clone, Copy)]
+struct Choosing {
+    /// The song, and where in the queue.
+    at: (TrackId, usize),
+    to_ms: Option<u32>,
+}
+
 /// How long after Previous the real player may take to say it went back.
 const BACKWARDS_MS: u32 = 2_000;
 
@@ -3094,6 +3183,102 @@ mod tests {
         assert_eq!(np.reason, "");
     }
 
+    #[test]
+    fn a_place_in_the_song_is_chosen_first_and_gone_to_at_the_end() {
+        let mut app = app();
+        assert_eq!(app.begin_choosing(), None, "there is no song");
+        app.player
+            .play_queue(vec![(1, 100_000), (2, 100_000)], 0, PlayedFrom::Library);
+        app.tick(30_000);
+
+        // The music plays on meanwhile, and the place is where it plays
+        // until another one is chosen.
+        assert_eq!(app.begin_choosing(), Some(30_000));
+        app.tick(1_000);
+        assert_eq!(app.choosing(), Some(31_000));
+        app.choose(Some(70_000));
+        app.tick(1_000);
+        assert_eq!(app.choosing(), Some(70_000));
+        assert_eq!(app.player_state().position_ms, 32_000);
+        app.end_choosing(true);
+        assert_eq!(app.choosing(), None);
+        assert_eq!(app.player_state().position_ms, 70_000);
+        assert!(app.player_state().playing);
+
+        // Taken back, or given up, nothing happens to the song.
+        for (to, go) in [(None, true), (Some(5_000), false)] {
+            app.begin_choosing();
+            app.choose(Some(90_000));
+            app.choose(to);
+            app.end_choosing(go);
+            assert_eq!(app.player_state().position_ms, 70_000);
+        }
+
+        // The song does not go away while a place in it is chosen, and the
+        // end of the bar is not a skip.
+        app.begin_choosing();
+        app.choose(Some(100_000));
+        app.tick(60_000);
+        let state = app.player_state();
+        assert_eq!((state.track, state.position_ms), (Some(1), 100_000));
+        app.end_choosing(true);
+        let state = app.player_state();
+        assert_eq!((state.track, state.position_ms), (Some(1), 98_000));
+        app.tick(3_000);
+        assert_eq!(app.player_state().track, Some(2), "and then it goes on");
+
+        // Another song is on all the same: the place was in the old one.
+        app.begin_choosing();
+        app.choose(Some(50_000));
+        app.handle(Command::PreviousTrack);
+        app.handle(Command::PreviousTrack);
+        app.end_choosing(true);
+        assert!(app.player_state().position_ms < 5_000);
+
+        // Paused it stays paused.
+        app.handle(Command::PlayPause);
+        app.begin_choosing();
+        app.choose(Some(40_000));
+        app.end_choosing(true);
+        let state = app.player_state();
+        assert_eq!((state.playing, state.position_ms), (false, 40_000));
+    }
+
+    #[test]
+    fn a_held_key_chooses_a_place_and_letting_go_goes_there() {
+        use crate::input::{Button, Press, map};
+        let mut app = app();
+        app.player
+            .play_queue(vec![(1, 100_000)], 0, PlayedFrom::Library);
+        app.tick(30_000);
+        for (button, press) in [
+            (Button::Next, Press::Long),
+            (Button::Next, Press::Repeat),
+            (Button::Next, Press::Repeat),
+            (Button::Previous, Press::Long),
+        ] {
+            let command = map(button, press, Context::NowPlaying).unwrap();
+            app.handle(command);
+            assert_eq!(app.player_state().position_ms, 30_000, "it plays on");
+        }
+        assert_eq!(app.choosing(), Some(50_000));
+        // Whatever is on screen by then, also nothing.
+        for context in [Context::List, Context::NowPlaying, Context::ScreenOff] {
+            assert_eq!(
+                map(Button::Next, Press::Release, context),
+                Some(Command::SeekDone)
+            );
+        }
+        app.handle(Command::SeekDone);
+        assert_eq!(app.player_state().position_ms, 50_000);
+        assert_eq!(app.handle(Command::SeekDone), Effect::None);
+        for _ in 0..12 {
+            app.handle(Command::Seek(-10));
+        }
+        app.handle(Command::SeekDone);
+        assert_eq!(app.player_state().position_ms, 0);
+    }
+
     /// A player that notes where each queue was started from.
     struct Noting(
         FakePlayer,
@@ -3117,8 +3302,8 @@ mod tests {
         fn previous(&mut self) {
             self.0.previous();
         }
-        fn seek_by(&mut self, seconds: i32) {
-            self.0.seek_by(seconds);
+        fn seek_to(&mut self, position_ms: u32) {
+            self.0.seek_to(position_ms);
         }
         fn volume_by(&mut self, steps: i8) {
             self.0.volume_by(steps);

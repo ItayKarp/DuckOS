@@ -42,8 +42,8 @@ impl Player for Late {
     fn previous(&mut self) {
         self.waiting.push((LATE_MS, false));
     }
-    fn seek_by(&mut self, seconds: i32) {
-        self.player.seek_by(seconds);
+    fn seek_to(&mut self, position_ms: u32) {
+        self.player.seek_to(position_ms);
     }
     fn volume_by(&mut self, steps: i8) {
         self.player.volume_by(steps);

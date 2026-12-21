@@ -30,7 +30,7 @@ Each is a list of questions with a yes or a no. No commit raises it.
 **1.0: the everyday player.** All of these are true (set with the owner on 2026-12-19):
 
 - [ ] it starts by itself when the player is turned on;
-- [ ] you can move around inside a song;
+- [x] you can move around inside a song (2026-12-21, tried by the owner on the player);
 - [ ] the screen turns off and wakes properly;
 - [ ] music and Bluetooth survive a full day without a restart;
 - [ ] the owner has used it for a week without going back to the stock player.

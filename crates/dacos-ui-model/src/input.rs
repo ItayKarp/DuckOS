@@ -24,6 +24,9 @@ pub enum Press {
     Long,
     /// Auto-repeat while held.
     Repeat,
+    /// The end of a long press, of a key that goes on doing something while
+    /// it is held.
+    Release,
 }
 
 /// What kind of screen is showing.
@@ -44,8 +47,10 @@ pub enum Command {
     PlayPause,
     NextTrack,
     PreviousTrack,
-    /// Seek by this many seconds.
+    /// Move the place that is being chosen in the song by this many seconds.
     Seek(i8),
+    /// Go to that place.
+    SeekDone,
     VolumeUp,
     VolumeDown,
     /// In order, shuffle, loop, loop one, and round again. No key has it.
@@ -72,7 +77,10 @@ pub fn map(button: Button, press: Press, context: Context) -> Option<Command> {
 
         (Power, Press::Short, _) => C::ToggleScreen,
         (Power, Press::Long, _) => C::PowerMenu,
-        (Power, Press::Repeat, _) => return None,
+        (Power, Press::Repeat | Press::Release, _) => return None,
+
+        // Whatever is on screen by then.
+        (Previous | Next, Press::Release, _) => C::SeekDone,
 
         // Lists: Previous / Next move the focus, Play selects, long Play goes back.
         (Previous, Press::Short | Press::Repeat, Context::List) => C::Up,
@@ -192,7 +200,10 @@ impl PressDetector {
     /// A key came up. Returns the press to act on now, if any.
     pub fn up(&mut self, button: Button) -> Option<Press> {
         let held = self.held[Self::slot(button)].take()?;
-        (!held.fired_on_down && !held.long_fired).then_some(Press::Short)
+        if held.long_fired {
+            return matches!(button, Button::Previous | Button::Next).then_some(Press::Release);
+        }
+        (!held.fired_on_down).then_some(Press::Short)
     }
 
     /// Call regularly while any key is held. Returns long presses and repeats
@@ -293,7 +304,11 @@ mod tests {
         assert_eq!(d.poll(1_450), vec![(Button::Next, Press::Long)]);
         assert!(d.poll(1_600).is_empty());
         assert_eq!(d.poll(1_750), vec![(Button::Next, Press::Repeat)]);
-        assert_eq!(d.up(Button::Next), None);
+        assert_eq!(
+            d.up(Button::Next),
+            Some(Press::Release),
+            "the place is chosen when the key is let go"
+        );
     }
 
     #[test]

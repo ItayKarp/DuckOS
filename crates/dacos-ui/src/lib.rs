@@ -21,6 +21,7 @@ mod gesture;
 mod glass;
 mod keyboard;
 mod pull;
+mod seek;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -274,6 +275,15 @@ const SONG_WAY: f32 = 200.0;
 /// for this long, so that it does not jump back under the finger.
 const VOLUME_ASKED_MS: u64 = 500;
 
+/// The end of the filled part of the progress bar follows a finger that
+/// chooses a place, and goes to a place that was chosen, by about two thirds
+/// of the way in this long: the panel tells of a finger less often than a
+/// frame is drawn, and by whole pixels.
+const SEEK_EASE_MS: f32 = 25.0;
+/// How far a finger that came down near the bar goes sideways before it is
+/// the bar's, well before it would be a swipe.
+const SEEK_SLOP: f32 = 8.0;
+
 /// A finger on the keyboard, and the key it is on now.
 #[derive(Debug, Clone, Copy)]
 struct Typing {
@@ -487,6 +497,15 @@ pub struct Ui {
     /// The finger on one of the panel's bars.
     slide: Option<Slide>,
     song_slide: Option<SongSlide>,
+    /// The finger on the progress bar.
+    grip: Option<seek::Grip>,
+    /// Where the filled part of the progress bar ends, 0.0 to 1.0, and in
+    /// which song, while it is on its way or a place is being chosen.
+    bar_end: Option<(f32, TrackId)>,
+    /// The large times over the bar, a letter each.
+    seek_glyphs: Rc<VecModel<Glyph>>,
+    /// The two of them as they were last given, in seconds.
+    seek_times: Option<(u32, u32)>,
     /// The finger on the keyboard.
     typing: Option<Typing>,
     /// What a finger is resting on, and when that counts as holding it.
@@ -568,6 +587,15 @@ struct Metrics {
     trail_gap: f32,
     /// The width of Now Playing's progress bar.
     now_bar_w: f32,
+    /// Where it is there, how wide it is under a finger, where the line
+    /// over it begins and where the blocks under it do.
+    now_bar_x: f32,
+    now_seek_w: f32,
+    now_byline_y: f32,
+    now_texts_end: f32,
+    now_blocks_y: f32,
+    /// The widths of a figure, a colon and a minus of the large times.
+    glyphs: [f32; 3],
     /// Where Now Playing's heart is: beside the play mode's block, which is
     /// as wide as a skip block.
     margin: f32,
@@ -621,6 +649,7 @@ const MINI_TITLE: fit::Style = fit::Style::new(15.0, 600);
 const MINI_ARTIST: fit::Style = fit::Style::new(12.0, 400);
 const NOW_TITLE: fit::Style = fit::Style::new(18.0, 700);
 const NOW_BYLINE: fit::Style = fit::Style::new(13.0, 400);
+const SEEK_TIME: fit::Style = fit::Style::new(22.0, 600);
 const NOW_HEADER: fit::Style = fit::Style::new(12.0, 600);
 const ROW_VALUE: fit::Style = fit::Style::new(13.0, 400);
 
@@ -745,6 +774,20 @@ impl Ui {
             code_small: theme.get_code_small() as usize,
             trail_gap: theme.get_trail_gap(),
             now_bar_w: theme.get_now_bar_w(),
+            now_bar_x: theme.get_margin() + theme.get_now_time_w(),
+            now_seek_w: theme.get_page_text_w(),
+            now_byline_y: theme.get_now_byline_y(),
+            now_texts_end: theme.get_now_byline_y() + theme.get_now_byline_h(),
+            now_blocks_y: theme.get_now_blocks_y(),
+            glyphs: {
+                let width = |text: &str| measure(&view, text, SEEK_TIME);
+                let figures = ('0'..='9').map(|figure| width(&figure.to_string()));
+                [
+                    figures.fold(0.0, f32::max).ceil(),
+                    width(":").ceil(),
+                    width("-").ceil(),
+                ]
+            },
             margin: theme.get_margin(),
             now_block: theme.get_now_block(),
             now_heart_w: theme.get_now_heart_w(),
@@ -843,7 +886,12 @@ impl Ui {
             setting_up: false,
             banner_until: None,
             on_banner: None,
+            grip: None,
+            bar_end: None,
+            seek_glyphs: Rc::default(),
+            seek_times: None,
         };
+        ui.view.set_seek_glyphs(ui.seek_glyphs.clone().into());
         let (ruler, width) = (ui.view.clone_strong(), ui.metrics.page_text_w);
         ui.app
             .set_wrap(move |text| fit::wrap(text, width, |line| measure(&ruler, line, ROW_TEXT)));
@@ -899,6 +947,7 @@ impl Ui {
             || self.hold.is_some()
             || self.waking().is_some()
             || self.pull.as_ref().is_some_and(|pull| !pull.is_held())
+            || self.bar_end.is_some()
             || self.view.window().has_active_animations()
     }
 
@@ -928,6 +977,7 @@ impl Ui {
                 _ => "sliding to a screen",
             },
             (None, Page::List(_)) => "on a list",
+            (None, Page::NowPlaying) if self.bar_end.is_some() => "choosing a place in the song",
             (None, Page::NowPlaying) => "on Now Playing",
             (None, Page::Controls(_)) => "on the panel",
             (None, Page::Keyboard(_)) => "on the keyboard",
@@ -1130,6 +1180,11 @@ impl Ui {
     /// takes it back, and where and how fast the finger lets go decides
     /// which way it goes from there (`pull.rs`).
     ///
+    /// A finger on Now Playing's progress bar has hold of the place in the
+    /// song (`seek.rs`), and so has one that goes sideways from close to it.
+    /// It keeps it until it lifts, wherever it strays: only then does the
+    /// song go there.
+    ///
     /// On a screen that is off nothing is touched, but for the right edge
     /// while the song is on it: up and down there is the song's light.
     pub fn touch(&mut self, kind: Touch, x: f32, y: f32) {
@@ -1173,6 +1228,9 @@ impl Ui {
                 if self.slide.is_some() {
                     return;
                 }
+                if still && self.on_seek_bar(x, y) && self.take_seek_bar(x) {
+                    return;
+                }
                 let held = match self.app.page() {
                     _ if !still => None,
                     Page::Controls(_) => self.button_at(x, y).map(Held::Button),
@@ -1209,6 +1267,9 @@ impl Ui {
                 {
                     self.pressing = None;
                 }
+                if self.seek_with(x, y) {
+                    return;
+                }
                 if self.swallow_touch
                     || self.type_to(x, y)
                     || self.slide_to(x, y)
@@ -1240,6 +1301,14 @@ impl Ui {
                 self.let_go();
                 self.pressing = None;
                 if self.slide.take().is_some() {
+                    return;
+                }
+                if let Some(mut grip) = self.grip.take() {
+                    self.swallow_touch = false;
+                    grip.lifted(self.clock_ms.get());
+                    self.choose_place(&grip);
+                    let effect = self.app.end_choosing(true);
+                    self.apply(effect);
                     return;
                 }
                 if let Some(typing) = self.typing.take() {
@@ -1556,6 +1625,190 @@ impl Ui {
         }
     }
 
+    /// The progress bar is under a finger that came down at `(x, y)`: a tap
+    /// there goes to that place. What else there is to tap around it (the
+    /// heart and the play mode over it, the blocks under it) is not.
+    fn on_seek_bar(&self, x: f32, y: f32) -> bool {
+        let m = &self.metrics;
+        let y = y - m.status_h;
+        let beside = WIDTH as f32 - m.margin - m.now_block - m.now_heart_w;
+        let top = if x < beside {
+            m.now_texts_end
+        } else {
+            m.now_mode_y + m.now_mode_h + 6.0
+        };
+        *self.app.page() == Page::NowPlaying
+            && (top..m.now_blocks_y - 1.0).contains(&y)
+            && seek::Grip::reaches(x, self.seek_ends())
+    }
+
+    /// Close enough to the bar for a finger that goes sideways from there to
+    /// mean it: from the line over it to the middle of the blocks under it.
+    fn near_seek_bar(&self, y: f32) -> bool {
+        let m = &self.metrics;
+        let near = m.now_byline_y..m.now_blocks_y + m.now_block / 2.0;
+        *self.app.page() == Page::NowPlaying && near.contains(&(y - m.status_h))
+    }
+
+    fn seek_ends(&self) -> seek::Ends {
+        let m = &self.metrics;
+        seek::Ends {
+            rest: (m.now_bar_x, m.now_bar_x + m.now_bar_w),
+            grown: (m.margin, m.margin + m.now_seek_w),
+        }
+    }
+
+    /// How far the song that is on has played, 0.0 to 1.0.
+    fn played(&self) -> f32 {
+        let state = self.app.player_state();
+        if state.duration_ms == 0 {
+            return 0.0;
+        }
+        (state.position_ms as f32 / state.duration_ms as f32).min(1.0)
+    }
+
+    /// A finger that came down at `x` takes hold of the progress bar. False
+    /// if there is nothing to choose a place in.
+    fn take_seek_bar(&mut self, x: f32) -> bool {
+        if self.hold.is_some() || self.app.begin_choosing().is_none() {
+            return false;
+        }
+        self.pressing = None;
+        // What a swipe was waiting for would change the song.
+        self.skip_slide = None;
+        let now = self.clock_ms.get();
+        let grip = seek::Grip::new(x, now, self.played(), self.seek_ends());
+        self.choose_place(&grip);
+        self.grip = Some(grip);
+        true
+    }
+
+    /// Takes the place in the song along with the finger that has hold of
+    /// it, or lets one take hold of it that goes sideways from close by.
+    /// Returns true if the finger is the bar's.
+    fn seek_with(&mut self, x: f32, y: f32) -> bool {
+        if self.grip.is_none() {
+            let Some((x0, y0)) = self.gesture.start() else {
+                return false;
+            };
+            let (along, across) = ((x - x0).abs(), (y - y0).abs());
+            let still = self.transition.is_none() && self.pull.is_none();
+            let takes = !self.swallow_touch
+                && still
+                && self.near_seek_bar(y0)
+                && along >= SEEK_SLOP
+                && along >= gesture::SIDEWAYS_STRAIGHTNESS * across;
+            if !takes || !self.take_seek_bar(x0) {
+                return false;
+            }
+            self.take_touch();
+        }
+        let Some(mut grip) = self.grip.take() else {
+            return false;
+        };
+        grip.moved(x, self.clock_ms.get());
+        self.choose_place(&grip);
+        self.grip = Some(grip);
+        true
+    }
+
+    fn choose_place(&mut self, grip: &seek::Grip) {
+        let length = self.app.player_state().duration_ms as f32;
+        let place = grip.place(self.played());
+        self.app.choose(place.map(|part| (part * length) as u32));
+    }
+
+    /// Draws the progress bar as it is now: at rest, or grown, with the times
+    /// of the place that is being chosen over it.
+    fn sync_seek(&mut self, elapsed_ms: u32) {
+        let seen = *self.app.page() == Page::NowPlaying && self.app.screen_on();
+        if self.grip.is_some() && (!seen || self.app.choosing().is_none()) {
+            // The song is no longer on, or the screen is another one: what
+            // the finger goes on to do is nothing.
+            self.grip = None;
+            self.swallow_touch = true;
+            self.app.end_choosing(false);
+        }
+        let state = self.app.player_state();
+        let place = self.app.choosing().filter(|_| seen);
+        self.view.set_seeking(place.is_some());
+        let (Some(track), true) = (state.track, state.duration_ms > 0) else {
+            self.bar_end = None;
+            self.view.set_progress(0.0);
+            return;
+        };
+        let played = self.played();
+        let length = state.duration_ms;
+        let wanted = place.map_or(played, |ms| ms as f32 / length as f32);
+        let grown = self.metrics.now_seek_w;
+        let before = self.bar_end.take().filter(|&(_, of)| seen && of == track);
+        if place.is_some() || before.is_some() {
+            // From where it was drawn last.
+            let from = before.map_or(self.view.get_progress(), |(at, _)| at);
+            let step = 1.0 - (-(elapsed_ms as f32) / SEEK_EASE_MS).exp();
+            let at = from + (wanted - from) * step;
+            let there = (wanted - at).abs() * grown < 0.5;
+            let at = if there { wanted } else { at };
+            self.view.set_progress((at * grown).round() / grown);
+            if place.is_some() || !there {
+                self.bar_end = Some((at, track));
+            }
+        }
+        if self.bar_end.is_none() {
+            // Rounded to what is visible, so nothing is redrawn more often
+            // than it changes on screen.
+            let width = self.metrics.now_bar_w;
+            self.view.set_progress((played * width).floor() / width);
+        }
+        let Some(place) = place else {
+            return;
+        };
+        self.view.set_seek_mark((played * grown).round() / grown);
+        self.view.set_seek_away(place != state.position_ms);
+        let times = (place / 1000, length.saturating_sub(place) / 1000);
+        if self.seek_times.replace(times) == Some(times) {
+            return;
+        }
+        let glyphs = self.lay_times(times);
+        if glyphs.len() == self.seek_glyphs.row_count() {
+            for (at, glyph) in glyphs.into_iter().enumerate() {
+                if self.seek_glyphs.row_data(at).as_ref() != Some(&glyph) {
+                    self.seek_glyphs.set_row_data(at, glyph);
+                }
+            }
+        } else {
+            self.seek_glyphs.set_vec(glyphs);
+        }
+    }
+
+    /// The time gone at the grown bar's left end and the time left at its
+    /// right, every figure in a place of its own as wide as the widest, so
+    /// that they do not jump about while they run.
+    fn lay_times(&self, (gone, left): (u32, u32)) -> Vec<Glyph> {
+        let [figure, colon, minus] = self.metrics.glyphs;
+        let width = |c: char| match c {
+            ':' => colon,
+            '-' => minus,
+            _ => figure,
+        };
+        let gone = clock_text(gone * 1000);
+        let left = format!("-{}", clock_text(left * 1000));
+        let far = self.metrics.now_seek_w - left.chars().map(width).sum::<f32>();
+        let mut glyphs = Vec::new();
+        for (text, mut x, faint) in [(gone, 0.0, false), (left, far, true)] {
+            for c in text.chars() {
+                glyphs.push(Glyph {
+                    text: c.to_string().into(),
+                    x,
+                    width: width(c),
+                    faint,
+                });
+                x += width(c);
+            }
+        }
+        glyphs
+    }
+
     /// Takes a bar's level along with a finger on it. It goes by as much as
     /// the finger went, from where it was. Returns true if the finger is on
     /// a bar.
@@ -1771,6 +2024,9 @@ impl Ui {
         self.frosted = None;
         self.pressing = None;
         self.slide = None;
+        if self.grip.take().is_some() {
+            self.app.end_choosing(false);
+        }
         if self.typing.take().is_some() {
             self.view.set_key_pressed(-1);
         }
@@ -1900,6 +2156,7 @@ impl Ui {
         }
         self.take_in();
         self.sync_player();
+        self.sync_seek(elapsed_ms);
         self.sync_scroll();
         self.sync_volume();
         self.sync_battery();
@@ -2580,8 +2837,13 @@ impl Ui {
             let wanted = open.then_some((album, false));
             if wanted != self.shown_setting {
                 self.shown_setting = wanted;
-                let ground = open.then(|| self.stand_in(tint));
-                self.view.set_now_glow(ground.unwrap_or_default());
+                let (ground, bare) = if open {
+                    self.stand_in(tint)
+                } else {
+                    Default::default()
+                };
+                self.view.set_now_glow(ground);
+                self.view.set_now_bare(bare);
             }
             return;
         }
@@ -2601,6 +2863,7 @@ impl Ui {
                 self.view
                     .set_now_cover(setting.cover.clone().unwrap_or_default());
                 self.view.set_now_glow(setting.ground.clone());
+                self.view.set_now_bare(setting.bare.clone());
                 self.shown_setting = Some((album, true));
             }
         } else if open && shown.is_none_or(|(of, _)| of != album) {
@@ -2613,10 +2876,11 @@ impl Ui {
                 self.hold = Some(hold);
                 return;
             }
-            let ground = self.stand_in(tint);
+            let (ground, bare) = self.stand_in(tint);
             self.view.set_now_has_cover(false);
             self.view.set_now_cover(slint::Image::default());
             self.view.set_now_glow(ground);
+            self.view.set_now_bare(bare);
             self.shown_setting = Some((album, false));
         }
         if let Some(hold) = self.hold.take()
@@ -2632,12 +2896,15 @@ impl Ui {
         }
     }
 
-    /// Now Playing's ground in the album's colour, all made at once.
-    fn stand_in(&self, tint: Tint) -> slint::Image {
+    /// Now Playing's ground in the album's colour, all made at once, and what
+    /// of it lies under the play mode's block.
+    fn stand_in(&self, tint: Tint) -> (slint::Image, slint::Image) {
         let theme = self.view.global::<Theme>();
         let mut ground = glass::glow(tint, art_place(&theme));
-        glass::lay(&glass_blocks(&theme), &mut ground);
-        glass::picture(&ground)
+        let blocks = glass_blocks(&theme);
+        let bare = glass::part(&ground, &blocks[2]);
+        glass::lay(&blocks, &mut ground);
+        (glass::picture(&ground), bare)
     }
 
     /// Pushes playback state into the Slint properties. Values are rounded to
@@ -2749,15 +3016,9 @@ impl Ui {
             self.shown_track = Some(texts.map(String::clone));
         }
 
-        let bar_width = self.metrics.now_bar_w;
-        let fraction = if state.duration_ms == 0 {
-            0.0
-        } else {
-            state.position_ms as f32 / state.duration_ms as f32
-        };
-        self.view.set_progress_px((fraction * bar_width).floor());
-        self.view.set_elapsed(clock_text(state.position_ms).into());
-        let left = state.duration_ms.saturating_sub(state.position_ms);
+        let place = self.app.choosing().unwrap_or(state.position_ms);
+        self.view.set_elapsed(clock_text(place).into());
+        let left = state.duration_ms.saturating_sub(place);
         self.view
             .set_remaining(format!("-{}", clock_text(left)).into());
     }
@@ -2768,7 +3029,10 @@ impl Ui {
         let now = self.clock_ms.get();
         let on_now_playing = self.view.get_screen() == 1;
         let run = self.title_runs[usize::from(on_now_playing)] as u64;
-        let moving = self.transition.is_some() || self.hold.is_some() || self.pull.is_some();
+        let moving = self.transition.is_some()
+            || self.hold.is_some()
+            || self.pull.is_some()
+            || self.bar_end.is_some();
         let seen = self.app.screen_on() && self.view.get_screen() != 2;
         let gone = now - self.scroll_from;
         let at_rest = gone < SCROLL_REST_MS;

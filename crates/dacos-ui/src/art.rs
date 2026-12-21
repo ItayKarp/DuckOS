@@ -42,6 +42,8 @@ pub(crate) struct Thumb {
 pub(crate) struct Setting {
     pub cover: Option<Image>,
     pub ground: Image,
+    /// What lies under the last block, without its glass.
+    pub bare: Image,
 }
 
 /// Where things are on Now Playing.
@@ -239,10 +241,12 @@ impl Shelf {
             }
             Making::NoCover => Making::Ground(None, glass::glow(slot.tint, layout.art)),
             Making::Ground(cover, mut ground) => {
+                let bare = glass::part(&ground, &layout.blocks[2]);
                 glass::lay(&layout.blocks, &mut ground);
                 Making::Ready(Setting {
                     cover,
                     ground: glass::picture(&ground),
+                    bare,
                 })
             }
             done @ (Making::Asked | Making::Ready(_)) => done,

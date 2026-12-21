@@ -44,6 +44,8 @@ const ASK_AGAIN: Duration = Duration::from_millis(50);
 /// follows with nothing between them. Opening a file reads its headers and
 /// its first sound, which can take longer than the card holds.
 const AHEAD_MS: u32 = 10_000;
+/// The last place in a track that can be gone to is this long before its end.
+const LAST_PLACE_MS: u32 = 500;
 
 /// After a change of level the next one waits this many times as long as it
 /// took, while music plays. Setting the level is done by the thread that
@@ -74,6 +76,17 @@ pub enum Request {
     /// Back to the start of the track, or to the one before it. After the
     /// end of the queue: play the track it rests on again.
     Previous,
+    /// Go to `position_ms` of the track at `index` of the queue the `play`th
+    /// `Play` brought, and carry on, or stay paused, there. If another track
+    /// is on by then, nothing: the place was chosen in this one.
+    Seek {
+        play: u64,
+        index: usize,
+        position_ms: u32,
+    },
+    /// While it is on, the track that is on is not left at its end: somebody
+    /// is choosing a place in it.
+    Stay(bool),
     /// Changes what comes after the track that is on, which plays on.
     Mode(PlayMode),
     /// This many steps louder (or, negative, quieter).
@@ -128,6 +141,8 @@ pub struct Status {
     /// How many `Play` requests have been taken up. A reader that has just
     /// sent one can tell from this whether the rest describes it yet.
     pub plays: u64,
+    /// How many `Seek` requests have been taken up, for the same reason.
+    pub seeks: u64,
 }
 
 struct Shared {
@@ -268,6 +283,12 @@ struct Worker {
     /// Files in a row that could not be played, or not for long.
     broken: u32,
     decoder: Option<Decoder>,
+    /// The current track's file, open, to go on from another place in it.
+    kept: Option<Decoder>,
+    /// The track is not to be left at its end.
+    staying: bool,
+    /// It waits there, played out.
+    rested: bool,
     /// The track after it, opened before it is wanted.
     ahead: Option<Ahead>,
     /// What the output was last started for: rate, channels, wide.
@@ -295,6 +316,7 @@ struct Worker {
     /// Why the sound device could not be opened, while it could not.
     no_output: Option<String>,
     plays: u64,
+    seeks: u64,
 }
 
 impl Worker {
@@ -317,6 +339,9 @@ impl Worker {
             order: Order::new(seed()),
             broken: 0,
             decoder: None,
+            kept: None,
+            staying: false,
+            rested: false,
             ahead: None,
             setup: None,
             flowing: false,
@@ -332,6 +357,7 @@ impl Worker {
             error: None,
             no_output: None,
             plays: 0,
+            seeks: 0,
         }
     }
 
@@ -377,6 +403,7 @@ impl Worker {
                 dropouts: self.output.as_ref().map_or(0, |o| o.dropouts()),
                 error: self.error.clone(),
                 plays: self.plays,
+                seeks: self.seeks,
             };
         }
     }
@@ -384,6 +411,7 @@ impl Worker {
     /// Leaves the current track, and notes how it ended if it was begun.
     fn close(&mut self, end: End) {
         self.decoder = None;
+        self.kept = None;
         self.to_open = false;
         let played_ms = self.heard_ms();
         if let Ok(mut shared) = self.shared.lock()
@@ -400,6 +428,8 @@ impl Worker {
     /// The track the order is at is the one to play now, from its start.
     fn begin(&mut self) {
         self.decoder = None;
+        self.kept = None;
+        self.rested = false;
         self.to_open = true;
         self.paused = false;
         self.from_ms = 0;
@@ -414,6 +444,34 @@ impl Worker {
         let heard = self.heard_ms();
         self.begin();
         self.heard_before_ms = heard;
+    }
+
+    /// Goes on from `position_ms` of the current track, or waits there if it
+    /// is paused, or at rest after its end. Like starting it again, that is
+    /// not leaving it. The file stays open, so nothing of it but the new
+    /// place has to be read.
+    fn seek(&mut self, position_ms: u32) {
+        let loaded = self.loaded();
+        let (paused, heard) = (self.paused || !loaded, self.heard_ms());
+        let (length_ms, decoder) = (self.length_ms, self.decoder.take().or(self.kept.take()));
+        if decoder.is_some() {
+            self.silence();
+        }
+        self.begin();
+        self.kept = decoder;
+        self.paused = paused;
+        self.length_ms = length_ms;
+        self.from_ms = if length_ms > 0 {
+            position_ms.min(length_ms.saturating_sub(LAST_PLACE_MS))
+        } else {
+            position_ms
+        };
+        if loaded {
+            self.heard_before_ms = heard;
+        } else {
+            self.error = None;
+            self.broken = 0;
+        }
     }
 
     /// Plays the track the queue rests on again, after it has ended or
@@ -483,21 +541,32 @@ impl Worker {
             if !again {
                 self.started = SystemTime::now();
             }
-            let mut opened = self
-                .opened_ahead(&path)
-                .unwrap_or_else(|| Decoder::open(&path));
-            if self.from_ms > 0
-                && let Ok(decoder) = opened.as_mut()
-            {
-                match decoder.seek(self.from_ms) {
-                    Ok(there) => self.from_ms = there,
-                    // The file is another one by now, or cannot do it.
-                    Err(_) => {
-                        self.from_ms = 0;
-                        opened = Decoder::open(&path);
+            // One that is open already is somewhere in the middle.
+            let kept = self
+                .kept
+                .take()
+                .and_then(|mut kept| kept.seek(self.from_ms).ok().map(|there| (kept, there)));
+            let opened = if let Some((decoder, there)) = kept {
+                self.from_ms = there;
+                Ok(decoder)
+            } else {
+                let mut opened = self
+                    .opened_ahead(&path)
+                    .unwrap_or_else(|| Decoder::open(&path));
+                if self.from_ms > 0
+                    && let Ok(decoder) = opened.as_mut()
+                {
+                    match decoder.seek(self.from_ms) {
+                        Ok(there) => self.from_ms = there,
+                        // The file is another one by now, or cannot do it.
+                        Err(_) => {
+                            self.from_ms = 0;
+                            opened = Decoder::open(&path);
+                        }
                     }
                 }
-            }
+                opened
+            };
             let decoder = match opened {
                 Ok(decoder) => decoder,
                 Err(why) => {
@@ -627,7 +696,7 @@ impl Worker {
     fn obey(&mut self, request: Request) -> bool {
         if !matches!(
             request,
-            Request::Mode(_) | Request::Volume(_) | Request::VolumeTo(_)
+            Request::Mode(_) | Request::Volume(_) | Request::VolumeTo(_) | Request::Stay(_)
         ) {
             // Whatever happens next, the sound has not gone on unbroken.
             self.flowing = false;
@@ -715,6 +784,17 @@ impl Worker {
                     self.play_again();
                 }
             }
+            Request::Seek {
+                play,
+                index,
+                position_ms,
+            } => {
+                self.seeks += 1;
+                if play == self.plays && index == self.order.index() && !self.queue.is_empty() {
+                    self.seek(position_ms);
+                }
+            }
+            Request::Stay(on) => self.staying = on,
             Request::Mode(mode) => self.order.set_mode(mode),
             Request::VolumeTo(step) => self.level_due |= self.volume.set(step),
             Request::Volume(steps) => {
@@ -868,11 +948,20 @@ impl Worker {
                     self.frames += frames;
                     self.look_ahead();
                 }
+                Ok(None) if self.staying => {
+                    // A place in it is being chosen: it is not to go away
+                    // under the finger. What comes next starts afresh.
+                    if !std::mem::replace(&mut self.rested, true) {
+                        let _ = output.finish();
+                        self.setup = None;
+                    }
+                    self.waiting = self.inbox.recv_timeout(ASK_AGAIN).ok();
+                }
                 Ok(None) => {
                     // The end of the track: on to the next, or stop.
                     self.broken = 0;
                     let goes_on = self.order.go_on();
-                    if !goes_on {
+                    if !goes_on && !self.rested {
                         let _ = output.finish();
                     }
                     self.close(End::Finished);

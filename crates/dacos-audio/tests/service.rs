@@ -995,3 +995,216 @@ fn real_songs_are_sought_in() {
     }
     println!("{} songs, at most {worst} ms beside", songs.len());
 }
+
+/// What an output was given from its last start on.
+#[derive(Default)]
+struct Given {
+    starts: u32,
+    first: Option<i16>,
+    muted: bool,
+}
+
+/// Keeps the first sample after each start: in the files made here, that says
+/// where in the song it is.
+struct Listens(Arc<Mutex<Given>>);
+
+impl Output for Listens {
+    fn start(&mut self, _rate: u32, _channels: u16, _wide: bool) -> Result<(), String> {
+        let mut given = self.0.lock().unwrap();
+        (given.starts, given.first, given.muted) = (given.starts + 1, None, false);
+        Ok(())
+    }
+
+    fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(4));
+        let mut given = self.0.lock().unwrap();
+        assert!(!given.muted, "nothing is played into a pause");
+        if let Samples::S16(samples) = samples {
+            given.first = given.first.or(samples.first().copied());
+        }
+        Ok(())
+    }
+
+    fn set_attenuation(&mut self, _attenuation: u8) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        self.0.lock().unwrap().muted = true;
+        Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        self.0.lock().unwrap().muted = false;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn listening() -> (Service, Arc<Mutex<Given>>) {
+    let given = Arc::new(Mutex::new(Given::default()));
+    let for_output = given.clone();
+    let service = Service::spawn(
+        move || Ok(Box::new(Listens(for_output.clone())) as Box<dyn Output>),
+        Volume::new(20, 40),
+    );
+    (service, given)
+}
+
+fn seek(index: usize, position_ms: u32) -> Request {
+    Request::Seek {
+        play: 1,
+        index,
+        position_ms,
+    }
+}
+
+/// The place a song is at when it is heard from there on, in ms, as far as
+/// a sample can say: it comes round every 8,192 ms.
+fn place(first: i16) -> u32 {
+    u32::from(first as u16) / 8
+}
+
+#[test]
+fn a_place_in_a_song_is_gone_to_and_the_song_goes_on_from_there() {
+    let (service, given) = listening();
+    let queue = vec![wav("place-1.wav", 60.0), wav("place-2.wav", 60.0)];
+    service.send(Request::Play { queue, start: 0 });
+    wait(&service, "it to play", |s| s.position_ms > 300);
+
+    // Forwards and back, and to its very beginning. What is heard there is
+    // what the status says.
+    for (count, to) in [(1, 40_000), (2, 12_345), (3, 0)] {
+        service.send(seek(0, to));
+        let status = wait(&service, "the place", |s| {
+            s.seeks == count && given.lock().unwrap().first.is_some()
+        });
+        let there = status.position_ms;
+        assert!(
+            (to.saturating_sub(200)..to + 1_500).contains(&there),
+            "{status:?}"
+        );
+        assert!(status.playing && status.index == 0 && status.length_ms == 60_000);
+        let given = given.lock().unwrap();
+        assert_eq!(given.starts, 1 + count as u32);
+        let first = place(given.first.unwrap());
+        let asked = to % 8_192;
+        assert!(first.abs_diff(asked) <= 160, "heard {first}, asked {asked}");
+    }
+    assert!(service.take_played().is_empty(), "the song was never left");
+
+    // Only what was heard counts, not what was passed over.
+    service.send(seek(0, 50_000));
+    let status = wait(&service, "the place", |s| s.position_ms > 50_500);
+    assert!(status.playing);
+    service.send(Request::Next);
+    let mut played = Vec::new();
+    wait(&service, "the next song", |s| {
+        played.extend(service.take_played());
+        s.index == 1 && !played.is_empty()
+    });
+    assert_eq!((played.len(), &played[0].end), (1, &End::Skipped));
+    assert!(
+        (800..20_000).contains(&played[0].played_ms),
+        "{} ms",
+        played[0].played_ms
+    );
+}
+
+#[test]
+fn a_paused_song_waits_at_the_place_it_was_sent_to() {
+    let (service, given) = listening();
+    let queue = vec![wav("still-1.wav", 30.0), wav("still-2.wav", 1.0)];
+    service.send(Request::Play { queue, start: 0 });
+    wait(&service, "it to play", |s| s.position_ms > 300);
+    service.send(Request::Toggle);
+    wait(&service, "the pause", |s| !s.playing);
+    // Two in a row: the last one counts.
+    service.send(seek(0, 5_000));
+    service.send(seek(0, 20_000));
+    let status = wait(&service, "the place", |s| s.seeks == 2);
+    assert_eq!((status.loaded, status.playing), (true, false));
+    assert_eq!((status.position_ms, status.length_ms), (20_000, 30_000));
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(service.status().position_ms, 20_000);
+    assert_eq!(given.lock().unwrap().starts, 1, "it is quiet");
+    service.send(Request::Toggle);
+    let status = wait(&service, "it to go on", |s| {
+        s.playing && given.lock().unwrap().starts == 2 && s.position_ms > 20_100
+    });
+    assert!(status.position_ms < 23_000);
+
+    // Played to the end of the queue it rests there; the place it is sent
+    // to is one to go on from, when somebody presses Play.
+    service.send(Request::Next);
+    wait(&service, "the end", |s| s.index == 1 && !s.loaded);
+    service.send(seek(1, 400));
+    let status = wait(&service, "the place", |s| s.seeks == 3);
+    assert_eq!((status.loaded, status.playing), (true, false));
+    assert_eq!(status.position_ms, 400);
+    service.take_played();
+    service.send(Request::Toggle);
+    let mut played = Vec::new();
+    wait(&service, "it to end again", |s| {
+        played.extend(service.take_played());
+        !s.loaded && !played.is_empty()
+    });
+    assert_eq!((played[0].index, &played[0].end), (1, &End::Finished));
+    assert!(played[0].played_ms <= 800, "{}", played[0].played_ms);
+}
+
+#[test]
+fn a_place_in_a_song_that_is_no_longer_on_is_nothing() {
+    let (service, _given) = listening();
+    let queue = vec![wav("gone-1.wav", 30.0), wav("gone-2.wav", 30.0)];
+    service.send(Request::Play {
+        queue: queue.clone(),
+        start: 0,
+    });
+    service.send(Request::Next);
+    service.send(seek(0, 20_000));
+    let status = wait(&service, "the request", |s| s.seeks == 1);
+    assert_eq!(status.index, 1);
+    assert!(status.position_ms < 5_000, "{status:?}");
+    // Nor in another queue.
+    service.send(Request::Play { queue, start: 0 });
+    service.send(seek(0, 20_000));
+    let status = wait(&service, "the request", |s| s.seeks == 2);
+    assert!(status.position_ms < 5_000, "{status:?}");
+}
+
+#[test]
+fn a_song_is_not_left_at_its_end_while_a_place_in_it_is_chosen() {
+    let (service, given) = listening();
+    let queue = vec![wav("stay-1.wav", 1.0), wav("stay-2.wav", 30.0)];
+    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Stay(true));
+    let at_end = |s: &Status| s.position_ms == 1_000;
+    wait(&service, "its end", at_end);
+    std::thread::sleep(Duration::from_millis(150));
+    let status = service.status();
+    assert_eq!(
+        (status.index, status.loaded, status.playing),
+        (0, true, true)
+    );
+    assert!(service.take_played().is_empty());
+
+    // Back into it: it plays from there, and ends as any song does.
+    service.send(seek(0, 200));
+    wait(&service, "the place", |s| s.seeks == 1);
+    wait(&service, "its end once more", at_end);
+    // Let go of there, the next one comes, from its start.
+    service.send(Request::Stay(false));
+    wait(&service, "the next song", |s| {
+        s.index == 1 && s.position_ms > 300
+    });
+    let given = given.lock().unwrap();
+    assert_eq!(given.starts, 3, "after its end it starts afresh");
+    assert_eq!(given.first, Some(0));
+    drop(given);
+    let played = service.take_played();
+    assert_eq!((played.len(), &played[0].end), (1, &End::Finished));
+}

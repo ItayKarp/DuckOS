@@ -384,7 +384,7 @@ Apple's physical sizes do not fit: at about 200 ppi a true 44 pt target is 54 px
 | Type | Large title 28 px bold · body 17 px · secondary 13 px · nothing below 12 px |
 | Corner radii | Thumbnails 8 px · focus bar 12 px · large art and mini player 14 px · blocks and cards 17–18 px |
 | Separators | 1 px, inset to the text edge |
-| Scrubber / volume | Scrubber 6 px with the times beside it, volume 4 px; thumb appears on touch, 44 px hit area (planned) |
+| Scrubber / volume | Scrubber 6 px with the times beside it; held, 12 px and the page's width, no thumb, with the time gone and the time left at 22 px over its ends (2026-12-21); to a finger it is all the room between the song's names and the blocks, and for one that goes sideways from the artist's line to the middle of the blocks |
 
 **Rules:** one typeface, hierarchy from weight and size (no light weights). Dark by default. One original accent colour, used only for interactive or selected things. Secondary text by opacity. Chevrons for drill-down. Album art is the hero; chrome recedes. Tabular digits for time.
 
@@ -527,12 +527,13 @@ A reviewer found the V1's touchscreen responsive but too small to enjoy, so **bu
 | Key | In lists | On Now Playing / screen off |
 |---|---|---|
 | Volume Up / Down | Volume | Volume |
-| Previous / Next | Move focus up / down, accelerating on hold | Previous / next track; hold = seek |
+| Previous / Next | Move focus up / down, accelerating on hold | Previous / next track; hold = seek, 10 s at a time, and the song goes there when the key is let go |
 | Play | Select | Play / pause |
 | Play (long press) | Back | Back to the list |
 | Power (short) | Screen off + touch locked; buttons stay live | Same |
 | Power (long) | Power menu | Power menu |
 
+- **A place in the song** (2026-12-21; the look is the owner's choice of four, "two times above"). The finger chooses, and the song goes there when it is lifted: what plays is never cut to pieces on the way, and Bluetooth, which answers late, is asked once. Put down near the place the finger holds it where it is; elsewhere on the bar the place comes to it. From then on the finger is the bar's until it is lifted, wherever it goes: no swipe counts. The last two seconds cannot be chosen, and the song does not end while it is held. A skip key held chooses in the same way.
 - **Shuffle and loop are one button** (the owner's choice, 2026-12-19): in order → shuffle → loop → loop one. One button cannot have shuffle and loop on together, so shuffle does not end: when every song has played it mixes them again. Cycling past a mode changes only what comes next, never the song that is on. It is a touch button only; no key has it.
 - **Like and hide** (2026-12-20, the owner's choice of three layouts: "heart by the title"). A heart beside the play mode's block on Now Playing likes the song that is on, or takes the like back; the title's room is 30 px narrower for it, and a long title scrolls as before. A finger held on the heart for 450 ms, or on a song in any list, opens a page of the song's own, as the Bluetooth device's page is one: Like or Unlike, Not for This Mix (only for a song of the mix it plays from or is listed in), Hide or Show This Song, and Hide or Show the artist. Held on an artist in Artists, the page has the artist's line only. Choosing one says it and goes back. A held press is timed by the renderer, as the panel's switches are (`Ui::sync_pressing`), and lifting the finger after it is no tap. No key has any of it.
 - **What a hide does** (the owner's choice, 2026-12-20: "stay, greyed out"). A hidden song, or every song of a hidden artist, stays in the library lists, greyed (`Tone::Muted`), and still plays when it is chosen. It never comes up by itself: a queue made from a list leaves it out, and one that already has it passes it when it comes, forward, or back after Previous. A song hidden while it plays is left at once for the next; so is a song said to be not for the mix it plays from, which is greyed in that mix and left out of it, and nowhere else. The model keeps all of it in `Taste` (`taste.rs`), made at the start from the log.

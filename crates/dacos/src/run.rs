@@ -9,8 +9,7 @@
 //! index, the log and the day's mixes are kept in a folder of DACOS's own
 //! on the card (`.dacos`).
 //!
-//! What it is not yet: seeking is ignored, and it runs beside the stock
-//! player, which must be paused first.
+//! Beside the stock player, that must be paused first.
 
 // Off the player only the tests use most of this: there is no panel to run on.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
@@ -91,6 +90,18 @@ pub struct RealPlayer {
     keep_in_ms: Option<u32>,
     /// Tells Bluetooth headphones whether music plays.
     announcer: Option<Announcer>,
+    seeks_sent: u64,
+    /// A place gone to that the audio thread has not taken up yet.
+    sought: Option<Sought>,
+}
+
+/// A place in a song that was asked for.
+#[derive(Debug, Clone, Copy)]
+struct Sought {
+    /// What the audio thread's count of `Seek` requests reads once it has it.
+    count: u64,
+    track: TrackId,
+    position_ms: u32,
 }
 
 /// What headphones are told of this state.
@@ -172,6 +183,8 @@ impl RealPlayer {
             kept: Last::default(),
             keep_in_ms: None,
             announcer: None,
+            seeks_sent: 0,
+            sought: None,
         }
     }
 
@@ -442,7 +455,14 @@ impl RealPlayer {
         } else {
             length_ms
         };
-        self.state.position_ms = if status.loaded {
+        // A place that was gone to counts from the moment it was asked for: the
+        // bar must not go back while the audio thread is on its way there.
+        self.sought = self
+            .sought
+            .filter(|sought| status.seeks < sought.count && sought.track == track);
+        self.state.position_ms = if let Some(sought) = self.sought {
+            sought.position_ms
+        } else if status.loaded {
             status.position_ms.min(self.state.duration_ms)
         } else if status.error.is_none() {
             // Played to the end of the queue: it rests there.
@@ -532,8 +552,26 @@ impl Player for RealPlayer {
         self.service.send(Request::Previous);
     }
 
-    fn seek_by(&mut self, _seconds: i32) {
-        // Not built yet: the audio thread cannot seek.
+    fn seek_to(&mut self, position_ms: u32) {
+        let Some(track) = self.state.track else {
+            return;
+        };
+        self.seeks_sent += 1;
+        self.sought = Some(Sought {
+            count: self.seeks_sent,
+            track,
+            position_ms,
+        });
+        self.state.position_ms = position_ms;
+        self.service.send(Request::Seek {
+            play: self.plays_sent,
+            index: self.at_sent,
+            position_ms,
+        });
+    }
+
+    fn stay(&mut self, on: bool) {
+        self.service.send(Request::Stay(on));
     }
 
     fn volume_by(&mut self, steps: i8) {
@@ -1561,6 +1599,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
         folder
+    }
+
+    #[test]
+    fn the_place_that_was_asked_for_shows_at_once_and_never_goes_back() {
+        let paths = HashMap::from([(10, wav("seek-1.wav", 60)), (11, wav("seek-2.wav", 60))]);
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let mut player = RealPlayer::new(service, paths);
+        player.seek_to(5_000);
+        assert_eq!(player.state().track, None, "with no song it is nothing");
+        player.play_queue(vec![(10, 60_000), (11, 60_000)], 0, PlayedFrom::Library);
+        // Before the audio thread has said a word about the queue.
+        player.seek_to(20_000);
+        assert_eq!(player.state().position_ms, 20_000);
+        for to in [40_000, 10_000, 30_000] {
+            let on = until(&mut player, "it to play", |s| s.playing);
+            assert_eq!(on.track, Some(10));
+            player.seek_to(to);
+            let mut before = player.state().position_ms;
+            assert_eq!(before, to);
+            for _ in 0..40 {
+                player.tick(5);
+                let now = player.state().position_ms;
+                // The place is a block's beginning, a little before it.
+                assert!(now + 200 >= before && now < to + 20_000, "{before}, {now}");
+                before = now;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // A song that is skipped to is not at the place of the one before.
+        player.seek_to(50_000);
+        player.next();
+        let next = until(&mut player, "the next song", |s| s.track == Some(11));
+        assert!(next.position_ms < 10_000, "{next:?}");
     }
 
     #[test]

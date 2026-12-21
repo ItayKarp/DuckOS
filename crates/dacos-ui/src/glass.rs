@@ -347,8 +347,19 @@ fn between(at: usize, points: usize) -> (usize, usize, i32) {
 /// `frame` as the toolkit takes pictures. It draws this one back as exactly
 /// the pixels it was made from.
 pub(crate) fn picture(frame: &[u16]) -> Image {
-    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(WIDTH as u32, HEIGHT as u32);
-    for (to, &from) in buffer.make_mut_slice().iter_mut().zip(frame) {
+    cut(frame, 0, 0, WIDTH, HEIGHT)
+}
+
+/// The part of a frame under a card.
+pub(crate) fn part(frame: &[u16], card: &Card) -> Image {
+    cut(frame, card.x, card.y, card.width, card.height)
+}
+
+fn cut(frame: &[u16], left: usize, top: usize, width: usize, height: usize) -> Image {
+    let mut buffer = SharedPixelBuffer::<Rgb8Pixel>::new(width as u32, height as u32);
+    let lines = frame.as_chunks::<WIDTH>().0.iter().skip(top);
+    let pixels = lines.flat_map(|line| &line[left..left + width]);
+    for (to, &from) in buffer.make_mut_slice().iter_mut().zip(pixels) {
         let [r, g, b] = rgb565_to_rgb888(from);
         *to = Rgb8Pixel { r, g, b };
     }

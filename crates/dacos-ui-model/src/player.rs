@@ -54,7 +54,13 @@ pub trait Player {
     /// Back to the start of the track, or to the one before. At rest after
     /// the end of the queue, plays the last track again.
     fn previous(&mut self);
-    fn seek_by(&mut self, seconds: i32);
+    /// Goes to a place in the track that is on. It plays on from there, or
+    /// stays paused there. At rest after the end of the queue, the last
+    /// track waits there. [`state`](Player::state) gives that place at once.
+    fn seek_to(&mut self, position_ms: u32);
+    /// While `on`, the track that is on is not left at its end: a place in
+    /// it is being chosen.
+    fn stay(&mut self, _on: bool) {}
     fn volume_by(&mut self, steps: i8);
     /// Sets it to a level, 0..=100: a finger on a volume bar.
     fn set_volume(&mut self, level: u8);
@@ -77,6 +83,7 @@ pub struct FakePlayer {
     order: Order,
     position_ms: u32,
     playing: bool,
+    staying: bool,
     volume: u8,
 }
 
@@ -87,6 +94,7 @@ impl Default for FakePlayer {
             order: Order::new(1),
             position_ms: 0,
             playing: false,
+            staying: false,
             volume: 40,
         }
     }
@@ -171,10 +179,13 @@ impl Player for FakePlayer {
         }
     }
 
-    fn seek_by(&mut self, seconds: i32) {
+    fn seek_to(&mut self, position_ms: u32) {
         let duration = self.queue.get(self.order.index()).map_or(0, |&(_, d)| d);
-        let target = i64::from(self.position_ms) + i64::from(seconds) * 1000;
-        self.position_ms = target.clamp(0, i64::from(duration)) as u32;
+        self.position_ms = position_ms.min(duration);
+    }
+
+    fn stay(&mut self, on: bool) {
+        self.staying = on;
     }
 
     fn volume_by(&mut self, steps: i8) {
@@ -200,6 +211,9 @@ impl Player for FakePlayer {
             let remaining = duration.saturating_sub(self.position_ms);
             if left < remaining {
                 self.position_ms += left;
+                left = 0;
+            } else if self.staying {
+                self.position_ms = duration;
                 left = 0;
             } else {
                 left -= remaining;
@@ -319,9 +333,9 @@ mod tests {
     #[test]
     fn seeking_and_volume_are_clamped() {
         let mut p = player();
-        p.seek_by(-10);
-        assert_eq!(p.state().position_ms, 0);
-        p.seek_by(60);
+        p.seek_to(4_000);
+        assert_eq!(p.state().position_ms, 4_000);
+        p.seek_to(60_000);
         assert_eq!(p.state().position_ms, 10_000);
         for _ in 0..100 {
             p.volume_by(1);
