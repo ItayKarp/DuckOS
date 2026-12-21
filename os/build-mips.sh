@@ -21,7 +21,7 @@ NIGHTLY=nightly-2026-12-17
 TARGET=mipsel-unknown-linux-gnu
 # Everything meant to run on the player. The simulator and the Mac companion
 # are left out.
-CRATES="-p dacos-events -p dacos-rec -p dacos-library -p dacos-daily -p dacos-ui-model -p dacos-ui -p dacos"
+CRATES="-p dacos-events -p dacos-rec -p dacos-library -p dacos-fetch -p dacos-daily -p dacos-ui-model -p dacos-ui -p dacos"
 
 cd "$(dirname "$0")/.."
 

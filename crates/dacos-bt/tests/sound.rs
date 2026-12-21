@@ -24,7 +24,7 @@ use dacos_bt::{BluealsaOutput, Message, SoundConfig, Value};
 const TAKES_VOLUME: &str = "35870900000A4F49110C090001350319110C0900020A000000000900043510350619010009001735061900170901040900053503191002090006352409656E09006A09010009667209006A09011009646509006A090120096A6109006A09013009000808FF0900093508350619110E090105090100250C415652435020546172676574090311090002";
 const SAYS_IT_PLAYS_TOO: &str = "35610900000A00010006090001350319110C0900043510350619010009001735061900170901040900053503191002090006350909656E09006A09010009000808FF0900093508350619110E0901060901002509415652435020544700090311090003";
 
-const PCM_PATH: &str = "/org/bluealsa/hci0/dev_34_0E_22_BD_75_BE/a2dpsrc/sink";
+const PCM_PATH: &str = "/org/bluealsa/hci0/dev_AA_00_00_00_00_0A/a2dpsrc/sink";
 
 #[derive(Default)]
 struct Fake {
@@ -66,7 +66,7 @@ fn objects(fake: &Fake) -> Value {
             let pcm = Value::properties(vec![
                 (
                     "Device",
-                    Value::Path("/org/bluez/hci0/dev_34_0E_22_BD_75_BE".into()),
+                    Value::Path("/org/bluez/hci0/dev_AA_00_00_00_00_0A".into()),
                 ),
                 ("Transport", Value::Str("A2DP-source".into())),
                 ("Mode", Value::Str(mode.into())),
@@ -90,7 +90,7 @@ fn objects(fake: &Fake) -> Value {
         // A direction that cannot be played to comes first, to be passed over.
         entries.push(line(
             "source",
-            "/org/bluealsa/hci0/dev_34_0E_22_BD_75_BE/a2dpsnk/source",
+            "/org/bluealsa/hci0/dev_AA_00_00_00_00_0A/a2dpsnk/source",
         ));
         entries.push(line("sink", PCM_PATH));
     }
@@ -190,7 +190,7 @@ fn serve(mut stream: UnixStream, fake: Arc<Mutex<Fake>>) {
                     // BlueZ: whether the remote control's channel is up.
                     assert_eq!(
                         call.path.as_deref(),
-                        Some("/org/bluez/hci0/dev_34_0E_22_BD_75_BE")
+                        Some("/org/bluez/hci0/dev_AA_00_00_00_00_0A")
                     );
                     assert_eq!(call.body[0].as_str(), Some("org.bluez.MediaControl1"));
                     assert_eq!(call.body[1].as_str(), Some("Connected"));
@@ -279,7 +279,7 @@ fn output_that(
         let kept = records.join("00:11:22:33:44:55/cache");
         std::fs::create_dir_all(&kept).unwrap();
         let text = format!("[General]\nName=x\n\n[ServiceRecords]\n0x00010006={record}\n");
-        std::fs::write(kept.join("34:0E:22:BD:75:BE"), text).unwrap();
+        std::fs::write(kept.join("AA:00:00:00:00:0A"), text).unwrap();
     }
     let listener = UnixListener::bind(&socket).unwrap();
     let fake = Arc::new(Mutex::new(fake));
@@ -768,6 +768,53 @@ fn a_device_that_goes_away_is_an_error_and_the_next_start_looks_again() {
     }
     output.start(44_100, 2, false).unwrap();
     assert_eq!(output.info().unwrap().rate, 48_000);
+    assert_eq!(fake.lock().unwrap().opens, 2);
+}
+
+#[test]
+fn a_pause_that_ends_at_another_rate_goes_on_at_the_right_speed() {
+    // With silence in the pause, by which the line is found to have gone.
+    let (mut output, fake) = output_that(
+        headphones(44_100),
+        Duration::from_millis(5),
+        Duration::from_secs(20),
+    );
+    output.set_attenuation(0).unwrap();
+    output.start(44_100, 2, false).unwrap();
+    output.write(Samples::S16(&ramp(100))).unwrap();
+    heard(&fake, 400);
+    output.pause().unwrap();
+    // The device goes, and comes back at another rate, as the owner's
+    // speaker does.
+    fake.lock().unwrap().cut = true;
+    std::thread::sleep(Duration::from_millis(50));
+    {
+        let mut fake = fake.lock().unwrap();
+        fake.handed.clear();
+        fake.rate = Some(22_050);
+        fake.cut = false;
+        fake.heard.clear();
+    }
+    output.resume().unwrap();
+    assert_eq!(output.info().unwrap().rate, 22_050);
+    // A tenth of a second of music, which is not silence.
+    output.write(Samples::S16(&[1_000; 2 * 4_410])).unwrap();
+    output.finish().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let heard = fake.lock().unwrap().heard.clone();
+    let samples = heard.as_chunks::<2>().0.iter();
+    let music = samples.filter(|b| i16::from_le_bytes(**b) > 500).count();
+    assert!((music / 2).abs_diff(2_205) < 60, "{} frames", music / 2);
+}
+
+#[test]
+fn a_line_let_go_of_is_opened_afresh() {
+    let (mut output, fake) = output(headphones(44_100));
+    output.set_attenuation(0).unwrap();
+    output.start(44_100, 2, false).unwrap();
+    output.release();
+    assert!(output.info().is_none());
+    output.start(44_100, 2, false).unwrap();
     assert_eq!(fake.lock().unwrap().opens, 2);
 }
 

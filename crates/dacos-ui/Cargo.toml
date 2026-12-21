@@ -3,12 +3,15 @@ name = "dacos-ui"
 description = "DACOS screens (Slint) and the pixel-exact RGB565 renderer shared by the player and the simulator"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
 dacos-ui-model.workspace = true
 # To hand Slint's pixel buffer out as plain 16-bit words without copying it.
 bytemuck = "1"
+# Codes to be scanned with a phone, to sign in to a source of music.
+qrcode = { version = "0.15", default-features = false }
 slint = { version = "1.19", default-features = false, features = ["compat-1-2", "std", "renderer-software"] }
 
 [build-dependencies]

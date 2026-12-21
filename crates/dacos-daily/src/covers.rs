@@ -74,6 +74,22 @@ impl Sources {
     }
 }
 
+/// The sources the thread works from, to be replaced when the library has
+/// changed.
+#[derive(Clone)]
+pub struct SharedSources(Arc<Mutex<Sources>>);
+
+impl SharedSources {
+    pub fn replace(&self, sources: Sources) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = sources;
+    }
+
+    fn of(&self, album: AlbumId) -> Option<(Source, String)> {
+        let sources = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        sources.of.get(&album).cloned()
+    }
+}
+
 type Wish = (AlbumId, Size);
 
 #[derive(Default)]
@@ -85,6 +101,7 @@ struct Wishes {
 
 /// The covers of the music on a card.
 pub struct CardCovers {
+    sources: SharedSources,
     wishes: Arc<(Mutex<Wishes>, Condvar)>,
     ready: Receiver<(AlbumId, Size, Option<Cover>)>,
 }
@@ -102,19 +119,22 @@ impl CardCovers {
         let wishes = Arc::new((Mutex::new(Wishes::default()), Condvar::new()));
         let (send, ready) = channel();
         let shared = wishes.clone();
+        let there = SharedSources(Arc::new(Mutex::new(sources)));
+        let sources = there.clone();
         std::thread::spawn(move || {
             begin();
             if let Some(folder) = &keep {
+                let sources = there.0.lock().unwrap_or_else(PoisonError::into_inner);
                 sources.tidy(folder);
             }
             while let Some((album, size)) = next(&shared) {
-                let cover = sources.of.get(&album).and_then(|(source, name)| {
+                let cover = there.of(album).and_then(|(source, name)| {
                     let kept = keep.as_ref().map(|folder| folder.join(name));
                     let sides = art::Sides {
                         thumb: sides.thumb,
                         full: sides.full,
                     };
-                    match art::cover(source, sides, kept.as_deref()) {
+                    match art::cover(&source, sides, kept.as_deref()) {
                         Ok(scaled) => scaled.map(|s| Cover {
                             pixels: match size {
                                 Size::Thumb => s.thumb,
@@ -132,7 +152,16 @@ impl CardCovers {
                 }
             }
         });
-        CardCovers { wishes, ready }
+        CardCovers {
+            sources,
+            wishes,
+            ready,
+        }
+    }
+
+    /// For whoever finds out that the library has changed.
+    pub fn sources(&self) -> SharedSources {
+        self.sources.clone()
     }
 }
 
@@ -261,5 +290,34 @@ mod tests {
         }
         assert_eq!(answers.len(), 2);
         assert!(answers.iter().all(|(_, _, cover)| cover.is_none()));
+    }
+
+    #[test]
+    fn a_cover_is_looked_for_where_the_library_now_says() {
+        let folder = std::env::temp_dir().join(format!("dacos-shared-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("New")).unwrap();
+        let picture = include_bytes!("../../dacos-library/tests/data/baseline.jpg");
+        std::fs::write(folder.join("New/cover.jpg"), picture).unwrap();
+        let index = |path| LibIndex::new(vec![track(1, "Moon Safari", path)]);
+        let (before, after) = (index("Old/1.flac"), index("New/1.flac"));
+        let catalog = crate::catalog(&before, None, 0, 0);
+        let sides = Sides { thumb: 4, full: 8 };
+        let sources = Sources::new(&catalog, &before, &folder);
+        let mut covers = CardCovers::start(sources, sides, None, || ());
+        let shared = covers.sources();
+        let mut answer = || {
+            covers.ask(id(&catalog, "Moon Safari"), Size::Thumb);
+            for _ in 0..500 {
+                if let Some((_, _, cover)) = covers.take() {
+                    return cover;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no answer");
+        };
+        assert!(answer().is_none());
+        shared.replace(Sources::new(&catalog, &after, &folder));
+        assert!(answer().is_some());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

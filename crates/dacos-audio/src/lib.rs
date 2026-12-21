@@ -11,7 +11,9 @@
 //!
 //! This is the first cut of the audio engine in docs/software-architecture.md
 //! §8, and a plain one: one thread decodes a packet and writes it, with no
-//! read-ahead ring and no gapless joins yet. What it does keep from the
+//! read-ahead ring. Tracks follow each other with no gap (see [`service`]);
+//! [`engine::play`], for trying files from the command line, still starts
+//! the output afresh for each. What it does keep from the
 //! design: samples stay integers from the file to the card, the card is
 //! opened at the file's own rate and width with no conversion in between,
 //! and volume is set in the DAC, never by scaling samples.
@@ -29,7 +31,7 @@ pub mod wav;
 
 pub use convert::{Converter, PIECE};
 pub use decode::{Decoder, Format};
-pub use engine::{Action, End, Output, Samples, TrackReport, play};
-pub use route::Routed;
+pub use engine::{Action, End, Output, Ready, Samples, TrackReport, play};
+pub use route::{Goes, Routed, Switch};
 pub use service::{Played, Request, Service, Status};
 pub use volume::Volume;

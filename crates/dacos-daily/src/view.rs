@@ -6,6 +6,7 @@
 //! with the slot.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
 
 use dacos_library::LibIndex;
 use dacos_library::normalize::strict;
@@ -96,6 +97,24 @@ pub fn reason_text(
     }
 }
 
+/// The numbers artists and albums go by in the catalogues of one run.
+///
+/// They mean nothing outside it, but within it they must not change when the
+/// library does: open pages, the covers at hand and the song that plays all
+/// refer to albums by number.
+#[derive(Debug, Default)]
+pub struct Ids {
+    artists: HashMap<String, u32>,
+    albums: HashMap<(String, String), u32>,
+}
+
+/// The number `key` has, or a new one. None is ever taken away, so that one
+/// past the last is always free.
+fn number<K: Eq + Hash>(numbers: &mut HashMap<K, u32>, key: K) -> u32 {
+    let free = numbers.len() as u32 + 1;
+    *numbers.entry(key).or_insert(free)
+}
+
 /// Builds the catalogue. Tracks whose files are missing are left out, and so
 /// are picks that refer to them. A song stored twice is listed once, as the
 /// track that is kept ([`LibIndex::copies`]); a pick saved under the other
@@ -106,6 +125,18 @@ pub fn reason_text(
 /// Artist"). An album belongs to its album artist. `now` and `utc_offset_s` only shape the
 /// wording of reasons ("Not played since Mar").
 pub fn catalog(index: &LibIndex, today: Option<&Today>, now: u32, utc_offset_s: i32) -> Catalog {
+    catalog_with(&mut Ids::default(), index, today, now, utc_offset_s)
+}
+
+/// The same, with the numbers artists and albums had in the catalogues made
+/// with `ids` before.
+pub fn catalog_with(
+    ids: &mut Ids,
+    index: &LibIndex,
+    today: Option<&Today>,
+    now: u32,
+    utc_offset_s: i32,
+) -> Catalog {
     let copies = index.copies();
     let visible = || {
         index
@@ -127,18 +158,14 @@ pub fn catalog(index: &LibIndex, today: Option<&Today>, now: u32, utc_offset_s: 
         .map(|(key, name)| (strict(or(name, "Unknown Artist")), key, name))
         .collect();
     ordered.sort();
-    let mut artist_id: HashMap<String, u32> = HashMap::new();
     let artists: Vec<Artist> = ordered
         .into_iter()
-        .enumerate()
-        .map(|(n, (_, key, name))| {
-            artist_id.insert(key, n as u32 + 1);
-            Artist {
-                id: n as u32 + 1,
-                name: or(name, "Unknown Artist").to_string(),
-            }
+        .map(|(_, key, name)| Artist {
+            id: number(&mut ids.artists, key),
+            name: or(name, "Unknown Artist").to_string(),
         })
         .collect();
+    let artist_id = &ids.artists;
 
     // Albums: the title and owner as first spelled, the earliest year given.
     struct Found<'a> {
@@ -162,15 +189,12 @@ pub fn catalog(index: &LibIndex, today: Option<&Today>, now: u32, utc_offset_s: 
         .map(|(key, album)| (strict(or(album.title, "Unknown Album")), key, album))
         .collect();
     ordered.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
-    let mut album_id: HashMap<(String, String), u32> = HashMap::new();
     let albums: Vec<Album> = ordered
         .into_iter()
-        .enumerate()
-        .map(|(n, (_, key, album))| {
+        .map(|(_, key, album)| {
             let tint = tint_for(&format!("{}\n{}", key.0, key.1));
-            album_id.insert(key, n as u32 + 1);
             Album {
-                id: n as u32 + 1,
+                id: number(&mut ids.albums, key),
                 artist: artist_id[&album.owner],
                 title: or(album.title, "Unknown Album").to_string(),
                 year: album.year,
@@ -179,6 +203,7 @@ pub fn catalog(index: &LibIndex, today: Option<&Today>, now: u32, utc_offset_s: 
         })
         .collect();
 
+    let album_id = &ids.albums;
     let mut sortable: Vec<(String, Track)> = visible()
         .map(|t| {
             let title = or(&t.title, "Untitled");
@@ -227,7 +252,7 @@ pub fn catalog(index: &LibIndex, today: Option<&Today>, now: u32, utc_offset_s: 
             .collect()
     });
 
-    Catalog::new(artists, albums, tracks, mixes)
+    Catalog::new(artists, albums, tracks, mixes).with_copies(copies.pairs())
 }
 
 #[cfg(test)]
@@ -314,6 +339,47 @@ mod tests {
         let theirs: Vec<&str> = c.albums_by(guests.id).map(|a| a.title.as_str()).collect();
         assert_eq!(theirs, ["Sampler"]);
         assert_eq!(c.artist_name(c.track(5).unwrap().artist), "The Guests");
+    }
+
+    #[test]
+    fn what_was_there_keeps_its_numbers_when_music_comes() {
+        let mut ids = Ids::default();
+        let mut index = index();
+        let before = catalog_with(&mut ids, &index, None, 0, 0);
+        // First of the artists, the albums and the songs.
+        index.tracks.push(track(8, "Aaa", "Aaa", "Aaa", 1));
+        let after = catalog_with(&mut ids, &index, None, 0, 0);
+        assert_eq!(after.artists()[0].name, "Aaa");
+        assert_eq!(after.albums()[0].title, "Aaa");
+        assert_eq!(after.artists()[1..], *before.artists());
+        assert_eq!(after.albums()[1..], *before.albums());
+        assert_eq!(after.tracks()[1..], *before.tracks());
+
+        // An album that goes and comes back has the number it had.
+        index.tracks[2].missing = true;
+        catalog_with(&mut ids, &index, None, 0, 0);
+        index.tracks[2].missing = false;
+        let back = catalog_with(&mut ids, &index, None, 0, 0);
+        assert_eq!(back.albums(), after.albums());
+    }
+
+    #[test]
+    fn a_song_that_became_a_copy_is_still_found() {
+        // The file with the lower id was gone, and is back.
+        let both = |missing| {
+            let mut first = track(1, "Zed", "Second", "Beta", 2);
+            first.missing = missing;
+            let copy = LibTrack {
+                id: 2,
+                missing: false,
+                ..first.clone()
+            };
+            catalog(&LibIndex::new(vec![first, copy]), None, 0, 0)
+        };
+        assert_eq!(both(true).track(2).map(|t| t.id), Some(2));
+        let now = both(false);
+        assert_eq!(now.tracks().len(), 1);
+        assert_eq!(now.track(2).map(|t| t.id), Some(1), "the one that is kept");
     }
 
     #[test]

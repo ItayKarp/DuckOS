@@ -13,6 +13,11 @@ on:
       tag:
         type: string
         required: true
+    secrets:
+      TELEGRAM_API_ID:
+        required: false
+      TELEGRAM_API_HASH:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
@@ -53,7 +58,12 @@ jobs:
           nightly=$(sed -n 's/^NIGHTLY=//p' os/build-mips.sh)
           rustup toolchain install "$nightly" --profile minimal --component rust-src
 
+      # Telegram knows DACOS by an ID that is not in the repository. Without
+      # the two secrets the program has no Telegram in it.
       - name: Build
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
         run: os/build-mips.sh
 
       # Started on an imitation of the player's processor. That it starts and

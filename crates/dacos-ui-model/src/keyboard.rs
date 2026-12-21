@@ -1,8 +1,9 @@
-//! The keyboard on the screen, for a password: which keys there are, and
+//! The keyboard on the screen, for passwords and numbers: which keys there are, and
 //! what has been typed. Where each key lies in pixels is the renderer's
 //! business.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
@@ -15,7 +16,7 @@ pub enum Key {
     Figures,
     Signs,
     Space,
-    /// Done: joins the network.
+    /// Done: joins the network, or goes on.
     Join,
 }
 
@@ -28,17 +29,24 @@ pub enum Layer {
     Capitals,
     Figures,
     Signs,
+    /// Nothing but large figures, for a number.
+    Numbers,
 }
 
 impl Layer {
     /// The keys, in four rows. Between them the layers have every character
     /// a Wi-Fi password can be made of.
     pub fn rows(self) -> [Vec<Key>; 4] {
+        if self == Layer::Numbers {
+            let row = |text: &str| text.chars().map(Key::Char).collect();
+            let last = vec![Key::Delete, Key::Char('0'), Key::Join];
+            return [row("123"), row("456"), row("789"), last];
+        }
         let (first, second, third) = match self {
             Layer::Lower => ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
             Layer::Upper | Layer::Capitals => ("QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"),
             Layer::Figures => ("1234567890", "-/:;()$&@\"", ".,?!'"),
-            Layer::Signs => ("[]{}#%^*+=", "_\\|~<>`", ".,?!'"),
+            Layer::Signs | Layer::Numbers => ("[]{}#%^*+=", "_\\|~<>`", ".,?!'"),
         };
         let chars = |text: &str| text.chars().map(Key::Char).collect::<Vec<_>>();
         let (beside, switch) = match self {
@@ -63,12 +71,67 @@ impl Layer {
     }
 }
 
-/// A password being typed.
+/// What is typed on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wanted {
+    /// The password of a Wi-Fi network.
+    Network,
+    /// To sign in to a source: a phone number, the code that was sent, and
+    /// the account's password.
+    Phone,
+    Code,
+    Password,
+}
+
+impl Wanted {
+    /// The shortest and the longest there can be.
+    fn length(self) -> RangeInclusive<usize> {
+        match self {
+            Wanted::Network => crate::wifi::PASSWORD,
+            Wanted::Phone => 8..=16,
+            Wanted::Code => 5..=8,
+            Wanted::Password => 1..=100,
+        }
+    }
+
+    /// Shown while nothing is typed.
+    pub fn name(self) -> &'static str {
+        match self {
+            Wanted::Network | Wanted::Password => "Password",
+            Wanted::Phone => "Phone number",
+            Wanted::Code => "Code",
+        }
+    }
+
+    /// The word on the last key.
+    pub fn done(self) -> &'static str {
+        match self {
+            Wanted::Network => "Join",
+            _ => "Next",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Wanted::Network => "At least 8 characters",
+            Wanted::Phone => "With the country code",
+            Wanted::Code => "Sent to your other devices",
+            Wanted::Password => "Your two-step password",
+        }
+    }
+}
+
+/// Something being typed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Keyboard {
-    /// The network it is for, and its name.
+    pub wanted: Wanted,
+    /// The network or the source it is for, and its name.
     pub id: String,
     pub name: String,
+    /// What was typed is being looked at.
+    pub busy: bool,
+    /// What was wrong with it.
+    pub note: String,
     text: String,
     pub layer: Layer,
     /// The key the buttons are on.
@@ -88,13 +151,36 @@ impl fmt::Debug for Keyboard {
 }
 
 impl Keyboard {
+    /// For a network's password.
     pub fn new(id: &str, name: &str) -> Keyboard {
+        Keyboard::to_type(Wanted::Network, id, name)
+    }
+
+    pub fn to_type(wanted: Wanted, id: &str, name: &str) -> Keyboard {
+        let (text, layer) = match wanted {
+            Wanted::Phone => ("+", Layer::Numbers),
+            Wanted::Code => ("", Layer::Numbers),
+            Wanted::Network | Wanted::Password => ("", Layer::default()),
+        };
         Keyboard {
+            wanted,
             id: id.to_string(),
             name: name.to_string(),
-            text: String::new(),
-            layer: Layer::default(),
+            busy: false,
+            note: String::new(),
+            text: text.to_string(),
+            layer,
             focus: 0,
+        }
+    }
+
+    /// The line under what is typed.
+    pub fn hint(&self) -> &str {
+        match self.wanted {
+            _ if self.busy => "One moment…",
+            _ if !self.note.is_empty() => &self.note,
+            Wanted::Network if self.can_join() => "",
+            wanted => wanted.hint(),
         }
     }
 
@@ -102,13 +188,19 @@ impl Keyboard {
         &self.text
     }
 
-    /// It is long enough to be a password.
+    /// It is long enough to be what is wanted.
     pub fn can_join(&self) -> bool {
-        crate::wifi::PASSWORD.contains(&self.text.len())
+        !self.busy && self.wanted.length().contains(&self.text.len())
     }
 
     /// Presses a key. [`Key::Join`] is for whoever has the network.
     pub fn press(&mut self, key: Key) {
+        if matches!(key, Key::Char(_) | Key::Space | Key::Delete) {
+            if self.busy {
+                return;
+            }
+            self.note.clear();
+        }
         match key {
             Key::Char(c) => {
                 self.type_in(c);
@@ -117,6 +209,8 @@ impl Keyboard {
                 }
             }
             Key::Space => self.type_in(' '),
+            // Every number begins with a plus, which has no key.
+            Key::Delete if self.wanted == Wanted::Phone && self.text.len() == 1 => {}
             Key::Delete => {
                 self.text.pop();
             }
@@ -138,7 +232,7 @@ impl Keyboard {
     }
 
     fn type_in(&mut self, c: char) {
-        if self.text.len() < *crate::wifi::PASSWORD.end() {
+        if self.text.len() < *self.wanted.length().end() {
             self.text.push(c);
         }
     }

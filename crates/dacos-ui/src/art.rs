@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 
+use dacos_ui_model::Picture;
 use dacos_ui_model::catalog::{AlbumId, Tint};
 use dacos_ui_model::covers::{Cover, Covers, Size};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
@@ -20,6 +21,10 @@ use crate::{HEIGHT, WIDTH, glass, rgb565_to_rgb888};
 
 /// Thumbnails kept, about 5 KB each.
 const THUMBS_KEPT: usize = 120;
+
+/// Pictures of songs that are not on the card kept as they are drawn: more
+/// than a list has at hand at a time.
+const PICTURES_KEPT: usize = 40;
 
 /// How bright the rim is, in 256ths of white.
 const RIM: i32 = 0x30;
@@ -65,6 +70,35 @@ struct Slot {
     making: Making,
     /// Of its cover, once that has been looked at.
     palette: Option<Palette>,
+}
+
+/// Small pictures that came with the list they are in, as they are drawn.
+#[derive(Default)]
+pub(crate) struct Pictures {
+    radius: f32,
+    /// The oldest first.
+    framed: Vec<(Picture, Image)>,
+}
+
+impl Pictures {
+    pub fn new(radius: f32) -> Pictures {
+        Pictures {
+            radius,
+            framed: Vec::new(),
+        }
+    }
+
+    pub fn get(&mut self, picture: &Picture) -> Image {
+        if let Some((_, image)) = self.framed.iter().find(|(p, _)| p == picture) {
+            return image.clone();
+        }
+        if self.framed.len() >= PICTURES_KEPT {
+            self.framed.remove(0);
+        }
+        let image = framed(&picture.0, self.radius);
+        self.framed.push((picture.clone(), image.clone()));
+        image
+    }
 }
 
 /// The covers at hand, and where the others come from.
@@ -137,6 +171,31 @@ impl Shelf {
                 }
             });
         }
+    }
+
+    /// Asks for the cover of `album` again if it had none when it was last
+    /// asked for. Returns true if Now Playing's is on its way anew.
+    pub fn ask_again(&mut self, album: AlbumId) -> bool {
+        if matches!(self.thumbs.get(&album), Some(None)) {
+            // The next look at it asks.
+            self.thumbs.remove(&album);
+        }
+        let Some(source) = self.source.as_mut() else {
+            return false;
+        };
+        let Some(slot) = self.settings.iter_mut().find(|slot| slot.album == album) else {
+            return false;
+        };
+        let bare = match &slot.making {
+            Making::NoCover | Making::Ground(None, _) => true,
+            Making::Ready(setting) => setting.cover.is_none(),
+            _ => false,
+        };
+        if bare {
+            slot.making = Making::Asked;
+            source.ask(album, Size::Full);
+        }
+        bare
     }
 
     /// What Now Playing shows of `album`, if it is ready.

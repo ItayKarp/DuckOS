@@ -54,6 +54,11 @@ pub enum Command {
     ToggleScreen,
     /// Asks whether to power off or restart. Also with the screen off.
     PowerMenu,
+    /// Likes the song that is on, or takes the like back. No key has it.
+    Like,
+    /// Opens what can be said about the song that is on: like it, hide it,
+    /// hide its artist, or keep it out of its mix. No key has it.
+    SongMenu,
 }
 
 /// The default key mapping.

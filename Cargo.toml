@@ -1,17 +1,24 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.4.1"
 edition = "2024"
+license = "GPL-3.0-or-later"
 publish = false
+
+# Faster decryption on the player: vendor/grammers-crypto/DACOS.md.
+[patch.crates-io]
+grammers-crypto = { path = "vendor/grammers-crypto" }
 
 [workspace.dependencies]
 dacos-audio = { path = "crates/dacos-audio" }
 dacos-bt = { path = "crates/dacos-bt" }
 dacos-daily = { path = "crates/dacos-daily" }
 dacos-events = { path = "crates/dacos-events" }
+dacos-fetch = { path = "crates/dacos-fetch" }
 dacos-library = { path = "crates/dacos-library" }
 dacos-net = { path = "crates/dacos-net" }
 dacos-rec = { path = "crates/dacos-rec" }

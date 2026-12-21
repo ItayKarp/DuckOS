@@ -216,7 +216,9 @@ impl<'a> Builder<'a> {
         }
         match e.kind {
             Kind::HideArtist | Kind::UnhideArtist => {
-                if let Some(ix) = self.lib.artist_ix(e.subject) {
+                // The subject is one of the artist's tracks.
+                if let Some(track) = self.lib.track_ix(e.subject) {
+                    let ix = self.lib.artist_of(track);
                     self.artist_hidden[ix] = e.kind == Kind::HideArtist;
                 }
             }
@@ -498,7 +500,7 @@ mod tests {
             Event::feedback(2, NOW - 5 * D, Kind::HideTrack),
             Event::feedback(3, NOW - 5 * D, Kind::HideTrack),
             Event::feedback(3, NOW - 4 * D, Kind::UnhideTrack),
-            Event::feedback(2, NOW - 5 * D, Kind::HideArtist), // artist id 2
+            Event::feedback(4, NOW - 5 * D, Kind::HideArtist), // track 4 is artist 2's
         ];
         let s = scores(events);
         let l = lib();

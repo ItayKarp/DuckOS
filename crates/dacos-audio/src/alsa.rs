@@ -11,6 +11,7 @@
 //! rate. The kernel drivers do the rest. See docs/hardware.md §7.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use std::time::{Duration, Instant};
 
 use crate::engine::{Output, Samples};
 use crate::volume;
@@ -44,6 +45,7 @@ struct Lib {
     pcm_prepare: unsafe extern "C" fn(Pcm) -> c_int,
     pcm_drop: unsafe extern "C" fn(Pcm) -> c_int,
     pcm_drain: unsafe extern "C" fn(Pcm) -> c_int,
+    pcm_hw_free: unsafe extern "C" fn(Pcm) -> c_int,
     pcm_close: unsafe extern "C" fn(Pcm) -> c_int,
     strerror: unsafe extern "C" fn(c_int) -> *const c_char,
     ctl_open: unsafe extern "C" fn(*mut Ctl, *const c_char, c_int) -> c_int,
@@ -93,6 +95,7 @@ impl Lib {
             pcm_prepare: find!(c"snd_pcm_prepare"),
             pcm_drop: find!(c"snd_pcm_drop"),
             pcm_drain: find!(c"snd_pcm_drain"),
+            pcm_hw_free: find!(c"snd_pcm_hw_free"),
             pcm_close: find!(c"snd_pcm_close"),
             strerror: find!(c"snd_strerror"),
             ctl_open: find!(c"snd_ctl_open"),
@@ -121,6 +124,17 @@ impl Drop for Lib {
     }
 }
 
+/// How the playback device is set up for a track of another rate, width or
+/// channel count than the one before. Which is better on the player is
+/// what `dacos ratetest` is for: see docs/software-architecture.md §8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateChange {
+    /// Closed and opened again.
+    Reopen,
+    /// Kept open and set up again: its set-up freed, a new one made.
+    KeepOpen,
+}
+
 /// The sound card: its controls, and its playback device while a track plays.
 pub struct AlsaOutput {
     // Dropped last: the fields above it hold pointers into the library.
@@ -131,6 +145,9 @@ pub struct AlsaOutput {
     wide: bool,
     /// What the playback device is set up for now.
     set_up: Option<(u32, u16, bool)>,
+    rate_change: RateChange,
+    /// What the last start did, step by step, and how long each took.
+    steps: Vec<(&'static str, Duration)>,
     dropouts: u32,
     lib: Lib,
 }
@@ -154,6 +171,8 @@ impl AlsaOutput {
             channels: 2,
             wide: false,
             set_up: None,
+            rate_change: RateChange::Reopen,
+            steps: Vec::new(),
             dropouts: 0,
             lib,
         };
@@ -163,6 +182,73 @@ impl AlsaOutput {
         output.control("DOP_EN", Value::Switch(false))?;
         output.control("Output Port Switch", Value::Number(PORT_HEADSET))?;
         Ok(output)
+    }
+
+    pub fn set_rate_change(&mut self, way: RateChange) {
+        self.rate_change = way;
+    }
+
+    /// What the last [`Output::start`] did, step by step, with how long each
+    /// step took.
+    pub fn steps(&self) -> &[(&'static str, Duration)] {
+        &self.steps
+    }
+
+    /// Runs `step`, noting how long it took under `name`.
+    fn timed<T>(&mut self, name: &'static str, step: impl FnOnce(&mut Self) -> T) -> T {
+        let began = Instant::now();
+        let done = step(self);
+        self.steps.push((name, began.elapsed()));
+        done
+    }
+
+    /// Sets the open device up for this rate, width and channel count.
+    fn set_params(&mut self, rate: u32, channels: u16, wide: bool) -> c_int {
+        let format = if wide {
+            SND_PCM_FORMAT_S24_LE
+        } else {
+            SND_PCM_FORMAT_S16_LE
+        };
+        // No resampling by the library: the card runs at the file's rate or not at all.
+        // SAFETY: an open handle and plain numbers.
+        unsafe {
+            (self.lib.pcm_set_params)(
+                self.pcm,
+                format,
+                SND_PCM_ACCESS_RW_INTERLEAVED,
+                c_uint::from(channels),
+                rate,
+                0,
+                LATENCY_US,
+            )
+        }
+    }
+
+    fn cannot_play(&self, rate: u32, channels: u16, wide: bool, code: c_int) -> String {
+        self.lib.error(
+            &format!(
+                "the card will not play {rate} Hz, {channels} channels, {} bit",
+                if wide { 24 } else { 16 }
+            ),
+            code,
+        )
+    }
+
+    /// The device kept open and set up again for another kind of track.
+    /// False if it would not be: it is then to be closed and opened.
+    fn set_up_again(&mut self, rate: u32, channels: u16, wide: bool) -> bool {
+        // SAFETY: an open handle, drained: in the state its set-up may be freed.
+        let freed = self.timed("free", |o| unsafe { (o.lib.pcm_hw_free)(o.pcm) });
+        if freed < 0 {
+            return false;
+        }
+        let mut code = self.timed("set up", |o| o.set_params(rate, channels, wide));
+        if code == -libc::EBUSY {
+            // The audio port refuses while its last stop is unfinished.
+            std::thread::sleep(Duration::from_millis(20));
+            code = self.timed("set up again", |o| o.set_params(rate, channels, wide));
+        }
+        code >= 0
     }
 
     fn control(&mut self, name: &str, value: Value) -> Result<(), String> {
@@ -189,31 +275,8 @@ impl AlsaOutput {
         Ok(())
     }
 
-    fn close_pcm(&mut self) {
-        if !self.pcm.is_null() {
-            // SAFETY: an open handle, not used again.
-            unsafe { (self.lib.pcm_close)(self.pcm) };
-            self.pcm = std::ptr::null_mut();
-            self.set_up = None;
-        }
-    }
-}
-
-enum Value {
-    Number(c_long),
-    Switch(bool),
-}
-
-impl Output for AlsaOutput {
-    fn start(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
-        if self.set_up == Some((rate, channels, wide)) {
-            // The same kind of track as the last: carry on with the device.
-            // SAFETY: an open handle.
-            unsafe { (self.lib.pcm_prepare)(self.pcm) };
-            return self.control("Mute Output", Value::Switch(false));
-        }
-        self.control("Mute Output", Value::Switch(true))?;
-        self.close_pcm();
+    /// Opens the playback device and sets it up for this kind of track.
+    fn open_pcm(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
         // The stock player selects the port before every open.
         self.control("Output Port Switch", Value::Number(PORT_HEADSET))?;
         let mut pcm: Pcm = std::ptr::null_mut();
@@ -239,39 +302,59 @@ impl Output for AlsaOutput {
         // From here on, writes wait for room: that is what paces playing.
         // SAFETY: an open handle.
         unsafe { (self.lib.pcm_nonblock)(pcm, 0) };
-        let format = if wide {
-            SND_PCM_FORMAT_S24_LE
-        } else {
-            SND_PCM_FORMAT_S16_LE
-        };
-        // No resampling by the library: the card runs at the file's rate or not at all.
-        // SAFETY: an open handle and plain numbers.
-        let code = unsafe {
-            (self.lib.pcm_set_params)(
-                pcm,
-                format,
-                SND_PCM_ACCESS_RW_INTERLEAVED,
-                c_uint::from(channels),
-                rate,
-                0,
-                LATENCY_US,
-            )
-        };
+        let code = self.set_params(rate, channels, wide);
         if code < 0 {
-            let why = self.lib.error(
-                &format!(
-                    "the card will not play {rate} Hz, {channels} channels, {} bit",
-                    if wide { 24 } else { 16 }
-                ),
-                code,
-            );
+            let why = self.cannot_play(rate, channels, wide, code);
             self.close_pcm();
             return Err(why);
+        }
+        Ok(())
+    }
+
+    fn close_pcm(&mut self) {
+        if !self.pcm.is_null() {
+            // SAFETY: an open handle, not used again.
+            unsafe { (self.lib.pcm_close)(self.pcm) };
+            self.pcm = std::ptr::null_mut();
+            self.set_up = None;
+        }
+    }
+}
+
+enum Value {
+    Number(c_long),
+    Switch(bool),
+}
+
+impl Output for AlsaOutput {
+    fn start(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
+        self.steps.clear();
+        if self.set_up == Some((rate, channels, wide)) {
+            // The same kind of track as the last: carry on with the device.
+            // SAFETY: an open handle.
+            self.timed("prepare", |o| unsafe { (o.lib.pcm_prepare)(o.pcm) });
+            return self.timed("unmute", |o| o.control("Mute Output", Value::Switch(false)));
+        }
+        if !self.pcm.is_null() {
+            // A track of another kind after one that ran to its end: that
+            // one's last tenth of a second is still in the card, and is
+            // played out first. After a skip or a pause it was dropped
+            // already, and this returns at once.
+            // SAFETY: an open handle.
+            self.timed("drain", |o| unsafe { (o.lib.pcm_drain)(o.pcm) });
+        }
+        self.timed("mute", |o| o.control("Mute Output", Value::Switch(true)))?;
+        let kept = !self.pcm.is_null()
+            && self.rate_change == RateChange::KeepOpen
+            && self.set_up_again(rate, channels, wide);
+        if !kept {
+            self.timed("close", |o| o.close_pcm());
+            self.timed("open", |o| o.open_pcm(rate, channels, wide))?;
         }
         self.channels = channels;
         self.wide = wide;
         self.set_up = Some((rate, channels, wide));
-        self.control("Mute Output", Value::Switch(false))
+        self.timed("unmute", |o| o.control("Mute Output", Value::Switch(false)))
     }
 
     fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {

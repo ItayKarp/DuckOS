@@ -3,6 +3,7 @@ name = "dacos-sync"
 description = "The DACOS companion for the Mac: imports listening history, replays the recommender against it and reports on the event log"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

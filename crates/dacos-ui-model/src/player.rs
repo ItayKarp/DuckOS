@@ -2,6 +2,7 @@
 
 use crate::catalog::TrackId;
 use crate::order::{Order, PlayMode};
+use crate::taste::Said;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlayerState {
@@ -60,6 +61,9 @@ pub trait Player {
     /// Changes what comes after the track that is on, which plays on. It
     /// holds for the queues after this one too.
     fn set_mode(&mut self, _mode: PlayMode) {}
+    /// Keeps what the listener said about a song, for tomorrow's mixes: the
+    /// real player writes it to the listening log beside the plays.
+    fn tell(&mut self, _track: TrackId, _said: Said) {}
     /// Lets time pass. The real player ignores this; the fake one advances.
     fn tick(&mut self, elapsed_ms: u32);
 }

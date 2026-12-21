@@ -20,6 +20,14 @@ pub(crate) struct Place {
 pub(crate) fn places(layer: Layer) -> Vec<Place> {
     let mut places = Vec::new();
     for (row, keys) in layer.rows().into_iter().enumerate() {
+        if layer == Layer::Numbers {
+            let width = WIDTH / keys.len() as f32;
+            for (at, key) in keys.into_iter().enumerate() {
+                let x = at as f32 * width;
+                places.push(Place { key, row, x, width });
+            }
+            continue;
+        }
         // Characters are all of one width, but for the few on the third row
         // of figures, and what is left goes to the keys at the ends.
         let chars = keys.iter().filter(|k| matches!(k, Key::Char(_))).count();

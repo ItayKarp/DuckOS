@@ -56,7 +56,7 @@ All built on 2026-12-20, and tested on the Mac only. Before, it had always run f
 
 - [x] Run without an end: `dacos run --alone`. It then logs no keys and touches, both volume keys together do not end it, and the timings it keeps for its report are limited, or they would have filled the memory in some hours.
 - [x] Wait for Bluetooth: until the system's `/tmp/bt_init_ok` is there, because the last thing the system does before that is to switch the radio **off** again. A tap on the switch meanwhile is done as soon as it can be.
-- [x] Read the battery every 20 s, and see whether the cable is in (the battery is then green)
+- [x] Read the battery every 20 s, and at once when the cable goes in or out, and see whether the cable is in (the battery is then green)
 - [x] The battery is red at 20% and less (the words "Battery Low" were taken out again on the owner's wish); at 2%, read three times in a row, the player is turned off
 - [x] Paused and left alone for 30 minutes, the player turns itself off, unless the cable is in
 - [x] "Start TempoTec" in the power menu
@@ -70,7 +70,7 @@ Not there afterwards either, and found in the stock player: the card as a drive 
 | | What | Writes to the flash | Goes on when |
 |---|---|---|---|
 | A | §5, on the Mac. **Done 2026-12-20.** | No | Every test passes |
-| B | **Rehearsal.** Over ADB, soon after turning on, the stock player is ended, not frozen, and `start.sh` is run as the hook would run it. Restarting brings the stock player back. | No | Screen, keys, touch, sound, Bluetooth, Wi-Fi, charging and turning off all work without the stock player, for an hour of music. **Run twice 2026-12-20, 38 and 12 minutes (§6.1, §6.2)**. Left: an hour in one go, the wired output, and charging seen once more after a day of being on |
+| B | **Rehearsal.** Over ADB, soon after turning on, the stock player is ended, not frozen, and `start.sh` is run as the hook would run it. Restarting brings the stock player back. | No | Screen, keys, touch, sound, Bluetooth, Wi-Fi, charging and turning off all work without the stock player, for an hour of music. **Run four times 2026-12-20; the last 2 h 14 min in one go (§6.1 to §6.4)**. Left: the wired output heard by the owner, and charging seen once more after a day of being on |
 | C | The patched 1.1 is built, and compared: one file differs | No | It does |
 | D | **The flash.** Battery above 80%, the card's contents on the Mac, the maker's 1.1 ready | **Yes: `rootfs`, once** | The owner says yes to this step by name |
 | E | Some days of daily use | No | The owner says so |
@@ -109,6 +109,17 @@ Meant to be an hour, the same program but for a softer green. Ended by the owner
 - The battery was full from beginning to end, so this says nothing new about charging.
 - **Turned off with the cable in, it stayed off,** with a black screen, for a little over a minute until it was on again.
 - **Not tried:** the wired output. It was never used in this run.
+
+### 6.4 The fourth: two hours in one go (2026-12-20, 2 h 14 min, about two of them on battery)
+
+DACOS 0.4.1 with the song that goes on when another Bluetooth device is chosen. Ended by the owner with Power Off. The log is `data/device/run-2026-12-20-hours.*`.
+
+- **No crash and no restart by `start.sh`**, 728 button presses, 118 plays logged (114 minutes of music). Between 24.4 and 28.9 MB stayed available, and it did not go down with time.
+- **Battery: from 98 to 83% in 1 h 38 min, 9.2% an hour, so about 11 hours from full**, with music to AirPods (AAC) and Always-On Song on nearly all the time. Wi-Fi was on for the first part only. There is no run without Always-On Song to compare with, so what it costs by itself is not known.
+- **A fault: AirPods that were connected and took no sound.** At 13:46, after a pause of about 14 minutes, BlueZ had the AirPods as connected while BlueALSA had no line for them. The song was played through the headphone socket, where nobody heard it. The owner switched Bluetooth off and on, chose the AirPods again, and had music after just under two minutes. DACOS tried such a line again five times and never asked BlueZ to connect the sound again. Put right the same day on the Mac; not yet seen on the player.
+- 5.3% of 4,366 frames came late. Over half of them are the song on the dark screen being drawn anew, which nobody waits for.
+- **Not known:** whether the wired output was heard. The log has music on it only in the fault above.
+- The player was on again at 21:29, with the stock player. Whether the cable did that or the Power button, only the owner can say.
 
 ## 7. Open questions, for step B
 

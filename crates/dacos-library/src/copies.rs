@@ -87,6 +87,11 @@ impl Copies {
         self.kept.contains_key(&id)
     }
 
+    /// Every copy, with the track kept in its place.
+    pub fn pairs(&self) -> impl Iterator<Item = (u32, u32)> {
+        self.kept.iter().map(|(&copy, &kept)| (copy, kept))
+    }
+
     /// How many tracks are copies of another.
     pub fn len(&self) -> usize {
         self.kept.len()
@@ -222,11 +227,12 @@ mod tests {
         let play = Event::play(9, 1_000, 268, 268, Kind::Finished);
         assert_eq!(copies.settle(play).subject, 3);
         assert_eq!(copies.settle(play).time, 1_000, "nothing else changes");
-        // Artist 9 is not track 9.
+        // An artist is hidden by naming one of their tracks: a copy names
+        // the same artist as the kept one.
         let hide = Event {
             kind: Kind::HideArtist,
             ..play
         };
-        assert_eq!(copies.settle(hide).subject, 9);
+        assert_eq!(copies.settle(hide).subject, 3);
     }
 }

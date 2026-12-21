@@ -62,7 +62,13 @@ impl Decoder {
             .format(
                 &hint,
                 stream,
-                &FormatOptions::default(),
+                // An MP3 begins and ends with silence its encoder adds,
+                // which the file says the length of: left out, two tracks
+                // of an album follow each other as they were recorded.
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..FormatOptions::default()
+                },
                 &MetadataOptions::default(),
             )
             .map_err(|e| format!("{}: not a file this can play ({e})", path.display()))?;

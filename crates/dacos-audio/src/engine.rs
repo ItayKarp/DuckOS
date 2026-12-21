@@ -41,6 +41,18 @@ impl<'a> Samples<'a> {
     }
 }
 
+/// Whether an output takes sound just now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ready {
+    Yes,
+    /// Not yet, and it is worth waiting: ask again in a moment.
+    NotYet,
+    /// There is nowhere for the sound to go, and why. The music is to wait
+    /// at its place until somebody asks for it again, with
+    /// [`Output::resume`] or a new [`Output::start`].
+    Lost(String),
+}
+
 /// Where sound goes.
 pub trait Output {
     /// Gets ready for a track of this rate, channel count and width.
@@ -54,6 +66,13 @@ pub trait Output {
     fn resume(&mut self) -> Result<(), String>;
     /// Lets what has been written play out.
     fn finish(&mut self) -> Result<(), String>;
+    /// Asked before each block: whether it can be written now.
+    fn ready(&mut self) -> Ready {
+        Ready::Yes
+    }
+    /// Lets go of the device. The next [`start`](Output::start) finds one
+    /// afresh. Nothing to do for an output that only ever has the one.
+    fn release(&mut self) {}
     /// Called now and then while nothing is playing, for an output that has
     /// something to keep an eye on. Must not wait for anything.
     fn idle(&mut self) {}

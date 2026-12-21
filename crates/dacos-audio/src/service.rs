@@ -8,6 +8,13 @@
 //! with the process boundary left out: one thread where the design has a
 //! reader, a decoder and an output thread, and a channel where it has a
 //! socket.
+//!
+//! Tracks follow each other with no gap. The next one is opened on a thread
+//! of its own shortly before the one on ends ([`AHEAD_MS`]); at the end, one
+//! of the same rate, channels and width goes on down the output as it is,
+//! with no new start. One of another kind starts the output again, as the
+//! card must be set up afresh for it; what is left of the one before is
+//! played out first.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 use dacos_ui_model::{Order, PlayMode};
 
 use crate::decode::Decoder;
-use crate::engine::{End, Output};
+use crate::engine::{End, Output, Ready};
 use crate::volume::Volume;
 
 /// Previous restarts the track when it is further in than this.
@@ -31,6 +38,12 @@ const PASSED_OVER: u32 = 5;
 /// Bluetooth headphones that do not answer can hold it for ten seconds, and
 /// the end of the program is not to wait for them.
 const GRACE: Duration = Duration::from_secs(2);
+/// How often an output that is not ready for sound yet is asked again.
+const ASK_AGAIN: Duration = Duration::from_millis(50);
+/// How long before a track's end the one after it is opened, so that it
+/// follows with nothing between them. Opening a file reads its headers and
+/// its first sound, which can take longer than the card holds.
+const AHEAD_MS: u32 = 10_000;
 
 /// After a change of level the next one waits this many times as long as it
 /// took, while music plays. Setting the level is done by the thread that
@@ -229,6 +242,15 @@ fn seed() -> u64 {
         .map_or(1, |since| since.as_nanos() as u64)
 }
 
+/// The track after the one on, being opened on a thread of its own.
+struct Ahead {
+    /// Which `Play` request's queue, and where in it.
+    plays: u64,
+    index: usize,
+    path: PathBuf,
+    opening: JoinHandle<Result<Decoder, String>>,
+}
+
 struct Worker {
     inbox: Receiver<Request>,
     /// Taken from the inbox while looking for more of the one before it.
@@ -246,6 +268,13 @@ struct Worker {
     /// Files in a row that could not be played, or not for long.
     broken: u32,
     decoder: Option<Decoder>,
+    /// The track after it, opened before it is wanted.
+    ahead: Option<Ahead>,
+    /// What the output was last started for: rate, channels, wide.
+    setup: Option<(u32, u16, bool)>,
+    /// The track before ran to its end and its sound is still going out:
+    /// one of the same kind goes on after it, with no new start.
+    flowing: bool,
     /// The track the order is at is to be opened, once nothing else is waiting:
     /// of several skips in a row only the last one's track is.
     to_open: bool,
@@ -288,6 +317,9 @@ impl Worker {
             order: Order::new(seed()),
             broken: 0,
             decoder: None,
+            ahead: None,
+            setup: None,
+            flowing: false,
             to_open: false,
             paused: false,
             from_ms: 0,
@@ -446,11 +478,14 @@ impl Worker {
         self.to_open = false;
         // Started again with Previous, it is still the one it was.
         let mut again = self.shared.lock().is_ok_and(|s| s.current.is_some());
+        let flowing = std::mem::take(&mut self.flowing);
         while let Some(path) = self.queue.get(self.order.index()).cloned() {
             if !again {
                 self.started = SystemTime::now();
             }
-            let mut opened = Decoder::open(&path);
+            let mut opened = self
+                .opened_ahead(&path)
+                .unwrap_or_else(|| Decoder::open(&path));
             if self.from_ms > 0
                 && let Ok(decoder) = opened.as_mut()
             {
@@ -476,21 +511,32 @@ impl Worker {
                 }
             };
             let format = decoder.format();
-            self.level_due = false;
-            let started = match self.output.as_mut() {
-                None => Err(self
-                    .no_output
-                    .clone()
-                    .unwrap_or_else(|| "no sound output".into())),
-                // The level first, every time: it cannot be read back.
-                Some(output) => output
-                    .set_attenuation(self.volume.attenuation())
-                    .and_then(|()| output.start(format.rate, format.channels, format.wide())),
-            };
-            if let Err(why) = started {
-                self.failed(path, why);
-                self.give_up_on(&mut again);
-                return;
+            let kind = (format.rate, format.channels, format.wide());
+            // After one that ran to its end, a track of the same kind is
+            // more of the same sound: the output goes on as it is, and the
+            // two are heard with nothing between them.
+            let follows = flowing && self.setup == Some(kind) && self.output.is_some();
+            if follows {
+                eprintln!("sound: the next track follows with no new start");
+            } else {
+                self.level_due = false;
+                self.setup = None;
+                let started = match self.output.as_mut() {
+                    None => Err(self
+                        .no_output
+                        .clone()
+                        .unwrap_or_else(|| "no sound output".into())),
+                    // The level first, every time: it cannot be read back.
+                    Some(output) => output
+                        .set_attenuation(self.volume.attenuation())
+                        .and_then(|()| output.start(format.rate, format.channels, format.wide())),
+                };
+                if let Err(why) = started {
+                    self.failed(path, why);
+                    self.give_up_on(&mut again);
+                    return;
+                }
+                self.setup = Some(kind);
             }
             self.rate = format.rate;
             self.channels = format.channels;
@@ -512,6 +558,54 @@ impl Worker {
         }
     }
 
+    /// The track at the order's place, if it was opened ahead: waits for
+    /// the opening to end, if it has not. A track opened ahead for another
+    /// place (the queue, the order or the mode changed since) is let go.
+    fn opened_ahead(&mut self, path: &PathBuf) -> Option<Result<Decoder, String>> {
+        let ahead = self.ahead.take()?;
+        let wanted = ahead.plays == self.plays
+            && ahead.index == self.order.index()
+            && ahead.path == *path
+            && self.from_ms == 0;
+        // One not wanted ends by itself, and its file is closed then.
+        wanted.then(|| {
+            ahead
+                .opening
+                .join()
+                .unwrap_or_else(|_| Err(format!("{}: opening it failed", path.display())))
+        })
+    }
+
+    /// Opens the track that comes next, on a thread of its own, once the one
+    /// on is near its end. Nothing if it is open or being opened already.
+    fn look_ahead(&mut self) {
+        if self.ahead.is_some() || self.length_ms > self.position_ms().saturating_add(AHEAD_MS) {
+            return;
+        }
+        // Where the order goes at the end, asked of a copy: going on can
+        // shuffle another round, and the copy shuffles it the same way.
+        let mut order = self.order.clone();
+        if !order.go_on() {
+            return;
+        }
+        let index = order.index();
+        let Some(path) = self.queue.get(index).cloned() else {
+            return;
+        };
+        let to_open = path.clone();
+        let opening = std::thread::Builder::new()
+            .name("dacos-ahead".into())
+            .spawn(move || Decoder::open(&to_open));
+        if let Ok(opening) = opening {
+            self.ahead = Some(Ahead {
+                plays: self.plays,
+                index,
+                path,
+                opening,
+            });
+        }
+    }
+
     /// A track that would not open a second time (which has been noted):
     /// what was heard of it the first time still counts.
     fn give_up_on(&mut self, again: &mut bool) {
@@ -523,6 +617,7 @@ impl Worker {
 
     /// Silences what is playing.
     fn silence(&mut self) {
+        self.flowing = false;
         if let Some(output) = self.output.as_mut() {
             let _ = output.pause();
         }
@@ -530,6 +625,13 @@ impl Worker {
 
     /// Returns false when asked to quit.
     fn obey(&mut self, request: Request) -> bool {
+        if !matches!(
+            request,
+            Request::Mode(_) | Request::Volume(_) | Request::VolumeTo(_)
+        ) {
+            // Whatever happens next, the sound has not gone on unbroken.
+            self.flowing = false;
+        }
         match request {
             Request::Quit => {
                 // Noted first: an output that does not answer may take
@@ -576,6 +678,9 @@ impl Worker {
                     return true;
                 }
                 self.paused = !self.paused;
+                if !self.paused {
+                    self.error = None;
+                }
                 // One still to be opened has nothing to silence.
                 if self.decoder.is_some()
                     && let Some(output) = self.output.as_mut()
@@ -728,6 +833,23 @@ impl Worker {
             else {
                 continue;
             };
+            match output.ready() {
+                Ready::Yes => {}
+                Ready::NotYet => {
+                    // The track waits where it is, and what is asked for
+                    // meanwhile is done at once.
+                    self.waiting = self.inbox.recv_timeout(ASK_AGAIN).ok();
+                    continue;
+                }
+                Ready::Lost(why) => {
+                    // Nothing is wrong with the track: it is paused where it
+                    // is, until somebody asks for it to go on.
+                    self.error = Some(why);
+                    self.paused = true;
+                    self.publish();
+                    continue;
+                }
+            }
             let channels = usize::from(self.channels.max(1));
             // An error says whether it was the output's, with why.
             let step = match decoder.next_block() {
@@ -742,7 +864,10 @@ impl Worker {
                 Err(why) => Err((false, why)),
             };
             match step {
-                Ok(Some(frames)) => self.frames += frames,
+                Ok(Some(frames)) => {
+                    self.frames += frames;
+                    self.look_ahead();
+                }
                 Ok(None) => {
                     // The end of the track: on to the next, or stop.
                     self.broken = 0;
@@ -753,6 +878,7 @@ impl Worker {
                     self.close(End::Finished);
                     if goes_on {
                         self.begin();
+                        self.flowing = true;
                     }
                 }
                 Err((outputs, why)) => {

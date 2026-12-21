@@ -360,7 +360,9 @@ fn feedback_takes_effect() {
 
     let mut events = history(6, 2);
     events.push(Event::feedback(hidden_track, NOW - DAY, Kind::HideTrack));
-    events.push(Event::feedback(hidden_artist, NOW - DAY, Kind::HideArtist));
+    // The artist is named by one of their tracks.
+    let by_them = victim_mix.picks[5].track;
+    events.push(Event::feedback(by_them, NOW - DAY, Kind::HideArtist));
     let mut not_here = Event::feedback(banished, NOW - DAY, Kind::NotForMix);
     not_here.context_id = victim_mix.slot;
     events.push(not_here);

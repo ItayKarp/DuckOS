@@ -3,6 +3,7 @@ name = "dacos"
 description = "The DACOS multi-call binary: audiod | shell | rec | init"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]
@@ -10,6 +11,7 @@ dacos-audio.workspace = true
 dacos-bt.workspace = true
 dacos-daily.workspace = true
 dacos-events.workspace = true
+dacos-fetch.workspace = true
 dacos-library.workspace = true
 dacos-ui.workspace = true
 dacos-ui-model.workspace = true

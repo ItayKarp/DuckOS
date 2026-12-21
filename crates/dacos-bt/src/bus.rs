@@ -33,6 +33,14 @@ pub struct Bus {
     fds: VecDeque<OwnedFd>,
 }
 
+/// For waiting on it beside something else. Messages read already are not
+/// seen that way: take them all with [`Bus::next`] first.
+impl AsRawFd for Bus {
+    fn as_raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+}
+
 /// Reads one line of the handshake.
 fn line(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let mut line = Vec::new();

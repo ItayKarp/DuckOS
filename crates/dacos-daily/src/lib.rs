@@ -31,7 +31,7 @@ pub mod names;
 pub mod today;
 pub mod view;
 
-pub use covers::{CardCovers, Sources};
+pub use covers::{CardCovers, SharedSources, Sources};
 pub use job::{Params, RefreshOptions, Refreshed, build, local_day, refresh};
 pub use today::{Cluster, Inputs, Past, SavedMix, SavedPick, Today, Why};
-pub use view::catalog;
+pub use view::{Ids, catalog, catalog_with};

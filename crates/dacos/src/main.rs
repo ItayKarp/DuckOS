@@ -8,6 +8,7 @@
 //! the first thing to run on the player. `dacos fbdemo` is the second: the
 //! interface on the real panel, driven by a script and timed.
 
+mod arrivals;
 mod bt;
 mod clock;
 mod cost;
@@ -21,9 +22,13 @@ mod light;
 mod play;
 mod playlog;
 mod power;
+// Plays only on the player; elsewhere its tones are made only by its tests.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod ratetest;
 mod run;
 mod selftest;
 mod touch;
+mod uevent;
 #[cfg(target_os = "linux")]
 mod update;
 
@@ -322,6 +327,67 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Some("add") => {
+            let songs = std::env::args().skip(2).collect::<Vec<_>>();
+            if songs.is_empty() || songs.iter().any(|s| s.starts_with("--")) {
+                eprintln!("usage: dacos add <file in the music folder>...");
+                return ExitCode::from(64);
+            }
+            match arrivals::add(&songs, arrivals::LETTER_BOX.as_ref()) {
+                Ok(said) => {
+                    println!("{said}");
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    eprintln!("dacos add: {why}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("ratetest") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let mut options = ratetest::Options {
+                keep_open: false,
+                rounds: 1,
+                volume: ratetest::DEFAULT_VOLUME,
+            };
+            let mut way = None;
+            let mut fine = args.len() % 2 == 0;
+            for pair in args.chunks(2) {
+                let [flag, value] = pair else {
+                    break;
+                };
+                match (flag.as_str(), value.as_str()) {
+                    ("--way", "reopen") => way = Some(false),
+                    ("--way", "keep") => way = Some(true),
+                    ("--rounds", n) if n.parse::<u32>().is_ok_and(|n| (1..=20).contains(&n)) => {
+                        options.rounds = n.parse().unwrap_or(1);
+                    }
+                    ("--volume", v)
+                        if v.parse::<u8>().is_ok_and(|v| v <= ratetest::MOST_VOLUME) =>
+                    {
+                        options.volume = v.parse().unwrap_or(ratetest::DEFAULT_VOLUME);
+                    }
+                    _ => fine = false,
+                }
+            }
+            let way = way.filter(|_| fine);
+            let Some(keep_open) = way else {
+                eprintln!(
+                    "usage: dacos ratetest --way <reopen|keep> [--rounds <1-20>] [--volume <0-{}>]",
+                    ratetest::MOST_VOLUME
+                );
+                return ExitCode::from(64);
+            };
+            options.keep_open = keep_open;
+            match ratetest::run(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("dacos ratetest: {message}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("play") => {
             let usage = || {
                 eprintln!(
@@ -420,6 +486,17 @@ fn main() -> ExitCode {
                 "            --check              decode without playing; print speed and a checksum"
             );
             eprintln!(
+                "  {:<10}quiet tones at changing rates; times each change of the card's set-up",
+                "ratetest"
+            );
+            eprintln!(
+                "            --way <reopen|keep>  close and open the device at each change, or keep it open"
+            );
+            eprintln!(
+                "            --rounds <1-20>      how many times through the tones (default 1)"
+            );
+            eprintln!("            --volume <0-40>      level (default 25, quiet)");
+            eprintln!(
                 "  {:<10}the interface and the audio together on a music folder: pick a song, it plays",
                 "run"
             );
@@ -428,6 +505,10 @@ fn main() -> ExitCode {
             );
             eprintln!(
                 "            --library <file>     keep the index here instead of scanning every time"
+            );
+            eprintln!(
+                "  {:<10}<file>...: have the DACOS that runs take in songs that were copied to the card",
+                "add"
             );
             eprintln!(
                 "  {:<10}make the small album covers for --music <folder> now, timed",

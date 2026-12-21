@@ -4,16 +4,24 @@
 //! iPod. [`App`] owns the stack and the player; it takes [`Command`]s and
 //! reports an [`Effect`] so the renderer knows which transition to run.
 
+mod add_pages;
+
+use crate::add_music::{self, AddMusic, At, Download, Picture};
+use crate::arrivals::{Arrival, Arrivals};
 use crate::battery::{Battery, Charge, Gauge};
 use crate::bluetooth::{self, Bluetooth, Link, NoBluetooth, Power};
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
 use crate::clock::{self, Clock};
 use crate::input::{Command, Context};
-use crate::keyboard::{Key, Keyboard};
+use crate::keyboard::{Key, Keyboard, Wanted};
 use crate::order::PlayMode;
 use crate::player::{PlayedFrom, Player, PlayerState};
+use crate::taste::{Said, Taste};
 use crate::updates::{self, News, Stage, Trouble, Updates};
 use crate::wifi::{self, Lock, Wifi};
+use add_pages::{AddPage, Ask};
+
+pub use add_pages::Code;
 
 /// One row of a list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +35,8 @@ pub struct Row {
     pub tint: Option<Tint>,
     /// The album whose cover the thumbnail is, if it is one's.
     pub cover: Option<AlbumId>,
+    /// Or a picture of its own, over the same colour.
+    pub picture: Option<Picture>,
     /// The track this row plays, if any; lets the renderer mark the one playing.
     pub track: Option<TrackId>,
     /// Said at the row's right end, small: what a setting is set to, or a
@@ -36,6 +46,8 @@ pub struct Row {
     pub tone: Tone,
     /// The row is a switch, and how it stands.
     pub switch: Option<Switch>,
+    /// The row can be marked, with others, and whether it is.
+    pub mark: Option<bool>,
     /// Something new is behind the row: a red mark at its right end.
     pub badge: bool,
     /// How far something has got, of 100: a bar along the row.
@@ -103,6 +115,9 @@ enum Action {
     /// Leaves the page, as going back does.
     Cancel,
     Update(Update),
+    Add(Ask),
+    /// Says something about a song, then leaves the page.
+    Say(TrackId, Said),
 }
 
 /// Something asked about the versions of DACOS from a row.
@@ -186,6 +201,10 @@ enum Live {
     Updates,
     Notes(Vec<String>),
     Before,
+    /// The songs liked, the newest first.
+    Liked,
+    /// A page of Add Music.
+    Add(AddPage),
 }
 
 /// How DACOS is to end.
@@ -204,6 +223,13 @@ pub enum Ending {
 pub struct Message {
     pub title: String,
     pub text: String,
+}
+
+/// What a message was about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum About {
+    Updates,
+    Songs,
 }
 
 /// What the time after which the screen goes off can be set to, in seconds.
@@ -225,6 +251,8 @@ const UNHURRIED_S: u32 = 120;
 /// Paused and left alone for this long, the player turns itself off: DACOS
 /// does not put it to sleep, and the battery would go empty in a bag.
 const REST_S: u32 = 30 * 60;
+/// Below this charge, and without the cable, no songs are downloaded.
+const DOWNLOADS_PERCENT: u8 = 15;
 
 /// The screen going off by itself.
 struct Timeout {
@@ -242,6 +270,18 @@ struct SongStays {
     on: bool,
     /// Told what was chosen, to keep it.
     keep: Box<dyn Fn(bool)>,
+}
+
+/// A screen about to go off is at this part of its brightness.
+const DIM: u8 = 3;
+
+/// How bright the screen is with only the song on it, 0..=100.
+struct SongLight {
+    level: u8,
+    /// What was last kept.
+    kept: u8,
+    /// Told where it was left, to keep it.
+    keep: Box<dyn Fn(u8)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +309,8 @@ pub struct ListPage {
     /// Its rows are the lines of a text.
     pub text: bool,
     live: Option<Live>,
+    /// The part of the library it lists, if it does.
+    target: Option<Target>,
 }
 
 impl ListPage {
@@ -282,8 +324,11 @@ impl ListPage {
 pub enum Page {
     List(ListPage),
     NowPlaying,
-    /// A password is being typed.
+    /// A password is being typed, or a number.
     Keyboard(Keyboard),
+    /// A code to be scanned with the phone ([`App::code`]), and a button or
+    /// two under it, which are rows to the buttons.
+    Code(ListPage),
     /// The panel that is pulled down from the top of any screen. It is a
     /// list to the buttons, with rows doing the things they do anywhere; only
     /// they are drawn as round buttons (Bluetooth, play, Wi-Fi, Settings) and
@@ -299,14 +344,18 @@ impl Page {
     /// The page's rows and focus, if it is made of rows.
     pub fn list(&self) -> Option<&ListPage> {
         match self {
-            Page::List(list) | Page::Controls(list) | Page::Power(list) => Some(list),
+            Page::List(list) | Page::Controls(list) | Page::Power(list) | Page::Code(list) => {
+                Some(list)
+            }
             Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
 
     fn list_mut(&mut self) -> Option<&mut ListPage> {
         match self {
-            Page::List(list) | Page::Controls(list) | Page::Power(list) => Some(list),
+            Page::List(list) | Page::Controls(list) | Page::Power(list) | Page::Code(list) => {
+                Some(list)
+            }
             Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
@@ -336,6 +385,8 @@ pub struct NowPlaying {
     /// Why this track is playing, when it came from a mix ("New to you").
     /// Empty otherwise.
     pub reason: String,
+    /// The listener likes it: the heart is full.
+    pub liked: bool,
     pub state: PlayerState,
 }
 
@@ -350,6 +401,20 @@ pub struct App {
     clock: Option<Box<dyn Clock>>,
     /// Wi-Fi, if the player has it.
     wifi: Option<Box<dyn Wifi>>,
+    /// Music that comes while DACOS runs, if any can.
+    arrivals: Option<Box<dyn Arrivals>>,
+    /// What has come and not been taken in yet.
+    arrived: Option<Arrival>,
+    /// Sources to download songs from, and which of their states the pages
+    /// were last made from.
+    add_music: Option<Box<dyn AddMusic>>,
+    add_seen: Option<u32>,
+    /// The songs marked, and where, while some are being marked.
+    marks: Option<(At, Vec<String>)>,
+    /// The pages changed by themselves.
+    moved: Effect,
+    /// What the last message was about.
+    said: About,
     stack: Vec<Page>,
     screen_on: bool,
     /// How bright the screen is, 0..=100. 0 is the dimmest it can still be
@@ -359,6 +424,7 @@ pub struct App {
     version: String,
     timeout: Option<Timeout>,
     song_stays: Option<SongStays>,
+    song_light: SongLight,
     /// How long nothing has been playing.
     paused_ms: u32,
     /// How long nothing has been pressed or touched.
@@ -392,6 +458,14 @@ pub struct App {
     /// While the player is being set up for the first time: what to do once
     /// it is.
     set_up: Option<Box<dyn FnOnce()>>,
+    /// The songs the listener likes and hid.
+    taste: Taste,
+    /// The song the listener chose last. Hidden, it plays all the same:
+    /// hidden songs only play when they are chosen.
+    chosen: Option<TrackId>,
+    /// Previous was pressed this long ago at most: a hidden song it comes to
+    /// is passed going back, not forward to where it came from.
+    backwards_ms: u32,
 }
 
 impl App {
@@ -407,12 +481,25 @@ impl App {
             bluetooth: Box::new(NoBluetooth::default()),
             clock: None,
             wifi: None,
+            arrivals: None,
+            arrived: None,
+            add_music: None,
+            add_seen: None,
+            marks: None,
+            moved: Effect::None,
+            said: About::Updates,
             stack: Vec::new(),
             screen_on: true,
             brightness: 75,
             version: String::new(),
             timeout: None,
             song_stays: None,
+            // The least there is: the light is nearly all that it costs.
+            song_light: SongLight {
+                level: 0,
+                kept: 0,
+                keep: Box::new(|_| ()),
+            },
             paused_ms: 0,
             idle_ms: 0,
             ending: None,
@@ -431,10 +518,29 @@ impl App {
             wrap: Box::new(|text| vec![text.to_string()]),
             live_version: 0,
             set_up: None,
+            taste: Taste::new(),
+            chosen: None,
+            backwards_ms: 0,
         };
         let home = app.home();
         app.stack.push(Page::List(home));
         app
+    }
+
+    /// Tells the app what the listener has said about songs before.
+    pub fn with_taste(mut self, taste: Taste) -> App {
+        self.taste = taste;
+        // Home has Liked Songs once a song is liked.
+        self.stack[0] = Page::List(self.home());
+        if let Some(list) = self.stack.last_mut().and_then(Page::list_mut) {
+            tone_rows(&self.taste, &self.catalog, list);
+        }
+        self
+    }
+
+    /// The songs the listener likes and hid.
+    pub fn taste(&self) -> &Taste {
+        &self.taste
     }
 
     /// Gives the app a Bluetooth backend. Without one the panel shows
@@ -466,6 +572,68 @@ impl App {
         self.updates = Some(updates);
         self.follow();
         self
+    }
+
+    /// Tells the app where music that comes while DACOS runs is to be had.
+    pub fn with_arrivals(mut self, arrivals: Box<dyn Arrivals>) -> App {
+        self.arrivals = Some(arrivals);
+        self
+    }
+
+    /// Music has come and is to be taken in.
+    pub fn has_arrivals(&self) -> bool {
+        self.arrived.is_some()
+    }
+
+    fn look_for_arrivals(&mut self) {
+        while let Some(mut new) = self.arrivals.as_mut().and_then(|a| a.take()) {
+            // Each holds the whole library, so only the last one counts.
+            if let Some(before) = self.arrived.take() {
+                new.albums.extend(before.albums);
+            }
+            self.arrived = Some(new);
+        }
+    }
+
+    /// Takes in the music that has come, if any has, and makes the open lists
+    /// again with it. The focus stays on what it was on. Returns the albums
+    /// that have new songs.
+    ///
+    /// Rows move, so whoever shows them calls this when nothing on screen is
+    /// moving and no finger is on it. `tops` says for every page of the stack
+    /// which row is the first to be seen, and is told where that row is now.
+    pub fn take_in(&mut self, tops: &mut [usize]) -> Option<Vec<AlbumId>> {
+        let arrival = self.arrived.take()?;
+        self.catalog = arrival.catalog;
+        self.taste.follow(&self.catalog);
+        for level in 0..self.stack.len() {
+            let mut page = match self.stack[level].list() {
+                Some(ListPage {
+                    target: Some(target),
+                    ..
+                }) => self.list_for(*target),
+                // A song that was liked may be back.
+                Some(ListPage {
+                    live: Some(Live::Liked),
+                    ..
+                }) => self.live_page(Live::Liked),
+                _ => continue,
+            };
+            let Some(list) = self.stack[level].list_mut() else {
+                continue;
+            };
+            page.focus = row_now(&list.rows, list.focus, &page.rows);
+            if let Some(top) = tops.get_mut(level) {
+                *top = row_now(&list.rows, *top, &page.rows);
+            }
+            *list = page;
+        }
+        Some(arrival.albums)
+    }
+
+    /// The screens on the stack, Home first.
+    pub fn pages(&self) -> &[Page] {
+        &self.stack
     }
 
     /// How the versions stand, if they can be changed.
@@ -517,11 +685,29 @@ impl App {
     /// [`message_shown`](Self::message_shown). Only over a list: never over
     /// a song's controls, a password or the set-up.
     pub fn message(&self) -> Option<Message> {
-        let state = self.updates_seen.as_ref()?;
         let free = matches!(self.page(), Page::List(_)) && self.screen_on && !self.setting_up();
         if !free {
             return None;
         }
+        self.update_message().or_else(|| self.songs_message())
+    }
+
+    fn songs_message(&self) -> Option<Message> {
+        let (n, last) = self.songs_came().filter(|_| !self.on_add_music())?;
+        Some(match n {
+            1 => Message {
+                title: "Song Added".to_string(),
+                text: last.to_string(),
+            },
+            n => Message {
+                title: format!("{n} Songs Added"),
+                text: "They are in your library".to_string(),
+            },
+        })
+    }
+
+    fn update_message(&self) -> Option<Message> {
+        let state = self.updates_seen.as_ref()?;
         let version = number(&state.version);
         let (title, text) = match (&state.news, &state.offer) {
             (Some(News::Installed), _) => (
@@ -548,6 +734,15 @@ impl App {
 
     /// The message is on screen, and is not shown again.
     pub fn message_shown(&mut self) {
+        self.said = About::Updates;
+        if self.update_message().is_none() {
+            self.said = About::Songs;
+            if let Some(add) = &mut self.add_music {
+                add.told();
+            }
+            self.follow();
+            return;
+        }
         let Some(updates) = &mut self.updates else {
             return;
         };
@@ -560,12 +755,27 @@ impl App {
         self.follow();
     }
 
-    /// Opens Software Update, as touching a message does.
-    pub fn open_updates(&mut self) -> Effect {
-        if self.updates.is_none() || self.on_updates() {
-            return Effect::None;
+    /// Opens what the last message was about: Software Update, or the songs.
+    pub fn open_message(&mut self) -> Effect {
+        match self.said {
+            About::Songs => {
+                let songs = self.list_for(Target::Songs);
+                if self.page().list().and_then(|l| l.target) == songs.target {
+                    return Effect::None;
+                }
+                self.stack.push(Page::List(songs));
+                Effect::Pushed
+            }
+            About::Updates if self.updates.is_none() || self.on_updates() => Effect::None,
+            About::Updates => self.open_live(Live::Updates),
         }
-        self.open_live(Live::Updates)
+    }
+
+    /// The pages changed without anybody asking for it (somebody signed in
+    /// with the phone): what whoever shows them has to do about it. Said
+    /// once.
+    pub fn moved(&mut self) -> Effect {
+        std::mem::replace(&mut self.moved, Effect::None)
     }
 
     fn ask_updates(&mut self, asked: Update) -> Effect {
@@ -695,15 +905,48 @@ impl App {
         self
     }
 
+    /// The song that stays on the screen is this bright there, and `keep` is
+    /// told where a finger leaves it. Without this it starts at the least.
+    pub fn with_song_light(mut self, level: u8, keep: Box<dyn Fn(u8)>) -> App {
+        let level = level.min(100);
+        self.song_light = SongLight {
+            level,
+            kept: level,
+            keep,
+        };
+        self
+    }
+
+    /// How bright the screen is to be with only the song on it, 0..=100. It
+    /// is a level of its own: [`Self::brightness`] is that of a screen in use.
+    pub fn song_light(&self) -> u8 {
+        self.song_light.level
+    }
+
+    pub fn set_song_light(&mut self, level: u8) {
+        self.song_light.level = level.min(100);
+    }
+
+    /// The finger is off it: where it is now is kept, if that is new.
+    pub fn keep_song_light(&mut self) {
+        let light = &mut self.song_light;
+        if light.level != light.kept {
+            light.kept = light.level;
+            (light.keep)(light.level);
+        }
+    }
+
     /// The song to leave on the screen although it is off, by itself or by
     /// the Power key: the one that plays, if that was asked for in Settings.
     pub fn staying_song(&self) -> Option<TrackId> {
+        self.song_to_stay().filter(|_| !self.screen_on)
+    }
+
+    /// The song that would be left on the screen if it went off now.
+    fn song_to_stay(&self) -> Option<TrackId> {
         let wanted = self.song_stays.as_ref().is_some_and(|s| s.on);
         let plays = self.player.state().playing || self.paused_ms < BETWEEN_SONGS_MS;
-        if self.screen_on || !wanted || !plays {
-            return None;
-        }
-        self.player.state().track
+        self.player.state().track.filter(|_| wanted && plays)
     }
 
     /// The status bar shows this battery. The player turns itself off before
@@ -729,7 +972,11 @@ impl App {
             return;
         };
         battery.tick(elapsed_ms);
-        let resting = !battery.plugged() && !self.player.state().playing;
+        let busy = self.add_music.as_ref().is_some_and(|add| {
+            let coming = |d: &Download| matches!(d.stage, add_music::Stage::Fetching(_));
+            add.state().queue.iter().any(coming)
+        });
+        let resting = !battery.plugged() && !self.player.state().playing && !busy;
         self.rest_ms = if resting {
             self.rest_ms.saturating_add(elapsed_ms)
         } else {
@@ -749,7 +996,8 @@ impl App {
     /// How long the screen is still on if nobody touches it.
     fn screen_left_ms(&self) -> Option<u32> {
         let after_s = self.timeout.as_ref()?.after_s?;
-        let unhurried = self.setting_up() || matches!(self.page(), Page::Keyboard(_));
+        let unhurried =
+            self.setting_up() || matches!(self.page(), Page::Keyboard(_) | Page::Code(_));
         let after_s = after_s.max(if unhurried { UNHURRIED_S } else { 0 });
         self.screen_on
             .then(|| (after_s * 1000).saturating_sub(self.idle_ms))
@@ -763,6 +1011,16 @@ impl App {
     /// It is about to, and the light is to be low meanwhile.
     pub fn dimmed(&self) -> bool {
         self.screen_left_ms().is_some_and(|ms| ms <= DIM_S * 1000)
+    }
+
+    /// How bright it is meanwhile. Not darker than the song that is about to
+    /// stay on it, or the light would go down only to come up again.
+    pub fn dimmed_light(&self) -> u8 {
+        let low = self.brightness / DIM;
+        match self.song_to_stay() {
+            Some(_) => low.max(self.song_light.level.min(self.brightness)),
+            None => low,
+        }
     }
 
     /// The listener wants the player off, or started again. Whoever runs the
@@ -795,6 +1053,7 @@ impl App {
             from: PlayedFrom::Library,
             text: false,
             live: None,
+            target: None,
         }));
         Effect::Pushed
     }
@@ -876,7 +1135,7 @@ impl App {
                 Page::List(_) => Context::List,
                 Page::NowPlaying => Context::NowPlaying,
                 // The panel is a list to the buttons: up, down, choose, back.
-                Page::Controls(_) | Page::Power(_) => Context::List,
+                Page::Controls(_) | Page::Power(_) | Page::Code(_) => Context::List,
                 // So is the keyboard: from key to key, and press.
                 Page::Keyboard(_) => Context::List,
             }
@@ -901,6 +1160,7 @@ impl App {
                 .queue_mix
                 .and_then(|slot| self.catalog.mix(slot))
                 .map_or(String::new(), |mix| mix.reason_for(track.id).to_string()),
+            liked: self.taste.likes(track.id),
             state,
         })
     }
@@ -920,13 +1180,40 @@ impl App {
         if let Some(updates) = &mut self.updates {
             updates.tick(elapsed_ms);
         }
+        let low = self
+            .charge()
+            .is_some_and(|c| !c.plugged && c.percent < DOWNLOADS_PERCENT);
+        let online = self.online();
+        if let Some(add) = &mut self.add_music {
+            add.allow(online, low);
+            add.tick(elapsed_ms);
+            if self.add_seen != Some(add.state().version) {
+                self.follow();
+                self.keep_to_account(true);
+            } else {
+                self.keep_to_account(false);
+            }
+            if self.on_add_music()
+                && self.songs_came().is_some()
+                && let Some(add) = &mut self.add_music
+            {
+                // It was there to be seen.
+                add.told();
+            }
+        }
         self.paused_ms = if self.player.state().playing {
             0
         } else {
             self.paused_ms.saturating_add(elapsed_ms)
         };
+        if self.player.state().track != before {
+            let back = std::mem::take(&mut self.backwards_ms) > 0;
+            self.pass_barred(back);
+        }
+        self.backwards_ms = self.backwards_ms.saturating_sub(elapsed_ms);
         self.tend_battery(elapsed_ms);
         self.look_for_updates();
+        self.look_for_arrivals();
         self.follow();
         self.player.state().track != before
     }
@@ -938,8 +1225,22 @@ impl App {
             Command::VolumeUp => return self.changed(|p| p.volume_by(1)),
             Command::VolumeDown => return self.changed(|p| p.volume_by(-1)),
             Command::PlayPause => return self.changed(|p| p.toggle()),
-            Command::NextTrack => return self.changed(|p| p.next()),
-            Command::PreviousTrack => return self.changed(|p| p.previous()),
+            Command::NextTrack => {
+                let effect = self.changed(|p| p.next());
+                self.pass_barred(false);
+                return effect;
+            }
+            Command::PreviousTrack => {
+                // The real player says later where it went.
+                self.backwards_ms = BACKWARDS_MS;
+                let before = self.player.state().track;
+                let effect = self.changed(|p| p.previous());
+                if self.player.state().track != before {
+                    self.backwards_ms = 0;
+                    self.pass_barred(true);
+                }
+                return effect;
+            }
             Command::Seek(seconds) => return self.changed(|p| p.seek_by(i32::from(seconds))),
             Command::NextMode => {
                 let mode = self.player.state().mode.after();
@@ -959,6 +1260,15 @@ impl App {
             }
             Command::PowerMenu => return self.open_power(),
             Command::Back => return self.back(),
+            Command::Like => return self.like_playing(),
+            Command::SongMenu => {
+                let Some(track) = self.player.state().track else {
+                    return Effect::None;
+                };
+                let menu = self.song_menu(track, self.queue_mix, false);
+                self.stack.push(Page::List(menu));
+                return Effect::Pushed;
+            }
             Command::Up | Command::Down | Command::Select => {}
         }
         if !self.screen_on {
@@ -1009,6 +1319,10 @@ impl App {
         if !keyboard.can_join() {
             return Effect::None;
         }
+        if keyboard.wanted != Wanted::Network {
+            let (id, text) = (keyboard.id.clone(), keyboard.text().to_string());
+            return self.answer_sign_in(&id, &text);
+        }
         if let Some(wifi) = &mut self.wifi {
             wifi.join(&keyboard.id, Some(keyboard.text()));
         }
@@ -1017,10 +1331,11 @@ impl App {
     }
 
     /// A finger was held on one of the panel's buttons: the page behind a
-    /// switch opens, which a tap would have switched.
+    /// switch opens, which a tap would have switched. Held on a song or an
+    /// artist in a list, it opens what can be said about them.
     pub fn hold(&mut self, row: usize) -> Effect {
         let Page::Controls(panel) = self.page() else {
-            return Effect::None;
+            return self.hold_row(row);
         };
         match panel.rows.get(row).map(|r| &r.action) {
             Some(Action::Radio(Radio::Power)) => self.open_live(Live::Bluetooth),
@@ -1092,6 +1407,7 @@ impl App {
             }
             Action::Cancel => self.back(),
             Action::Update(asked) => self.ask_updates(asked),
+            Action::Add(asked) => self.ask_add(asked),
             Action::SetClock(part, to) => {
                 self.set_clock(part, to);
                 self.follow();
@@ -1107,11 +1423,22 @@ impl App {
                 }
                 self.back_to_the_clock()
             }
+            Action::Say(track, said) => {
+                self.say(track, said);
+                self.back()
+            }
             Action::PlayHere => {
-                let tracks: Vec<TrackId> = list.rows.iter().filter_map(|r| r.track).collect();
                 let Some(wanted) = list.rows[row].track else {
                     return Effect::None;
                 };
+                // Hidden songs, and those that are not for this mix, are
+                // left out; the one chosen plays all the same.
+                let tracks: Vec<TrackId> = list
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.track)
+                    .filter(|&t| t == wanted || !self.taste.bars(&self.catalog, t, list.mix))
+                    .collect();
                 // The song that is already loaded is not started again: it is
                 // shown, where it has got to, in the queue it is playing from.
                 // If it was paused it carries on, since choosing a song is
@@ -1133,7 +1460,155 @@ impl App {
                     self.player.set_mode(PlayMode::InOrder);
                 }
                 self.player.play_queue(queue, start, from);
+                self.chosen = Some(wanted);
                 self.open_now_playing()
+            }
+        }
+    }
+
+    /// A finger held on a row of a list: what can be said about its song,
+    /// or about the artist an artist's row opens.
+    fn hold_row(&mut self, row: usize) -> Effect {
+        let Some(Page::List(list)) = self.stack.last() else {
+            return Effect::None;
+        };
+        let Some(held) = list.rows.get(row) else {
+            return Effect::None;
+        };
+        if let Action::Add(Ask::Place(at)) = &held.action {
+            let settings = Live::Add(AddPage::PlaceSettings(at.clone()));
+            return self.open_live(settings);
+        }
+        let menu = match (&held.action, held.track) {
+            (Action::PlayHere, Some(track)) => self.song_menu(track, list.mix, false),
+            (Action::Open(Target::Artist(artist)), _) => {
+                // An artist is named in the log by one of their songs.
+                let artist = *artist;
+                let Some(track) = self.catalog.tracks().iter().find(|t| t.artist == artist) else {
+                    return Effect::None;
+                };
+                self.song_menu(track.id, None, true)
+            }
+            _ => return Effect::None,
+        };
+        if let Some(list) = self.stack.last_mut().and_then(Page::list_mut) {
+            list.focus = row;
+        }
+        self.stack.push(Page::List(menu));
+        Effect::Pushed
+    }
+
+    /// What can be said about `track`: like it, keep it out of `mix`, hide
+    /// it, hide its artist; each the other way round once it was said. Only
+    /// the artist, for an artist's row.
+    fn song_menu(&self, track: TrackId, mix: Option<u8>, artist_only: bool) -> ListPage {
+        let taste = &self.taste;
+        let song = self.catalog.track(track);
+        let artist = song.map_or(0, |t| t.artist);
+        let name = self.catalog.artist_name(artist);
+        let mut rows = Vec::new();
+        if !artist_only {
+            rows.push(if taste.likes(track) {
+                plain("Unlike", Action::Say(track, Said::Unlike))
+            } else {
+                plain("Like", Action::Say(track, Said::Like))
+            });
+            if let Some(slot) = mix.filter(|&slot| !taste.keeps_out(slot, track)) {
+                rows.push(plain(
+                    "Not for This Mix",
+                    Action::Say(track, Said::NotForMix(slot)),
+                ));
+            }
+            rows.push(if taste.hid_song(track) {
+                plain("Show This Song", Action::Say(track, Said::ShowSong))
+            } else {
+                plain("Hide This Song", Action::Say(track, Said::HideSong))
+            });
+        }
+        rows.push(if taste.hid_artist(artist) {
+            plain(
+                &format!("Show {name}"),
+                Action::Say(track, Said::ShowArtist),
+            )
+        } else {
+            plain(
+                &format!("Hide {name}"),
+                Action::Say(track, Said::HideArtist),
+            )
+        });
+        ListPage {
+            title: if artist_only {
+                name.to_string()
+            } else {
+                song.map_or(String::new(), |t| t.title.clone())
+            },
+            large_title: false,
+            rows,
+            focus: 0,
+            mix: None,
+            from: PlayedFrom::Library,
+            text: false,
+            target: None,
+            live: None,
+        }
+    }
+
+    /// The heart on Now Playing.
+    fn like_playing(&mut self) -> Effect {
+        let Some(track) = self.player.state().track else {
+            return Effect::None;
+        };
+        let said = if self.taste.likes(track) {
+            Said::Unlike
+        } else {
+            Said::Like
+        };
+        self.say(track, said);
+        Effect::Changed
+    }
+
+    /// Takes in what was said about a song, has it kept, and acts on it now:
+    /// a song hidden, or kept out of the mix it is playing from, is not
+    /// heard any longer, and its rows are greyed.
+    fn say(&mut self, track: TrackId, said: Said) {
+        self.taste.apply(&self.catalog, track, said);
+        self.player.tell(track, said);
+        if matches!(said, Said::HideSong | Said::HideArtist | Said::NotForMix(_)) {
+            // Even the song chosen: the listener has just said no to it.
+            self.chosen = None;
+            self.pass_barred(false);
+        }
+        let (taste, catalog) = (&self.taste, &self.catalog);
+        for page in &mut self.stack {
+            if let Page::List(list) = page {
+                tone_rows(taste, catalog, list);
+            }
+        }
+        if matches!(said, Said::Like | Said::Unlike) {
+            // Liked Songs, wherever it is on the stack.
+            self.remake_live();
+            self.live_version = self.live_version.wrapping_add(1);
+        }
+    }
+
+    /// Moves on from a song that is not to come up by itself, forward or
+    /// `back`, as long as the player follows at once (the real one tells
+    /// later, and is looked at again when it does).
+    fn pass_barred(&mut self, back: bool) {
+        for _ in 0..PASS_AT_MOST {
+            let Some(now) = self.player.state().track else {
+                return;
+            };
+            if self.chosen == Some(now) || !self.taste.bars(&self.catalog, now, self.queue_mix) {
+                return;
+            }
+            if back {
+                self.player.previous();
+            } else {
+                self.player.next();
+            }
+            if self.player.state().track == Some(now) {
+                return;
             }
         }
     }
@@ -1191,8 +1666,13 @@ impl App {
             self.stack.truncate(at + 1);
             return Effect::Popped;
         }
+        let code = matches!(live, Live::Add(AddPage::Scan(_) | AddPage::Ad(_)));
         let page = self.live_page(live);
-        self.stack.push(Page::List(page));
+        self.stack.push(if code {
+            Page::Code(page)
+        } else {
+            Page::List(page)
+        });
         Effect::Pushed
     }
 
@@ -1300,6 +1780,7 @@ impl App {
         let clock = self.clock.as_ref().map(|clock| clock.state());
         let wifi = self.wifi.as_ref().map(|wifi| wifi.state());
         let updates = self.updates.as_ref().map(|updates| updates.state());
+        let add = self.add_music.as_ref().map(|add| add.state().version);
         let low = self
             .charge()
             .is_some_and(|c| !c.plugged && c.percent < updates::ENOUGH_PERCENT);
@@ -1308,6 +1789,7 @@ impl App {
             && wifi == self.wifi_seen.as_ref()
             && updates == self.updates_seen.as_ref()
             && low == self.low_seen
+            && add == self.add_seen
         {
             return;
         }
@@ -1320,6 +1802,7 @@ impl App {
         }
         self.updates_seen = updates.cloned();
         self.low_seen = low;
+        self.add_seen = add;
         self.wifi_seen = wifi.cloned();
         self.radio_seen = self.bluetooth.state().clone();
         self.clock_seen = clock;
@@ -1330,6 +1813,12 @@ impl App {
         {
             settings.badge = badge;
         }
+        self.remake_live();
+    }
+
+    /// Makes every live page again from what is true now. The focus stays on
+    /// the row that does the same thing, if there still is one.
+    fn remake_live(&mut self) {
         for i in 0..self.stack.len() {
             let Some(list) = self.stack[i].list() else {
                 continue;
@@ -1339,10 +1828,18 @@ impl App {
             };
             // The focus stays on the row that does the same thing, if
             // there still is one; otherwise where it was.
-            let focused = list.rows.get(list.focus).map(|r| r.action.clone());
+            // (A song's row is told by its song: they all play.)
+            let focused = list
+                .rows
+                .get(list.focus)
+                .map(|r| (r.action.clone(), r.track));
             let mut page = self.live_page(live);
             page.focus = focused
-                .and_then(|action| page.rows.iter().position(|r| r.action == action))
+                .and_then(|(action, track)| {
+                    page.rows
+                        .iter()
+                        .position(|r| r.action == action && r.track == track)
+                })
                 .unwrap_or(list.focus)
                 .min(page.rows.len().saturating_sub(1));
             if let Some(list) = self.stack[i].list_mut() {
@@ -1359,6 +1856,25 @@ impl App {
         let clock = self.clock_seen.as_ref();
         let mut focus = 0;
         let (live, title, rows) = match live {
+            Live::Add(mut page) => {
+                let (title, rows) = self.add_page(&mut page);
+                (Live::Add(page), title, rows)
+            }
+            Live::Liked => {
+                let c = &self.catalog;
+                let mut rows: Vec<Row> = self
+                    .taste
+                    .liked()
+                    .iter()
+                    .rev()
+                    .filter(|&&track| c.track(track).is_some())
+                    .map(|&track| song_row(c, track, true))
+                    .collect();
+                if rows.is_empty() {
+                    rows.push(muted("No liked songs"));
+                }
+                (Live::Liked, "Liked Songs".to_string(), rows)
+            }
             Live::Settings => {
                 let mut rows = Vec::new();
                 rows.extend(self.wifi_seen.as_ref().map(wifi_row));
@@ -1622,7 +2138,7 @@ impl App {
                 (Live::Places(region), title, rows)
             }
         };
-        ListPage {
+        let mut page = ListPage {
             title,
             large_title: live == Live::Welcome,
             rows,
@@ -1631,7 +2147,10 @@ impl App {
             from: PlayedFrom::Library,
             text: matches!(live, Live::Notes(_)),
             live: Some(live),
-        }
+            target: None,
+        };
+        tone_rows(&self.taste, &self.catalog, &mut page);
+        page
     }
 
     /// Shows Now Playing, if anything is loaded.
@@ -1683,12 +2202,26 @@ impl App {
                 Action::Open(Target::Mix(mix.slot)),
             ));
         }
+        // Once there is a song liked.
+        if self
+            .taste
+            .liked()
+            .iter()
+            .any(|&t| self.catalog.track(t).is_some())
+        {
+            let liked = Action::OpenLive(Live::Liked);
+            rows.push(row("Liked Songs", "", true, None, None, liked));
+        }
         for (title, target) in [
             ("Artists", Target::Artists),
             ("Albums", Target::Albums),
             ("Songs", Target::Songs),
         ] {
             rows.push(row(title, "", true, None, None, Action::Open(target)));
+        }
+        if self.add_music.is_some() {
+            let add = Action::OpenLive(Live::Add(AddPage::Root));
+            rows.push(row("Add Music", "", true, None, None, add));
         }
         // The last row: `follow` finds it there.
         let settings = Action::OpenLive(Live::Settings);
@@ -1704,38 +2237,13 @@ impl App {
             from: PlayedFrom::Library,
             text: false,
             live: None,
+            target: None,
         }
     }
 
     fn list_for(&self, target: Target) -> ListPage {
         let c = &self.catalog;
-        let track_row = |id: TrackId, with_artist: bool| {
-            let t = c.track(id).expect("row tracks come from the catalogue");
-            // Inside an album every row would show the same art, so it shows none.
-            let tint = if with_artist {
-                c.album(t.album).map(|a| a.tint)
-            } else {
-                None
-            };
-            let subtitle = if with_artist {
-                c.artist_name(t.artist)
-            } else {
-                ""
-            };
-            let row = row(
-                &t.title,
-                subtitle,
-                false,
-                tint,
-                Some(t.id),
-                Action::PlayHere,
-            );
-            if with_artist {
-                row.with_cover(t.album)
-            } else {
-                row
-            }
-        };
+        let track_row = |id: TrackId, with_artist: bool| song_row(c, id, with_artist);
         let (title, rows): (String, Vec<Row>) = match target {
             Target::Artists => (
                 "Artists".into(),
@@ -1806,7 +2314,7 @@ impl App {
                 )
             }
         };
-        ListPage {
+        let mut page = ListPage {
             title,
             large_title: false,
             rows,
@@ -1822,8 +2330,45 @@ impl App {
             },
             text: false,
             live: None,
-        }
+            target: Some(target),
+        };
+        tone_rows(&self.taste, &self.catalog, &mut page);
+        page
     }
+}
+
+/// How many songs in a row are passed over at most, so that a queue of
+/// nothing but hidden songs cannot keep the app busy.
+const PASS_AT_MOST: usize = 500;
+/// How long after Previous the real player may take to say it went back.
+const BACKWARDS_MS: u32 = 2_000;
+
+/// Greys the rows of hidden songs, of songs that are not for the page's mix,
+/// and of hidden artists; and the others not.
+fn tone_rows(taste: &Taste, catalog: &Catalog, list: &mut ListPage) {
+    for row in &mut list.rows {
+        let barred = match (&row.action, row.track) {
+            (Action::PlayHere, Some(track)) => taste.bars(catalog, track, list.mix),
+            (Action::Open(Target::Artist(artist)), _) => taste.hid_artist(*artist),
+            _ => continue,
+        };
+        row.tone = match (barred, row.tone) {
+            (true, Tone::Normal) => Tone::Muted,
+            (false, Tone::Muted) => Tone::Normal,
+            (_, tone) => tone,
+        };
+    }
+}
+
+/// Where the row at `at` in `before` is in `now`: the one that does the same.
+/// If it is gone, the next one after it that is not.
+fn row_now(before: &[Row], at: usize, now: &[Row]) -> usize {
+    let same = |a: &Row, b: &Row| a.track == b.track && a.action == b.action;
+    before
+        .iter()
+        .skip(at)
+        .find_map(|row| now.iter().position(|r| same(r, row)))
+        .unwrap_or_else(|| at.min(now.len().saturating_sub(1)))
 }
 
 fn row(
@@ -1840,13 +2385,44 @@ fn row(
         chevron,
         tint,
         cover: None,
+        picture: None,
         track,
         value: String::new(),
         tone: Tone::Normal,
         switch: None,
+        mark: None,
         badge: false,
         progress: None,
         action,
+    }
+}
+
+/// A song's row, which plays it; with its artist and cover, except inside
+/// its album, where every row would show the same.
+fn song_row(c: &Catalog, id: TrackId, with_artist: bool) -> Row {
+    let t = c.track(id).expect("row tracks come from the catalogue");
+    let tint = if with_artist {
+        c.album(t.album).map(|a| a.tint)
+    } else {
+        None
+    };
+    let subtitle = if with_artist {
+        c.artist_name(t.artist)
+    } else {
+        ""
+    };
+    let row = row(
+        &t.title,
+        subtitle,
+        false,
+        tint,
+        Some(t.id),
+        Action::PlayHere,
+    );
+    if with_artist {
+        row.with_cover(t.album)
+    } else {
+        row
     }
 }
 
@@ -3043,6 +3619,42 @@ mod tests {
     }
 
     #[test]
+    fn the_songs_light_is_its_own_and_dimming_does_not_go_below_it() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app()
+            .with_brightness(60)
+            .with_song_staying(true, Box::new(|_| ()))
+            .with_song_light(40, Box::new(move |level| told.borrow_mut().push(level)));
+        assert_eq!((app.song_light(), app.brightness()), (40, 60));
+
+        // Kept where it was left, and only if that is somewhere else.
+        app.keep_song_light();
+        app.set_song_light(55);
+        app.set_song_light(50);
+        app.keep_song_light();
+        app.keep_song_light();
+        assert_eq!(*kept.borrow(), [50]);
+        assert_eq!((app.song_light(), app.brightness()), (50, 60));
+
+        // Nothing plays, so nothing will stay: as low as ever.
+        app.tick(BETWEEN_SONGS_MS);
+        assert_eq!(app.dimmed_light(), 20);
+        focus_on(&mut app, "Songs");
+        app.handle(Command::Select);
+        app.handle(Command::Select);
+        app.tick(20);
+        assert!(app.player_state().playing);
+        assert_eq!(app.dimmed_light(), 50, "not down and up again");
+        app.set_song_light(100);
+        assert_eq!(app.dimmed_light(), 60, "nor up from where it is");
+        app.set_song_light(0);
+        assert_eq!(app.dimmed_light(), 20);
+    }
+
+    #[test]
     fn paused_and_left_alone_the_player_turns_itself_off() {
         struct Says(Rc<Cell<bool>>);
         impl Gauge for Says {
@@ -3406,5 +4018,340 @@ mod tests {
                 (1, PlayedFrom::Library)
             ]
         );
+    }
+
+    fn titles(app: &App) -> Vec<String> {
+        list(app).rows.iter().map(|r| r.title.clone()).collect()
+    }
+
+    fn row_titled(app: &App, title: &str) -> usize {
+        titles(app).iter().position(|t| t == title).expect(title)
+    }
+
+    /// Opens, from Home, the first album with at least this many songs, and
+    /// gives its songs.
+    fn open_album(app: &mut App, songs: usize) -> Vec<TrackId> {
+        let albums = row_titled(app, "Albums");
+        assert_eq!(app.activate(albums), Effect::Pushed);
+        let c = app.catalog();
+        let at = c
+            .albums()
+            .iter()
+            .position(|a| c.tracks_on(a.id).count() >= songs)
+            .expect("an album that long");
+        assert_eq!(app.activate(at), Effect::Pushed);
+        list(app).rows.iter().filter_map(|r| r.track).collect()
+    }
+
+    fn artist_of(app: &App, track: TrackId) -> String {
+        let c = app.catalog();
+        c.artist_name(c.track(track).unwrap().artist).to_string()
+    }
+
+    #[test]
+    fn the_heart_likes_the_song_that_is_on_and_its_menu_says_the_rest() {
+        let mut app = app();
+        assert_eq!(app.handle(Command::Like), Effect::None, "nothing is on");
+        assert_eq!(app.handle(Command::SongMenu), Effect::None);
+        let songs = open_album(&mut app, 3);
+        app.activate(0);
+        assert!(matches!(app.page(), Page::NowPlaying));
+        assert!(!app.now_playing().unwrap().liked);
+        assert_eq!(app.handle(Command::Like), Effect::Changed);
+        assert!(app.now_playing().unwrap().liked);
+        assert!(app.taste().likes(songs[0]));
+
+        // Held, the heart opens the rest, on a page of the song's own.
+        assert_eq!(app.handle(Command::SongMenu), Effect::Pushed);
+        let artist = artist_of(&app, songs[0]);
+        assert_eq!(
+            titles(&app),
+            ["Unlike", "Hide This Song", &format!("Hide {artist}")]
+        );
+        assert_eq!(
+            list(&app).title,
+            app.catalog().track(songs[0]).unwrap().title
+        );
+        assert_eq!(app.back(), Effect::Popped, "nothing said");
+        assert!(app.taste().likes(songs[0]));
+
+        // Each row says it, and goes back to the song.
+        app.handle(Command::SongMenu);
+        assert_eq!(app.activate(row_titled(&app, "Unlike")), Effect::Popped);
+        assert!(matches!(app.page(), Page::NowPlaying));
+        assert!(!app.now_playing().unwrap().liked);
+        assert_eq!(app.player_state().track, Some(songs[0]), "it plays on");
+    }
+
+    #[test]
+    fn a_hidden_song_is_passed_and_greyed_and_plays_only_when_chosen() {
+        let mut app = app();
+        let songs = open_album(&mut app, 3);
+        app.activate(0);
+        app.handle(Command::SongMenu);
+        assert_eq!(
+            app.activate(row_titled(&app, "Hide This Song")),
+            Effect::Popped
+        );
+        assert!(matches!(app.page(), Page::NowPlaying));
+        assert_eq!(
+            app.player_state().track,
+            Some(songs[1]),
+            "not heard any longer"
+        );
+        app.back();
+        assert_eq!(list(&app).rows[0].tone, Tone::Muted);
+        assert_eq!(list(&app).rows[1].tone, Tone::Normal);
+
+        // The album played from another of its songs leaves it out.
+        app.activate(2);
+        assert_eq!(app.player_state().queue_len, songs.len() - 1);
+        // Back from the song after it, Previous goes past it too.
+        app.back();
+        app.activate(1);
+        app.handle(Command::NextTrack);
+        assert_eq!(app.player_state().track, Some(songs[2]));
+
+        // Chosen, it plays, and the songs after it with it.
+        app.back();
+        app.activate(0);
+        assert_eq!(app.player_state().track, Some(songs[0]));
+        assert_eq!(app.player_state().queue_len, songs.len());
+
+        // Held in the list, it can be shown again.
+        app.back();
+        assert_eq!(app.hold(0), Effect::Pushed);
+        assert_eq!(
+            app.activate(row_titled(&app, "Show This Song")),
+            Effect::Popped
+        );
+        assert_eq!(list(&app).rows[0].tone, Tone::Normal);
+        assert!(!app.taste().hides(app.catalog(), songs[0]));
+    }
+
+    #[test]
+    fn previous_goes_back_past_a_hidden_song() {
+        let mut app = app();
+        let songs = open_album(&mut app, 3);
+        assert_eq!(app.hold(1), Effect::Pushed);
+        app.activate(row_titled(&app, "Hide This Song"));
+        // Chosen, the hidden song plays; then the third, without the second.
+        app.activate(0);
+        app.handle(Command::NextTrack);
+        assert_eq!(app.player_state().track, Some(songs[2]));
+        app.handle(Command::PreviousTrack);
+        assert_eq!(app.player_state().track, Some(songs[0]));
+    }
+
+    #[test]
+    fn a_song_hidden_while_its_queue_plays_is_passed_when_it_comes_up() {
+        let mut app = app();
+        let songs = open_album(&mut app, 3);
+        app.activate(0);
+        app.back();
+        assert_eq!(app.hold(1), Effect::Pushed);
+        assert_eq!(
+            app.activate(row_titled(&app, "Hide This Song")),
+            Effect::Popped
+        );
+        assert_eq!(
+            app.player_state().track,
+            Some(songs[0]),
+            "the one on plays on"
+        );
+        // At its end the next song is the hidden one, and it is passed.
+        let length = u32::from(app.catalog().track(songs[0]).unwrap().duration_s) * 1000;
+        assert!(app.tick(length + 10));
+        assert_eq!(app.player_state().track, Some(songs[2]));
+    }
+
+    #[test]
+    fn an_artist_held_in_a_list_is_hidden_with_all_their_songs_and_shown_again() {
+        let mut app = app();
+        app.activate(row_titled(&app, "Artists"));
+        let name = list(&app).rows[0].title.clone();
+        assert_eq!(app.hold(0), Effect::Pushed);
+        assert_eq!(list(&app).title, name);
+        assert_eq!(titles(&app), [format!("Hide {name}")]);
+        assert_eq!(app.activate(0), Effect::Popped);
+        assert_eq!(list(&app).rows[0].tone, Tone::Muted);
+        assert_eq!(list(&app).rows[1].tone, Tone::Normal);
+
+        // Their songs are greyed everywhere, and no one else's.
+        app.back();
+        app.activate(row_titled(&app, "Songs"));
+        let c = app.catalog();
+        for row in &list(&app).rows {
+            let theirs = c.artist_name(c.track(row.track.unwrap()).unwrap().artist) == name;
+            assert_eq!(row.tone == Tone::Muted, theirs, "{}", row.title);
+        }
+        app.back();
+        app.activate(row_titled(&app, "Artists"));
+        app.hold(0);
+        assert_eq!(titles(&app), [format!("Show {name}")]);
+        app.activate(0);
+        assert_eq!(list(&app).rows[0].tone, Tone::Normal);
+    }
+
+    #[test]
+    fn a_song_not_for_its_mix_is_left_out_of_that_mix_only() {
+        let mut app = app();
+        assert_eq!(app.activate(0), Effect::Pushed, "the first mix");
+        let songs: Vec<TrackId> = list(&app).rows.iter().filter_map(|r| r.track).collect();
+        app.activate(0);
+        app.handle(Command::SongMenu);
+        assert_eq!(titles(&app)[1], "Not for This Mix");
+        assert_eq!(app.activate(1), Effect::Popped);
+        assert_eq!(app.player_state().track, Some(songs[1]));
+        assert!(
+            !app.taste().hides(app.catalog(), songs[0]),
+            "it is not hidden"
+        );
+
+        // Greyed in the mix, its menu says it no more, and it is left out of
+        // the mix when it is played again.
+        app.back();
+        assert_eq!(list(&app).rows[0].tone, Tone::Muted);
+        app.hold(0);
+        assert!(!titles(&app).contains(&"Not for This Mix".to_string()));
+        app.back();
+        app.activate(2);
+        assert_eq!(app.player_state().queue_len, songs.len() - 1);
+
+        // Anywhere else it is as it was.
+        app.back();
+        app.back();
+        app.activate(row_titled(&app, "Songs"));
+        let row = list(&app)
+            .rows
+            .iter()
+            .find(|r| r.track == Some(songs[0]))
+            .unwrap();
+        assert_eq!(row.tone, Tone::Normal);
+    }
+
+    #[test]
+    fn what_was_said_before_is_shown_from_the_start() {
+        let mut taste = Taste::new();
+        let c = demo();
+        let first = c.artists()[0].id;
+        let song = c.tracks().iter().find(|t| t.artist == first).unwrap().id;
+        taste.apply(&c, song, Said::HideArtist);
+        let mut app = App::new(c, Box::new(FakePlayer::new())).with_taste(taste);
+        app.activate(row_titled(&app, "Artists"));
+        assert_eq!(list(&app).rows[0].tone, Tone::Muted);
+        assert_eq!(list(&app).rows[1].tone, Tone::Normal);
+    }
+
+    fn tracks_listed(app: &App) -> Vec<TrackId> {
+        list(app).rows.iter().filter_map(|r| r.track).collect()
+    }
+
+    #[test]
+    fn likes_and_hides_hold_when_the_library_changes() {
+        let whole = crate::catalog::demo();
+        let without = |gone: Option<TrackId>| {
+            let there = |t: &&crate::catalog::Track| Some(t.id) != gone;
+            Catalog::new(
+                whole.artists().to_vec(),
+                whole.albums().to_vec(),
+                whole.tracks().iter().filter(there).cloned().collect(),
+                whole.mixes().to_vec(),
+            )
+        };
+        let (send, news) = std::sync::mpsc::channel();
+        let come = |app: &mut App, catalog| {
+            let albums = Vec::new();
+            send.send(Arrival { catalog, albums }).unwrap();
+            app.tick(16);
+            app.take_in(&mut []).unwrap();
+        };
+        let mut app =
+            App::new(without(None), Box::new(FakePlayer::new())).with_arrivals(Box::new(news));
+        let songs = open_album(&mut app, 3);
+        for n in [1, 0] {
+            app.hold(n);
+            app.activate(row_titled(&app, "Like"));
+        }
+        app.hold(2);
+        app.activate(row_titled(&app, "Hide This Song"));
+        come(&mut app, without(None));
+        assert_eq!(list(&app).rows[2].tone, Tone::Muted, "still greyed");
+        app.back();
+        app.back();
+        app.activate(row_titled(&app, "Liked Songs"));
+        app.activate(1);
+        app.back();
+        assert_eq!(list(&app).focus, 1);
+
+        // One goes and comes back while the page is open; its like is kept.
+        come(&mut app, without(Some(songs[0])));
+        assert_eq!(tracks_listed(&app), [songs[1]]);
+        assert_eq!(list(&app).focus, 0, "on the same song");
+        come(&mut app, without(None));
+        assert_eq!(tracks_listed(&app), [songs[0], songs[1]]);
+        assert_eq!(list(&app).focus, 1);
+    }
+
+    #[test]
+    fn liked_songs_lists_the_songs_liked_the_newest_first() {
+        let mut app = app();
+        assert!(!titles(&app).contains(&"Liked Songs".to_string()));
+        let songs = open_album(&mut app, 3);
+        for n in [1, 0] {
+            assert_eq!(app.hold(n), Effect::Pushed);
+            app.activate(row_titled(&app, "Like"));
+        }
+        app.back();
+        app.back();
+        let at = row_titled(&app, "Liked Songs");
+        assert_eq!(titles(&app)[at + 1], "Artists", "first in the library");
+        assert_eq!(app.activate(at), Effect::Pushed);
+        assert_eq!(tracks_listed(&app), [songs[0], songs[1]]);
+
+        // Played from there, the queue is the list.
+        app.activate(1);
+        assert_eq!(app.player_state().track, Some(songs[1]));
+        assert_eq!(app.player_state().queue_len, 2);
+
+        // Unliked on Now Playing, it has left the list under it, and the
+        // focus is on the song it was on before.
+        app.handle(Command::Like);
+        app.back();
+        assert_eq!(list(&app).title, "Liked Songs");
+        assert_eq!(tracks_listed(&app), [songs[0]]);
+        assert_eq!(list(&app).focus, 0);
+
+        // Liked again, it comes first.
+        app.open_now_playing();
+        app.handle(Command::Like);
+        app.back();
+        assert_eq!(tracks_listed(&app), [songs[1], songs[0]]);
+
+        // The last ones unliked from their own rows: the page says so, and
+        // Home has the row no more.
+        for _ in 0..2 {
+            app.hold(0);
+            assert_eq!(app.activate(row_titled(&app, "Unlike")), Effect::Popped);
+        }
+        assert_eq!(titles(&app), ["No liked songs"]);
+        assert_eq!(list(&app).rows[0].tone, Tone::Muted);
+        app.back();
+        assert!(!titles(&app).contains(&"Liked Songs".to_string()));
+    }
+
+    #[test]
+    fn songs_liked_before_are_there_from_the_start_and_hidden_ones_greyed() {
+        let c = demo();
+        let [a, b] = [0, 1].map(|n| c.tracks()[n].id);
+        let mut taste = Taste::new();
+        taste.apply(&c, a, Said::Like);
+        taste.apply(&c, b, Said::Like);
+        taste.apply(&c, a, Said::HideSong);
+        let mut app = App::new(c, Box::new(FakePlayer::new())).with_taste(taste);
+        app.activate(row_titled(&app, "Liked Songs"));
+        assert_eq!(tracks_listed(&app), [b, a]);
+        assert_eq!(list(&app).rows[1].tone, Tone::Muted);
+        assert_eq!(list(&app).rows[0].tone, Tone::Normal);
     }
 }

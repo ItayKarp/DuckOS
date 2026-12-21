@@ -14,8 +14,8 @@
 //!   6..16   reserved, zero
 //!
 //! record, 16 bytes
-//!   0..4    subject        u32  track id; artist id for HideArtist/UnhideArtist;
-//!                               pool item id for Discover* kinds
+//!   0..4    subject        u32  track id (for HideArtist/UnhideArtist, one of the
+//!                               artist's tracks); pool item id for Discover* kinds
 //!   4..8    time           u32  Unix seconds (UTC) when the play started / the action happened
 //!   8..10   listened_s     u16  seconds actually heard, saturating
 //!   10..12  duration_s     u16  track duration in seconds, saturating
@@ -74,9 +74,11 @@ pub enum Kind {
     Unlike,
     HideTrack,
     UnhideTrack,
-    /// `subject` is an artist id.
+    /// `subject` is one of the artist's tracks, which names the artist for
+    /// as long as it is in the library. Artists have no lasting ids: their
+    /// numbers change whenever the library gains or loses one.
     HideArtist,
-    /// `subject` is an artist id.
+    /// `subject` is one of the artist's tracks, as for `HideArtist`.
     UnhideArtist,
     /// "Not for this mix": `context_id` is the mix slot.
     NotForMix,
@@ -93,8 +95,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Whether `subject` is a track id for this kind of record (it is an
-    /// artist id or a discovery item id for the others). An unknown kind is
+    /// Whether `subject` is a track id for this kind of record (it is a
+    /// discovery item id for the others). An unknown kind is
     /// not taken for a track.
     pub const fn subject_is_track(self) -> bool {
         matches!(
@@ -109,6 +111,8 @@ impl Kind {
                 | Kind::Unlike
                 | Kind::HideTrack
                 | Kind::UnhideTrack
+                | Kind::HideArtist
+                | Kind::UnhideArtist
                 | Kind::NotForMix
         )
     }

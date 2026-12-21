@@ -22,6 +22,7 @@
 //! order and unknown columns are ignored.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 
 use dacos_rec::library::MAX_GENRES;
@@ -248,7 +249,13 @@ impl LibIndex {
         let mut temporary = path.as_os_str().to_owned();
         temporary.push(".tmp");
         let temporary = Path::new(&temporary);
-        std::fs::write(temporary, self.to_tsv())
+        // Brought onto the card before it takes the old one's place: this is
+        // written while music plays, and the power can go at any moment.
+        std::fs::File::create(temporary)
+            .and_then(|mut file| {
+                file.write_all(self.to_tsv().as_bytes())?;
+                file.sync_all()
+            })
             .map_err(|e| format!("{}: {e}", temporary.display()))?;
         std::fs::rename(temporary, path).map_err(|e| format!("{}: {e}", path.display()))
     }

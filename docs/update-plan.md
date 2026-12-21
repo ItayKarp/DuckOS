@@ -136,10 +136,13 @@ Those there are: `crates/dacos/tests/change_over.rs`, `crates/dacos-net/tests/up
 
 Found while planning, and the owner's to decide:
 
-- [ ] **A licence.** There is none in the repository. Slint is free in three ways, and its royalty-free licence leaves out embedded devices, so DACOS would use it under **GPLv3**, which means giving DuckOS a licence that fits it. This is a reading of Slint's licence page and not legal advice.
+- [x] **A licence: GPLv3 or later** (the owner, 2026-12-20), in `LICENSE`, every crate's `Cargo.toml` and the README. Slint is free in three ways, and its royalty-free licence says "Use in embedded systems is excluded", so DACOS uses it under the GPLv3, which only allows a licence that fits it. "Or later" lets whoever gets DACOS follow a newer GPL from the Free Software Foundation as well; none exists. This is a reading of the licence texts and not legal advice.
+- [ ] **The other libraries' notices with each release.** MIT, BSD and the like ask that their notices travel with the program, so the player program in a release needs a file that lists them.
 - [x] **The mail address in the commits.** Hidden in all of them (2026-12-20): DuckOS was made again with a cleaned history.
 - [x] **The old workflow logs** stayed in the old repository, which stays private.
 - [x] No vendor firmware and no listening history by name in any commit, and no private keys, GitHub keys or Wi-Fi passwords found by a simple search (2026-12-20). To be done again, and more thoroughly, on the day.
+- [x] **Done again once DuckOS was public** (2026-12-20), over every file and every commit: no mail address but GitHub's private one, no keys, tokens, passwords, network names, home folders or local addresses. The address of the owner's AirPods was in the tracker and in a test, and both now use a made-up one; older commits still hold it. The documents still name some artists of the owner's library and quote the owner.
+- [x] **What the player program is made of:** 369 libraries. Slint is the only one that asks for anything like the GPL. Symphonia is MPL-2.0, which works with the GPL. The other libraries only ask that their notices travel with the program. The two fonts are under the SIL Open Font Licence, which allows shipping them with any program. bliss-rs and the Essentia models, which the research named, are not used.
 
 ## Sources
 

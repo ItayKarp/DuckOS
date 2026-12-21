@@ -14,9 +14,16 @@ pub struct Charge {
 pub trait Gauge {
     /// `None` if it cannot be told now.
     fn read(&mut self) -> Option<Charge>;
+
+    /// Whether the cable has gone in or out, or the charging begun or ended,
+    /// so that it is to be read at once. Asked at every turn of the main
+    /// loop, so it must cost next to nothing.
+    fn changed(&mut self) -> bool {
+        false
+    }
 }
 
-/// How often it is read.
+/// How often it is read when nothing has changed but the charge.
 const EVERY_MS: u32 = 20_000;
 /// At this charge the player is turned off, so that it ends what it is
 /// doing, and not wherever it is when the power goes.
@@ -40,29 +47,36 @@ impl Battery {
             next_ms: 0,
             empty: 0,
         };
-        battery.read();
+        battery.next_ms = EVERY_MS;
+        battery.read(true);
         battery
     }
 
-    fn read(&mut self) {
-        self.next_ms = EVERY_MS;
+    /// `counts` for one of the readings that come at their time: only those
+    /// tell that it is empty. Several at once, as a cable goes in or out,
+    /// are no surer than one.
+    fn read(&mut self, counts: bool) {
         // What cannot be read stays as it was, and is no sign of anything.
         let Some(charge) = self.gauge.read() else {
             return;
         };
         self.charge = Some(charge);
-        self.empty = if charge.percent <= EMPTY && !charge.plugged {
-            self.empty.saturating_add(1)
-        } else {
-            0
-        };
+        if charge.percent > EMPTY || charge.plugged {
+            self.empty = 0;
+        } else if counts {
+            self.empty = self.empty.saturating_add(1);
+        }
     }
 
     pub fn tick(&mut self, elapsed_ms: u32) {
         if self.next_ms > elapsed_ms {
             self.next_ms -= elapsed_ms;
+            if self.gauge.changed() {
+                self.read(false);
+            }
         } else {
-            self.read();
+            self.next_ms = EVERY_MS;
+            self.read(true);
         }
     }
 
@@ -85,12 +99,58 @@ mod tests {
     use std::cell::Cell;
     use std::rc::Rc;
 
-    struct Said(Rc<Cell<Option<Charge>>>);
+    /// What it says, and whether it says that this is new.
+    #[derive(Clone, Default)]
+    struct Said(Rc<Cell<Option<Charge>>>, Rc<Cell<bool>>);
 
     impl Gauge for Said {
         fn read(&mut self) -> Option<Charge> {
             self.0.get()
         }
+
+        fn changed(&mut self) -> bool {
+            self.1.take()
+        }
+    }
+
+    #[test]
+    fn the_cable_is_seen_at_once_and_not_at_the_next_reading() {
+        let says = |percent, plugged| Some(Charge { percent, plugged });
+        let said = Said::default();
+        said.0.set(says(60, false));
+        let mut battery = Battery::new(Box::new(said.clone()));
+        battery.tick(1_000);
+        said.0.set(says(60, true));
+        battery.tick(5);
+        assert!(!battery.plugged(), "nobody has said so");
+        said.1.set(true);
+        battery.tick(5);
+        assert!(battery.plugged());
+        said.0.set(says(60, false));
+        said.1.set(true);
+        battery.tick(5);
+        assert!(!battery.plugged());
+        // The reading at its time is not put off by that.
+        said.0.set(says(59, false));
+        battery.tick(EVERY_MS - 1_020);
+        assert_eq!(battery.charge(), says(60, false));
+        battery.tick(5);
+        assert_eq!(battery.charge(), says(59, false));
+    }
+
+    #[test]
+    fn many_changes_at_once_do_not_make_it_empty() {
+        let said = Said::default();
+        said.0.set(Some(Charge {
+            percent: 0,
+            plugged: false,
+        }));
+        let mut battery = Battery::new(Box::new(said.clone()));
+        for _ in 0..10 {
+            said.1.set(true);
+            battery.tick(5);
+        }
+        assert!(!battery.is_empty());
     }
 
     #[test]
@@ -102,7 +162,7 @@ mod tests {
             })
         };
         let says = Rc::new(Cell::new(on(60)));
-        let mut battery = Battery::new(Box::new(Said(says.clone())));
+        let mut battery = Battery::new(Box::new(Said(says.clone(), Rc::default())));
         assert_eq!(battery.charge(), on(60));
         // A wrong nought or two is nothing; neither is no answer.
         for said in [on(0), on(0), None, on(4), on(1), on(1)] {

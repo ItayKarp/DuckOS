@@ -8,10 +8,12 @@
 //! * [`normalize`]: making two spellings of a name compare equal.
 //! * [`copies`]: recognising the same song stored twice.
 //! * [`art`]: album covers, scaled to the panel and kept.
+//! * [`added`]: where songs that DACOS fetched came from, and their names.
 //!
 //! The Mac companion uses this today. The player will use the same code to
 //! index its microSD card.
 
+pub mod added;
 pub mod art;
 pub mod copies;
 pub mod libindex;
@@ -21,4 +23,4 @@ pub mod tags;
 
 pub use copies::Copies;
 pub use libindex::{LibIndex, LibTrack};
-pub use scan::{ScanOptions, ScanReport, scan};
+pub use scan::{ScanOptions, ScanReport, scan, take_in};

@@ -7,10 +7,10 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dacos_audio::{Goes, Output, Request, Routed, Samples, Service, Volume};
 use dacos_bt::wire::{CALL, Framer};
 use dacos_bt::{BluezBluetooth, Bus, Config, Message, Value};
 use dacos_ui_model::bluetooth::{Bluetooth, Link, Power, State};
@@ -29,6 +29,20 @@ struct Nearby {
     known: bool,
     /// Pairing and connecting work.
     answers: bool,
+    /// Connected, it takes no sound, and what puts that right.
+    silent: Silent,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Silent {
+    No,
+    /// Until its sound is asked for.
+    UntilAsked,
+    /// Until it is disconnected; BlueZ says that asking did work.
+    UntilAfresh,
+    /// The same, and asking for its sound is an error.
+    UntilAfreshAndSaysSo,
+    ForGood,
 }
 
 impl Nearby {
@@ -62,6 +76,7 @@ fn headphones(address: &'static str, name: &'static str) -> Nearby {
         trusted: false,
         known: false,
         answers: true,
+        silent: Silent::No,
     }
 }
 
@@ -198,7 +213,30 @@ fn answer(model: &mut Model, call: &Message) -> Option<Message> {
             ok
         }
         "Disconnect" => {
-            model.devices[device?].connected = false;
+            let device = &mut model.devices[device?];
+            device.connected = false;
+            if device.silent != Silent::ForGood {
+                device.silent = Silent::No;
+            }
+            ok
+        }
+        "ConnectProfile" => {
+            let device = &mut model.devices[device?];
+            assert_eq!(
+                call.body.first().and_then(Value::as_str),
+                Some("0000110b-0000-1000-8000-00805f9b34fb")
+            );
+            match device.silent {
+                Silent::UntilAsked => device.silent = Silent::No,
+                Silent::UntilAfreshAndSaysSo => {
+                    return Some(Message::error_reply(
+                        call,
+                        "org.bluez.Error.NotAvailable",
+                        "Operation currently not available",
+                    ));
+                }
+                _ => {}
+            }
             ok
         }
         "RemoveDevice" => {
@@ -310,6 +348,16 @@ fn serve(mut stream: UnixStream, model: Arc<Mutex<Model>>) {
             if model.lock().unwrap().silent {
                 continue;
             }
+            if call.member.as_deref() == Some("Disconnect") {
+                // It ends what is under way, too.
+                let (ended, rest): (Vec<_>, Vec<_>) =
+                    waiting.into_iter().partition(|(_, w)| w.path == call.path);
+                waiting = rest;
+                for (_, call) in ended {
+                    let error = "org.bluez.Error.Failed";
+                    out.push(Message::error_reply(&call, error, "Cancelled"));
+                }
+            }
             match answer(&mut model.lock().unwrap(), &call) {
                 Some(reply) => out.push(reply),
                 None => waiting.push((Instant::now() + Duration::from_millis(120), call)),
@@ -338,6 +386,7 @@ fn config() -> Config {
         poll_off: Duration::from_millis(40),
         scan: Duration::from_millis(400),
         attempt: Duration::from_secs(3),
+        settle: Duration::from_millis(300),
         ..Config::default()
     }
 }
@@ -671,21 +720,437 @@ fn whoever_routes_the_sound_is_told_while_a_device_is_connected() {
     let mut radio = radio(&model, config);
     radio.set_power(true);
     until(&mut radio, "three devices", |s| s.devices.len() == 3);
-    assert!(!sound.load(Ordering::Relaxed), "nothing is connected yet");
+    assert_eq!(sound.get(), Goes::Main, "nothing is connected yet");
 
     radio.connect("AA:00:00:00:00:01");
     until(&mut radio, "connected", |s| s.connected().is_some());
-    assert!(sound.load(Ordering::Relaxed));
+    assert_eq!(sound.get(), Goes::Other);
 
     radio.disconnect("AA:00:00:00:00:01");
     until(&mut radio, "disconnected", |s| s.connected().is_none());
-    assert!(!sound.load(Ordering::Relaxed));
+    assert_eq!(sound.get(), Goes::Main);
 
     // And not left set when the radio code goes.
     radio.connect("AA:00:00:00:00:01");
     until(&mut radio, "connected again", |s| s.connected().is_some());
     drop(radio);
-    assert!(!sound.load(Ordering::Relaxed));
+    assert_eq!(sound.get(), Goes::Main);
+}
+
+/// Everything the switch says from now on, each thing once, for as long as
+/// `going` holds.
+fn said(sound: &dacos_audio::Switch, mut going: impl FnMut() -> bool) -> Vec<Goes> {
+    let mut said = vec![sound.get()];
+    loop {
+        let on = going();
+        let now = sound.get();
+        if said.last() != Some(&now) {
+            said.push(now);
+        }
+        if !on {
+            return said;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+#[test]
+fn whoever_routes_the_sound_is_told_that_it_moves_from_one_device_to_another() {
+    let model = Arc::new(Mutex::new(Model {
+        devices: neighbourhood(),
+        ..Model::default()
+    }));
+    let config = config();
+    let sound = config.sound.clone();
+    let mut radio = radio(&model, config);
+    radio.set_power(true);
+    until(&mut radio, "three devices", |s| s.devices.len() == 3);
+    let to = |radio: &mut BluezBluetooth, address: &str, name: &str, link_then: Link| {
+        radio.connect(address);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        said(&sound, || {
+            radio.tick(16);
+            assert!(Instant::now() < deadline, "{name} was never {link_then:?}");
+            link(radio.state(), name) != Some(link_then) || sound.get() == Goes::Moving
+        })
+    };
+
+    // The first device: there is nothing to move from.
+    assert_eq!(
+        to(
+            &mut radio,
+            "AA:00:00:00:00:01",
+            "Kitchen Speaker",
+            Link::Connected
+        ),
+        [Goes::Main, Goes::Other]
+    );
+    // Another, which is paired with first: never "nowhere" on the way.
+    assert_eq!(
+        to(
+            &mut radio,
+            "AA:00:00:00:00:02",
+            "Studio Headphones",
+            Link::Connected
+        ),
+        [Goes::Other, Goes::Moving, Goes::Other]
+    );
+    // One that is not there: the sound has nowhere to go after it.
+    assert_eq!(
+        to(&mut radio, "AA:00:00:00:00:03", "Old Earbuds", Link::Failed),
+        [Goes::Other, Goes::Moving, Goes::Main]
+    );
+    // One that BlueZ says cannot be connected to, and that is a moment
+    // later all the same.
+    radio.connect("AA:00:00:00:00:01");
+    until(&mut radio, "connected", |s| s.connected().is_some());
+    radio.connect("AA:00:00:00:00:03");
+    until(&mut radio, "trying", |s| {
+        link(s, "Old Earbuds") == Some(Link::Connecting)
+    });
+    until(&mut radio, "a no", |s| {
+        link(s, "Old Earbuds") == Some(Link::Failed)
+    });
+    assert_eq!(sound.get(), Goes::Moving, "it is waited for a little");
+    model.lock().unwrap().devices[2].connected = true;
+    let mut then = said(&sound, || sound.get() == Goes::Moving);
+    assert_eq!(then.pop(), Some(Goes::Other));
+    // Given up on the way.
+    radio.connect("AA:00:00:00:00:01");
+    until(&mut radio, "connected", |s| s.connected().is_some());
+    radio.connect("AA:00:00:00:00:02");
+    until(&mut radio, "on the way", |_| sound.get() == Goes::Moving);
+    radio.disconnect("AA:00:00:00:00:02");
+    until(&mut radio, "given up", |_| sound.get() == Goes::Main);
+}
+
+#[test]
+fn a_third_device_chosen_while_the_second_connects_is_the_only_one_to_get_there() {
+    let mut devices = neighbourhood();
+    devices[2].answers = true;
+    for device in &mut devices[..3] {
+        device.paired = true;
+        device.known = true;
+    }
+    let model = Arc::new(Mutex::new(Model {
+        devices,
+        ..Model::default()
+    }));
+    let config = config();
+    let sound = config.sound.clone();
+    let mut radio = radio(&model, config);
+    radio.set_power(true);
+    until(&mut radio, "three devices", |s| s.devices.len() == 3);
+    radio.connect("AA:00:00:00:00:01");
+    until(&mut radio, "connected", |s| s.connected().is_some());
+    radio.connect("AA:00:00:00:00:02");
+    radio.connect("AA:00:00:00:00:03");
+    let made = |call: String| calls(&model).contains(&call);
+    until(&mut radio, "the third connected", |s| {
+        link(s, "Old Earbuds") == Some(Link::Connected)
+    });
+    assert!(made(format!("Connect {STUDIO}")));
+    assert!(
+        made(format!("Disconnect {STUDIO}")),
+        "the second is not left to connect as well: {:#?}",
+        calls(&model)
+    );
+    until(&mut radio, "the sound is there", |_| {
+        sound.get() == Goes::Other
+    });
+}
+
+/// Where the music went: which output or device, and how many samples.
+type Heard = Arc<Mutex<Vec<(String, usize)>>>;
+
+fn hears(heard: &Heard, who: &str, samples: usize) {
+    let mut heard = heard.lock().unwrap();
+    match heard.last_mut() {
+        Some((last, count)) if last == who => *count += samples,
+        _ => heard.push((who.to_owned(), samples)),
+    }
+}
+
+/// The headphone socket.
+struct Socket(Heard);
+
+impl Output for Socket {
+    fn start(&mut self, _: u32, _: u16, _: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(2));
+        hears(&self.0, "socket", samples.len());
+        Ok(())
+    }
+    fn set_attenuation(&mut self, _: u8) -> Result<(), String> {
+        Ok(())
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// What BlueALSA does: sound for the device that is connected, and an error
+/// as soon as it is not.
+struct Air {
+    model: Arc<Mutex<Model>>,
+    to: Option<&'static str>,
+    heard: Heard,
+}
+
+impl Output for Air {
+    fn start(&mut self, _: u32, _: u16, _: bool) -> Result<(), String> {
+        if self.to.is_none() {
+            let model = self.model.lock().unwrap();
+            let mut devices = model.devices.iter();
+            let takes = devices.find(|d| d.connected && d.silent == Silent::No);
+            self.to = Some(takes.ok_or("no Bluetooth device is taking sound")?.address);
+        }
+        Ok(())
+    }
+    fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(2));
+        let to = self.to.ok_or("not started")?;
+        let model = self.model.lock().unwrap();
+        let mut devices = model.devices.iter();
+        if !devices.any(|d| d.address == to && d.connected && d.silent == Silent::No) {
+            self.to = None;
+            return Err("the Bluetooth device is gone".into());
+        }
+        drop(model);
+        hears(&self.heard, to, samples.len());
+        Ok(())
+    }
+    fn set_attenuation(&mut self, _: u8) -> Result<(), String> {
+        Ok(())
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn release(&mut self) {
+        self.to = None;
+    }
+}
+
+/// A minute of silence as a WAV file, 8,000 samples a second.
+fn a_song() -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "dacos-moving-{}-{:?}.wav",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let bytes = 60 * 8_000 * 2u32;
+    let mut file: Vec<u8> = Vec::new();
+    file.extend(b"RIFF");
+    file.extend((36 + bytes).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16u32.to_le_bytes());
+    file.extend(1u16.to_le_bytes());
+    file.extend(1u16.to_le_bytes());
+    file.extend(8_000u32.to_le_bytes());
+    file.extend(16_000u32.to_le_bytes());
+    file.extend(2u16.to_le_bytes());
+    file.extend(16u16.to_le_bytes());
+    file.extend(b"data");
+    file.extend(bytes.to_le_bytes());
+    file.resize(file.len() + bytes as usize, 0);
+    std::fs::write(&path, file).unwrap();
+    path
+}
+
+/// Plays a song with a device connected that takes no sound, as the owner's
+/// AirPods did on the player after a pause of fourteen minutes.
+fn silent(how: Silent) -> (Arc<Mutex<Model>>, BluezBluetooth, Service, Heard) {
+    let model = Arc::new(Mutex::new(Model {
+        devices: neighbourhood(),
+        ..Model::default()
+    }));
+    let config = config();
+    let sound = config.sound.clone();
+    let mut radio = radio(&model, config);
+    radio.set_power(true);
+    until(&mut radio, "three devices", |s| s.devices.len() == 3);
+    radio.connect("AA:00:00:00:00:01");
+    until(&mut radio, "the speaker", |s| s.connected().is_some());
+    model.lock().unwrap().devices[0].silent = how;
+
+    let heard = Heard::default();
+    let (for_output, air) = (heard.clone(), model.clone());
+    let service = Service::spawn(
+        move || {
+            let routed = Routed::new(
+                Box::new(Socket(for_output.clone())),
+                Box::new(Air {
+                    model: air.clone(),
+                    to: None,
+                    heard: for_output.clone(),
+                }),
+                sound.clone(),
+            );
+            let soon = Duration::from_millis(200);
+            Ok(Box::new(routed.asking_after(soon)) as Box<dyn Output>)
+        },
+        Volume::new(40, 100),
+    );
+    service.send(Request::Play {
+        queue: vec![a_song()],
+        start: 0,
+    });
+    (model, radio, service, heard)
+}
+
+#[test]
+fn a_connected_device_that_takes_no_sound_has_its_sound_put_right() {
+    for (how, asked, afresh) in [
+        (Silent::UntilAsked, 1, 0),
+        (Silent::UntilAfresh, 1, 1),
+        (Silent::UntilAfreshAndSaysSo, 1, 1),
+    ] {
+        let (model, mut radio, service, heard) = silent(how);
+        until(&mut radio, "music at the speaker", |_| {
+            !heard.lock().unwrap().is_empty()
+        });
+        let status = service.status();
+        assert!(status.playing && status.error.is_none(), "{status:?}");
+        assert!(service.take_played().is_empty(), "it is still one playing");
+        let heard = heard.lock().unwrap();
+        assert_eq!(heard[0].0, "AA:00:00:00:00:01", "never the socket");
+        let calls = calls(&model);
+        let count = |call: &str| {
+            let call = format!("{call} {SPEAKER}");
+            calls.iter().filter(|c| **c == call).count()
+        };
+        assert_eq!(count("ConnectProfile"), asked);
+        assert_eq!(count("Disconnect"), afresh);
+        assert_eq!(count("Connect"), 1 + afresh);
+    }
+}
+
+#[test]
+fn a_device_that_cannot_be_brought_to_sound_is_let_go_and_the_song_keeps_its_place() {
+    let (_model, mut radio, service, heard) = silent(Silent::ForGood);
+    until(&mut radio, "paused", |_| {
+        let status = service.status();
+        status.loaded && !status.playing
+    });
+    assert!(service.status().error.is_some());
+    assert!(heard.lock().unwrap().is_empty(), "nothing at the socket");
+    assert!(service.take_played().is_empty(), "it has not failed");
+    until(&mut radio, "shown as not connected", |s| {
+        link(s, "Kitchen Speaker") == Some(Link::Failed)
+    });
+    // Play is pressed: the socket is where sound goes now.
+    service.send(Request::Toggle);
+    until(&mut radio, "music at the socket", |_| {
+        heard.lock().unwrap().iter().any(|(who, _)| who == "socket")
+    });
+}
+
+/// Bluetooth is switched off, or the headphones go into their case.
+#[test]
+fn a_song_is_paused_at_its_place_when_its_headphones_go_away() {
+    let (model, mut radio, service, heard) = silent(Silent::No);
+    until(&mut radio, "music", |_| !heard.lock().unwrap().is_empty());
+    model.lock().unwrap().devices[0].connected = false;
+    until(&mut radio, "paused", |_| {
+        let status = service.status();
+        status.loaded && !status.playing
+    });
+    assert!(service.take_played().is_empty(), "it has not ended");
+    assert!(service.status().position_ms > 0);
+    let heard = heard.lock().unwrap();
+    assert!(heard.iter().all(|(who, _)| who != "socket"));
+    let calls = calls(&model);
+    assert!(
+        !calls.iter().any(|c| c.starts_with("ConnectProfile")),
+        "nor are they called back"
+    );
+}
+
+/// The radio, the switch and the playback thread together: what the owner
+/// does when they tap another device while a song plays.
+#[test]
+fn a_song_goes_on_when_another_device_is_chosen() {
+    let model = Arc::new(Mutex::new(Model {
+        devices: neighbourhood(),
+        ..Model::default()
+    }));
+    let config = config();
+    let sound = config.sound.clone();
+    let mut radio = radio(&model, config);
+    radio.set_power(true);
+    until(&mut radio, "three devices", |s| s.devices.len() == 3);
+    radio.connect("AA:00:00:00:00:01");
+    until(&mut radio, "the speaker", |s| s.connected().is_some());
+
+    let heard = Heard::default();
+    let (for_output, air) = (heard.clone(), model.clone());
+    let service = Service::spawn(
+        move || {
+            Ok(Box::new(Routed::new(
+                Box::new(Socket(for_output.clone())),
+                Box::new(Air {
+                    model: air.clone(),
+                    to: None,
+                    heard: for_output.clone(),
+                }),
+                sound.clone(),
+            )) as Box<dyn Output>)
+        },
+        Volume::new(40, 100),
+    );
+    service.send(Request::Play {
+        queue: vec![a_song()],
+        start: 0,
+    });
+    let goes_to = |who: &str| {
+        let heard = heard.lock().unwrap();
+        heard.last().is_some_and(|(last, _)| last == who)
+    };
+    until(&mut radio, "music at the speaker", |_| {
+        goes_to("AA:00:00:00:00:01")
+    });
+
+    // Another device is tapped.
+    radio.connect("AA:00:00:00:00:02");
+    until(&mut radio, "music at the headphones", |_| {
+        goes_to("AA:00:00:00:00:02")
+    });
+    let status = service.status();
+    assert!(status.playing && status.error.is_none(), "{status:?}");
+    assert!(service.take_played().is_empty(), "it is still one playing");
+    let whole: usize = heard.lock().unwrap().iter().map(|(_, n)| n).sum();
+    let place = status.position_ms as usize * 8;
+    assert!(
+        place.abs_diff(whole) < 8_000,
+        "it went on at its place: {place} against {whole}"
+    );
+
+    // And one that is not there: the song waits at its place, paused.
+    radio.connect("AA:00:00:00:00:03");
+    until(&mut radio, "paused", |_| !service.status().playing);
+    let status = service.status();
+    assert!(status.loaded && status.error.is_some(), "{status:?}");
+    assert!(service.take_played().is_empty(), "it has not failed");
+    assert!(!goes_to("socket"), "nothing came out of the player itself");
+    // Play is pressed: then it does.
+    service.send(Request::Toggle);
+    until(&mut radio, "music at the socket", |_| goes_to("socket"));
+    assert!(service.status().position_ms >= status.position_ms);
+    assert!(service.status().error.is_none());
 }
 
 #[test]

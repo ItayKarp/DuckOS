@@ -245,6 +245,29 @@ impl Squeeze {
     }
 }
 
+/// Whether `picture` is one that DACOS can show, or why not: some are of a
+/// kind that takes more memory than there is.
+pub fn shows(picture: &[u8]) -> Result<(), String> {
+    decode(Cursor::new(picture), 240).map(|_| ())
+}
+
+/// A picture in memory, square, `side` pixels each way and in the panel's
+/// colours.
+pub fn small(picture: &[u8], side: usize) -> Result<Vec<u16>, String> {
+    let square = decode(Cursor::new(picture), side)?;
+    Ok(to_panel(&resample(&square, side), side))
+}
+
+/// Whether a song that goes into `folder` has a picture that DACOS can show:
+/// one in the folder, or one inside `song`, which may be elsewhere still.
+pub fn has_picture(song: &Path, folder: &Path) -> bool {
+    let opens = |path: PathBuf| {
+        File::open(path).is_ok_and(|file| decode(BufReader::new(file), 240).is_ok())
+    };
+    folder_pictures(folder).into_iter().any(opens)
+        || matches!(embedded(song), Ok(Some(picture)) if shows(&picture).is_ok())
+}
+
 /// Reads a JPEG or a PNG, whatever its file is called.
 fn decode(mut input: impl BufRead + Seek, wanted: usize) -> Result<Square, String> {
     let start = input.fill_buf().map_err(|e| e.to_string())?;

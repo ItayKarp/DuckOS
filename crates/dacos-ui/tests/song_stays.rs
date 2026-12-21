@@ -4,7 +4,7 @@
 //! One test: the toolkit allows one interface a process. To accept new images:
 //! `DACOS_BLESS=1 cargo test -p dacos-ui --test song_stays`
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
@@ -12,6 +12,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use dacos_ui::{HEIGHT, Touch, Ui, WAKE_MS, WIDTH, rgb565_to_rgb888};
+use dacos_ui_model::battery::{Charge, Gauge};
 use dacos_ui_model::catalog::{Album, AlbumId, Artist, Catalog, Track};
 use dacos_ui_model::covers::{Cover, Covers, Sides, Size};
 use dacos_ui_model::{App, Button, FakePlayer, Press};
@@ -48,6 +49,20 @@ fn catalog() -> Catalog {
         titles.iter().enumerate().map(track).collect(),
         Vec::new(),
     )
+}
+
+/// The charge, and whether the cable is in; known at once.
+struct Says(Rc<Cell<(u8, bool)>>);
+
+impl Gauge for Says {
+    fn read(&mut self) -> Option<Charge> {
+        let (percent, plugged) = self.0.get();
+        Some(Charge { percent, plugged })
+    }
+
+    fn changed(&mut self) -> bool {
+        true
+    }
 }
 
 type Asked = Rc<RefCell<VecDeque<(AlbumId, Size)>>>;
@@ -157,11 +172,98 @@ fn wakes_smoothly(ui: &mut Ui, song: &[u16]) {
     assert!(ui.frame() == song && ui.shows_song());
 }
 
+/// A finger on the right edge of the song takes the light along, and nothing
+/// else does. The picture is not drawn again for it.
+fn slides_the_light(ui: &mut Ui, kept: &RefCell<Vec<u8>>) {
+    let picture = ui.frame().to_vec();
+    let mut go = |way: &[(f32, f32)]| {
+        ui.touch(Touch::Down, way[0].0, way[0].1);
+        for &(x, y) in &way[1..] {
+            ui.touch(Touch::Move, x, y);
+            assert!(!ui.advance(20), "no picture for the light");
+        }
+        let &(x, y) = way.last().unwrap();
+        ui.touch(Touch::Up, x, y);
+        assert_eq!(pictures(ui, 200), 0);
+        assert!(ui.shows_song() && !ui.app().screen_on());
+        ui.app().song_light()
+    };
+    // A tap, a finger across, one that trembles, and one that is not on the
+    // edge, also if it gets there.
+    assert_eq!(go(&[(230.0, 100.0)]), 0);
+    assert_eq!(go(&[(230.0, 200.0), (180.0, 190.0), (180.0, 60.0)]), 0);
+    assert_eq!(go(&[(230.0, 200.0), (231.0, 192.0)]), 0);
+    assert_eq!(go(&[(120.0, 250.0), (120.0, 100.0), (235.0, 40.0)]), 0);
+    assert!(kept.borrow().is_empty());
+
+    // Up: from where it began to slide, so without a jump. Off the edge it
+    // is still the light's.
+    assert_eq!(go(&[(230.0, 250.0), (230.0, 238.0)]), 0);
+    assert_eq!(go(&[(230.0, 250.0), (230.0, 238.0), (150.0, 138.0)]), 50);
+    assert_eq!(go(&[(225.0, 100.0), (225.0, 111.0), (225.0, 131.0)]), 40);
+    assert_eq!(*kept.borrow(), [50, 40], "once a finger");
+    // No further than either end.
+    assert_eq!(go(&[(230.0, 300.0), (230.0, 280.0), (230.0, 0.0)]), 100);
+    assert_eq!(go(&[(230.0, 10.0), (230.0, 30.0), (230.0, 319.0)]), 0);
+    assert_eq!(go(&[(230.0, 200.0), (230.0, 180.0), (230.0, 80.0)]), 50);
+    assert_eq!(ui.app().brightness(), 75, "that of the screen in use");
+
+    // Power with the finger still there: the light goes from the song's to
+    // the screen's, and what the finger does next is nobody's.
+    kept.borrow_mut().clear();
+    ui.touch(Touch::Down, 230.0, 200.0);
+    ui.touch(Touch::Move, 230.0, 180.0);
+    ui.touch(Touch::Move, 230.0, 200.0);
+    ui.button(Button::Power, Press::Short);
+    assert_eq!(*kept.borrow(), [40]);
+    assert_eq!(ui.waking_light(), Some(40));
+    let page = ui.app().page().clone();
+    ui.touch(Touch::Move, 230.0, 20.0);
+    ui.touch(Touch::Up, 230.0, 20.0);
+    let mut light = 40;
+    while let Some(now) = ui.waking_light() {
+        assert!((light..=75).contains(&now));
+        light = now;
+        ui.advance(15);
+    }
+    assert!(light >= 74 && *ui.app().page() == page);
+    assert_eq!(ui.app().song_light(), 40);
+    // The other way round: a song that is brighter than the screen.
+    ui.button(Button::Power, Press::Short);
+    pictures(ui, 100);
+    ui.touch(Touch::Down, 230.0, 300.0);
+    ui.touch(Touch::Move, 230.0, 280.0);
+    ui.touch(Touch::Up, 230.0, 160.0);
+    assert_eq!(ui.app().song_light(), 100, "lifted further on");
+    ui.button(Button::Power, Press::Short);
+    let mut light = 100;
+    while let Some(now) = ui.waking_light() {
+        assert!((75..=light).contains(&now));
+        light = now;
+        ui.advance(15);
+    }
+    assert!(light <= 76);
+    // On a lit screen the edge is not the song's.
+    ui.touch(Touch::Down, 230.0, 200.0);
+    ui.touch(Touch::Move, 230.0, 180.0);
+    ui.touch(Touch::Up, 230.0, 180.0);
+    assert_eq!(ui.app().song_light(), 100);
+    pictures(ui, 1_000);
+    ui.button(Button::Power, Press::Short);
+    pictures(ui, 100);
+    assert!(ui.frame() == picture);
+}
+
 #[test]
 fn the_song_is_drawn_once_on_a_dark_screen() {
+    let kept = Rc::new(RefCell::new(Vec::new()));
+    let told = kept.clone();
+    let battery = Rc::new(Cell::new((82, false)));
     let app = App::new(catalog(), Box::new(FakePlayer::new()))
+        .with_battery(Box::new(Says(battery.clone())))
         .with_screen_off_after(Some(15), Box::new(|_| ()))
-        .with_song_staying(true, Box::new(|_| ()));
+        .with_song_staying(true, Box::new(|_| ()))
+        .with_song_light(0, Box::new(move |level| told.borrow_mut().push(level)));
     let mut ui = Ui::new(app).unwrap();
     ui.set_status("9:41", 82);
     let open = Rc::new(RefCell::new(false));
@@ -194,19 +296,27 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
     ui.touch(Touch::Down, 120.0, 160.0);
     ui.touch(Touch::Up, 120.0, 160.0);
     ui.button(Button::VolumeUp, Press::Short);
-    ui.set_battery(40);
+    battery.set((40, false));
     ui.button(Button::Play, Press::Short);
     assert_eq!(pictures(&mut ui, 2_000), 0);
     ui.button(Button::Play, Press::Short);
     assert_eq!(pictures(&mut ui, 30_000), 0);
     assert!(!ui.app().screen_on() && ui.frame() == picture);
-    ui.set_battery(82);
+    battery.set((82, false));
     check(
         &ui,
         &format!("song_stays_{}", ui.app().player_state().track.unwrap()),
     );
 
     wakes_smoothly(&mut ui, &picture);
+    slides_the_light(&mut ui, &kept);
+    // But for the cable: it is seen at once to charge, and not to.
+    battery.set((82, true));
+    assert_eq!(pictures(&mut ui, 5_000), 1);
+    assert!(ui.frame() != picture);
+    battery.set((82, false));
+    assert_eq!(pictures(&mut ui, 5_000), 1);
+    assert!(ui.frame() == picture);
 
     // A skip is seen at once, also when the new song's cover takes long: it
     // is drawn without, and the song before does not stay.

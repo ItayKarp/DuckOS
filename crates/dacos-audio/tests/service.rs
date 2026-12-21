@@ -141,7 +141,10 @@ fn a_queue_plays_through_and_stops_at_its_end() {
     );
     assert_eq!(played[1].path, queue[1]);
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.starts, 3);
+    assert_eq!(
+        seen.starts, 1,
+        "tracks of one kind follow with no new start"
+    );
     assert_eq!(
         seen.samples,
         2_400 + 1_600 + 800,
@@ -151,11 +154,7 @@ fn a_queue_plays_through_and_stops_at_its_end() {
         seen.finishes, 1,
         "the card is let play out once, at the end"
     );
-    assert_eq!(
-        seen.levels,
-        [120, 120, 120],
-        "the level is set before every start"
-    );
+    assert_eq!(seen.levels, [120], "the level is set before every start");
 }
 
 #[test]

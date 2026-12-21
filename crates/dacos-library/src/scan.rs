@@ -15,9 +15,11 @@
 //! again, which is what makes a rescan of a large card quick.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::fs::Metadata;
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+use crate::added::Added;
 use crate::libindex::{LibIndex, LibTrack};
 use crate::normalize::strict;
 use crate::tags::{self, Tags};
@@ -71,6 +73,29 @@ struct Found {
     mtime: u64,
 }
 
+impl Found {
+    fn new(root: &Path, path: PathBuf, meta: &Metadata) -> Found {
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        Found {
+            path,
+            relative,
+            size: meta.len(),
+            mtime,
+        }
+    }
+}
+
 /// Collects audio files under `dir`, depth first, in name order. Hidden files
 /// and folders (including macOS's `._` companions and `.dacos`) and symbolic
 /// links are skipped.
@@ -88,32 +113,28 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<Found>) -> std::io::Result<()> {
             walk(root, &path, out)?;
         } else if kind.is_file() && tags::is_audio(&path) {
             let meta = entry.metadata()?;
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_secs());
-            let relative = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push(Found {
-                path,
-                relative,
-                size: meta.len(),
-                mtime,
-            });
+            out.push(Found::new(root, path, &meta));
         }
     }
     Ok(())
 }
 
-/// Fills a track from a file's tags, falling back to the file name and
-/// "Unknown Artist" when the tags are empty.
-fn apply(track: &mut LibTrack, tags: Tags, found: &Found) {
+/// Fills a track from a file's tags, falling back to what the source of a
+/// fetched song said of it, and then to the file name and "Unknown Artist".
+fn apply(track: &mut LibTrack, mut tags: Tags, found: &Found, added: &Added) {
+    if let Some(said) = added.about(&found.relative, found.size) {
+        if tags.artist.is_empty() && tags.album_artist.is_empty() {
+            tags.artist.clone_from(&said.artist);
+        }
+        for (tag, said) in [
+            (&mut tags.title, &said.title),
+            (&mut tags.album, &said.album),
+        ] {
+            if tag.is_empty() {
+                tag.clone_from(said);
+            }
+        }
+    }
     let stem = Path::new(&found.relative)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned());
@@ -153,6 +174,56 @@ fn identity(t: &LibTrack) -> (String, String, String, u16, u16) {
     )
 }
 
+/// Brings `index` up to date with one file, `path` in the music folder
+/// `root`, without looking at any other: for a song that arrives while DACOS
+/// runs. Returns the track's id. The rules are those of [`scan`], which finds
+/// nothing left to do for this file afterwards.
+///
+/// What a scan would not have found is refused, and `index` is then as it was.
+pub fn take_in(root: &Path, index: &mut LibIndex, path: &Path) -> Result<u32, String> {
+    let within = path
+        .strip_prefix(root)
+        .map_err(|_| "it is not in the music folder")?;
+    let plain = |c: Component| matches!(c, Component::Normal(name) if !name.to_string_lossy().starts_with('.'));
+    if !within.components().all(plain) {
+        return Err("hidden files and folders are left out".to_string());
+    }
+    if !tags::is_audio(path) {
+        return Err("it is not a kind of music file DACOS knows".to_string());
+    }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("it is not a file".to_string());
+    }
+    let found = Found::new(root, path.to_path_buf(), &meta);
+    let mut track = LibTrack::default();
+    apply(&mut track, tags::read(path)?, &found, &Added::of(root));
+
+    let known = index.tracks.iter().position(|t| t.path == found.relative);
+    let moved = || {
+        let key = identity(&track);
+        index.tracks.iter().position(|t| {
+            t.duration_s.abs_diff(track.duration_s) <= 1
+                && identity(t) == key
+                // It may have gone since the last scan.
+                && (t.missing || !(t.path.is_empty() || root.join(&t.path).exists()))
+        })
+    };
+    match known.or_else(moved) {
+        Some(at) => {
+            track.id = index.tracks[at].id;
+            index.tracks[at] = track;
+            Ok(index.tracks[at].id)
+        }
+        None => {
+            track.id = index.allocate_id();
+            let id = track.id;
+            index.tracks.push(track);
+            Ok(id)
+        }
+    }
+}
+
 /// Scans `root` and returns `previous` brought up to date.
 ///
 /// Fails only if a folder cannot be listed. A file that cannot be read is
@@ -165,6 +236,7 @@ pub fn scan(
     let mut found = Vec::new();
     walk(root, root, &mut found)?;
 
+    let added = Added::of(root);
     let mut index = previous.clone();
     let mut report = ScanReport {
         files: found.len(),
@@ -193,7 +265,7 @@ pub fn scan(
                 }
                 match tags::read(&file.path) {
                     Ok(tags) => {
-                        apply(track, tags, &file);
+                        apply(track, tags, &file, &added);
                         report.updated += 1;
                     }
                     // Keep what was known about it; it is still there.
@@ -217,7 +289,7 @@ pub fn scan(
     }
     for (file, tags) in pending {
         let mut track = LibTrack::default();
-        apply(&mut track, tags, &file);
+        apply(&mut track, tags, &file, &added);
         let moved_from = orphans.get_mut(&identity(&track)).and_then(|candidates| {
             let close = |&pos: &usize| index.tracks[pos].duration_s.abs_diff(track.duration_s) <= 1;
             let at = candidates.iter().position(close)?;

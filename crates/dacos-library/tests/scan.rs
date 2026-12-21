@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use dacos_library::{LibIndex, ScanOptions, scan};
+use dacos_library::{LibIndex, ScanOptions, scan, take_in};
 use lofty::config::WriteOptions;
 use lofty::prelude::*;
 use lofty::tag::Tag;
@@ -449,4 +449,122 @@ fn an_empty_or_absent_folder() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn one_song_is_taken_in_as_a_scan_would_have() {
+    let dir = Dir::new("take-in");
+    collection(&dir.0);
+    let (mut index, _) = rescan(&dir.0, &LibIndex::default());
+
+    // New: the next id, and nothing left for a scan to do.
+    let angel = simple("Massive Attack", "Mezzanine", "Angel", 1);
+    let path = write(
+        &dir.0,
+        "Massive Attack/Mezzanine/01 Angel.wav",
+        wav(4),
+        &angel,
+    );
+    assert_eq!(take_in(&dir.0, &mut index, &path), Ok(4));
+    let (scanned, report) = rescan(&dir.0, &index);
+    assert_eq!((&scanned, report.unchanged), (&index, 4));
+
+    // The same file with other tags is the same track.
+    let retitled = simple("Massive Attack", "Mezzanine", "Angel (Again)", 1);
+    write(
+        &dir.0,
+        "Massive Attack/Mezzanine/01 Angel.wav",
+        wav(4),
+        &retitled,
+    );
+    assert_eq!(take_in(&dir.0, &mut index, &path), Ok(4));
+    assert_eq!(by_title(&index, "Angel (Again)").id, 4);
+
+    // So is a file that was moved, though no scan has missed it yet, and one
+    // that comes back.
+    let moved = dir.0.join("Angel.wav");
+    std::fs::rename(&path, &moved).unwrap();
+    assert_eq!(take_in(&dir.0, &mut index, &moved), Ok(4));
+    assert_eq!(index.track(4).unwrap().path, "Angel.wav");
+    std::fs::remove_file(&moved).unwrap();
+    (index, _) = rescan(&dir.0, &index);
+    assert!(index.track(4).unwrap().missing);
+    write(&dir.0, "Angel.wav", wav(4), &retitled);
+    assert_eq!(take_in(&dir.0, &mut index, &moved), Ok(4));
+    assert!(!index.track(4).unwrap().missing);
+
+    // A second copy of a song that is there is a track of its own.
+    let copy = write(&dir.0, "Copy.wav", wav(4), &retitled);
+    assert_eq!(take_in(&dir.0, &mut index, &copy), Ok(5));
+}
+
+#[test]
+fn what_a_scan_leaves_out_is_not_taken_in() {
+    let dir = Dir::new("refused");
+    collection(&dir.0);
+    let (mut index, _) = rescan(&dir.0, &LibIndex::default());
+    let before = index.clone();
+    std::fs::write(dir.0.join("Broken.flac"), b"no music").unwrap();
+    std::fs::create_dir(dir.0.join("Folder.wav")).unwrap();
+    let elsewhere = Dir::new("elsewhere");
+    let outside = write(&elsewhere.0, "Song.wav", wav(1), &ROADS);
+    let up = dir.0.join("..").join(elsewhere.0.file_name().unwrap());
+    for path in [
+        dir.0.join("Portishead/Dummy/cover.jpg"),
+        dir.0.join("Portishead/Dummy/._08 Roads.flac"),
+        dir.0.join(".dacos/rec/hidden.wav"),
+        dir.0.join("Broken.flac"),
+        dir.0.join("Folder.wav"),
+        dir.0.join("Not There.wav"),
+        outside,
+        up.join("Song.wav"),
+    ] {
+        assert!(take_in(&dir.0, &mut index, &path).is_err(), "{path:?}");
+        assert_eq!(index, before, "{path:?}");
+    }
+}
+
+#[test]
+fn a_fetched_song_without_tags_has_the_names_its_source_gave() {
+    let dir = Dir::new("named");
+    let bare = write(
+        &dir.0,
+        "Artists/Someone/Alone/Alone.wav",
+        wav(4),
+        &Meta::default(),
+    );
+    let half = Meta {
+        artist: "Its Own Artist",
+        ..Meta::default()
+    };
+    let tagged = write(&dir.0, "Artists/Other/Half.wav", wav(6), &half);
+    for path in [&bare, &tagged] {
+        let entry = dacos_library::added::Entry {
+            path: path.strip_prefix(&dir.0).unwrap().to_str().unwrap().into(),
+            size: std::fs::metadata(path).unwrap().len(),
+            title: "Said Title".into(),
+            artist: "Said Artist".into(),
+            album: "Said Album".into(),
+            ..Default::default()
+        };
+        dacos_library::added::add(&dir.0, &entry).unwrap();
+    }
+    let mut index = LibIndex::default();
+    take_in(&dir.0, &mut index, &bare).unwrap();
+    take_in(&dir.0, &mut index, &tagged).unwrap();
+    let names = |i: usize| {
+        let t = &index.tracks[i];
+        (t.artist.clone(), t.album.clone(), t.title.clone())
+    };
+    let said = |artist: &str| (artist.into(), "Said Album".into(), "Said Title".into());
+    assert_eq!(names(0), said("Said Artist"));
+    assert_eq!(names(1), said("Its Own Artist"), "the tags win");
+
+    // A scan agrees, also after the listener has moved the file.
+    let (scanned, report) = rescan(&dir.0, &index);
+    assert_eq!((&scanned, report.unchanged), (&index, 2));
+    std::fs::rename(&bare, dir.0.join("Moved.wav")).unwrap();
+    let (moved, report) = rescan(&dir.0, &index);
+    assert_eq!((report.moved, report.new), (1, 0));
+    assert_eq!(moved.track(1).unwrap().title, "Said Title");
 }

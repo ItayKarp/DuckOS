@@ -80,3 +80,6 @@ jobs:
     uses: ./.github/workflows/player.yml
     with:
       tag: ${{ needs.release.outputs.tag }}
+    secrets:
+      TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+      TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}

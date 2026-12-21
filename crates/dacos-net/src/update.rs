@@ -433,9 +433,12 @@ const KEPT: &[&str] = &[
     "brightness",
     "screen-off-after",
     "song-stays",
+    "song-light",
     "time-zone",
     "set-up",
     "updates",
+    "added.tsv",
+    "downloads",
 ];
 
 /// Writes a word for `start.sh`: there whole or not at all.

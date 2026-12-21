@@ -663,6 +663,8 @@ pub struct BluealsaOutput {
     config: SoundConfig,
     line: Option<Line>,
     converter: Option<Converter>,
+    /// The rate and channels of the track.
+    track: (u32, u16),
     /// The level asked for, as the DAC would be given it.
     attenuation: u8,
     paused: bool,
@@ -676,6 +678,7 @@ impl BluealsaOutput {
             config,
             line: None,
             converter: None,
+            track: (0, 0),
             // Silent until a level has been set, as with the DAC.
             attenuation: volume::SILENT,
             paused: false,
@@ -767,6 +770,17 @@ impl BluealsaOutput {
             );
         }
         self.scale();
+    }
+
+    /// Has the track brought to what the line takes.
+    fn convert(&mut self) {
+        let (rate, channels) = self.track;
+        self.converter = self.line.as_ref().map(|line| {
+            let mut converter =
+                Converter::new(rate, channels, line.info.rate, line.info.channels.into());
+            converter.set_gain(0.0);
+            converter
+        });
     }
 
     /// Scales the samples where the headphones' volume is not set.
@@ -917,11 +931,8 @@ impl Output for BluealsaOutput {
         if self.line.is_none() {
             self.line = Some(self.connect()?);
         }
-        let line = self.line.as_mut().unwrap();
-        let mut converter =
-            Converter::new(rate, channels, line.info.rate, line.info.channels.into());
-        converter.set_gain(0.0);
-        self.converter = Some(converter);
+        self.track = (rate, channels);
+        self.convert();
         self.level();
         Ok(())
     }
@@ -968,7 +979,11 @@ impl Output for BluealsaOutput {
                 // what waited went with it, and the track goes on from
                 // where the one who plays has got to.
                 self.line = None;
-                self.line = Some(self.connect()?);
+                let line = self.connect()?;
+                self.line = Some(line);
+                // It may take another rate than the one before.
+                self.samples.clear();
+                self.convert();
                 self.level();
             } else {
                 self.hold(false, false);
@@ -985,5 +1000,10 @@ impl Output for BluealsaOutput {
         self.tail()?;
         self.converter = None;
         self.handed_over(self.config.drain)
+    }
+
+    fn release(&mut self) {
+        self.samples.clear();
+        self.hang_up();
     }
 }

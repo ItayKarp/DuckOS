@@ -90,7 +90,9 @@ header, 16 bytes:  "DCEV" · version (1) · record size (16) · 10 reserved byte
 
 record, 16 bytes:
 subject      u32   track id (stable: assigned once by the library, never reused);
-                   artist id for hide-artist; pool item id for discover actions
+                   for hide-artist one of the artist's tracks (artists have no lasting
+                   ids: their numbers change with the library); pool item id for
+                   discover actions
 time         u32   Unix seconds (UTC) when the play started
 listened_s   u16   seconds actually heard
 duration_s   u16   track duration in seconds
@@ -363,7 +365,7 @@ method:     greedy chain → 2-opt → or-opt (single-track moves), n = 50
 - All of this is built and tested on the Mac in `crates/dacos-daily`. The scheduler and the `dacos rec` applet around it are not.
 - A **skip** or **like** updates the scores for tomorrow; today's mix keeps its order.
 - **"Not for this mix"** removes the track from that queue now and adds a negative weight for that cluster only.
-- **Hide** removes the track everywhere, now.
+- **Hide** removes the track from every mix and queue, now; it stays in the library, greyed, and plays only when chosen.
 - **v2, live adaptation:** after two consecutive skips, reorder only the unplayed tail (Familiar forward; the skipped artists and near neighbours back).
 
 ### 4.5 Explanations

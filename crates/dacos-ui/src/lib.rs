@@ -13,6 +13,7 @@
 
 mod art;
 pub mod boot;
+mod code;
 mod compositor;
 
 mod fit;
@@ -29,7 +30,8 @@ use dacos_ui_model::bluetooth::Power;
 use dacos_ui_model::catalog::{AlbumId, Tint, TrackId};
 use dacos_ui_model::covers::{Covers, Sides};
 use dacos_ui_model::{
-    App, Button, Command, Effect, Key, Layer, Page, PlayMode, Press, Switch, Tone, input,
+    App, Button, Code, Command, Effect, Key, Layer, ListPage, Page, PlayMode, Press, Switch, Tone,
+    Wanted, input,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -249,6 +251,25 @@ struct Slide {
 /// How far a finger goes on a bar before the bar goes with it.
 const SLIDE_SLOP: f32 = 4.0;
 
+/// A finger that went down on the edge of a screen with only the song on it.
+/// Up and down there it takes the song's light along.
+#[derive(Debug, Clone, Copy)]
+struct SongSlide {
+    from: (f32, f32),
+    /// The light where the finger began to slide, once it has. One that only
+    /// rests there, or goes across, as in a pocket, changes nothing.
+    level: Option<u8>,
+}
+
+/// The edge that takes a finger, in from the right: as wide as a fingertip,
+/// around the line that is drawn there.
+const SONG_EDGE: f32 = 36.0;
+/// How far a finger goes on it, and more up or down than across, before the
+/// light goes with it. More than on a bar, since nobody may be looking.
+const SONG_SLOP: f32 = 10.0;
+/// From the least light to full.
+const SONG_WAY: f32 = 200.0;
+
 /// The volume bar shows what was asked for until the player has done it, or
 /// for this long, so that it does not jump back under the finger.
 const VOLUME_ASKED_MS: u64 = 500;
@@ -263,11 +284,12 @@ struct Typing {
     repeated: bool,
 }
 
-/// How long a finger is held on one of the panel's switches before the page
-/// behind it opens, and how far it may stray.
+/// How long a finger is held on one of the panel's switches, a song or the
+/// heart before what is behind it opens, and how far it may stray.
 const PRESS_MS: u64 = 450;
 /// The power menu among the view's screens.
 const POWER_SCREEN: i32 = 4;
+const CODE_SCREEN: i32 = 5;
 const PRESS_SLOP: f32 = gesture::TAP_SLOP;
 
 /// How long Delete is held before it goes on by itself, and how fast then.
@@ -280,6 +302,8 @@ enum Request {
     Row(usize),
     Back,
     OpenNowPlaying,
+    /// The mark of an ad in the status bar.
+    OpenAd,
     Toggle,
     Next,
     Previous,
@@ -288,6 +312,19 @@ enum Request {
     SwipeNext,
     SwipePrevious,
     NextMode,
+    /// The heart on Now Playing.
+    Like,
+}
+
+/// What a finger is resting on that does something of its own when held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// One of the panel's buttons.
+    Button(usize),
+    /// A row of a list.
+    Row(usize),
+    /// The heart on Now Playing.
+    Heart,
 }
 
 /// How one screen gives way to the next.
@@ -449,14 +486,18 @@ pub struct Ui {
     mode_until: Option<u64>,
     /// The finger on one of the panel's bars.
     slide: Option<Slide>,
+    song_slide: Option<SongSlide>,
     /// The finger on the keyboard.
     typing: Option<Typing>,
-    /// The panel's button a finger is resting on, and when that counts as
-    /// holding it.
-    pressing: Option<(usize, u64)>,
+    /// What a finger is resting on, and when that counts as holding it.
+    pressing: Option<(Held, u64)>,
     /// What the keys on screen were made from: the layer, and whether Join
     /// can be used.
-    shown_keys: Option<(Layer, bool)>,
+    shown_keys: Option<(Wanted, Layer, bool)>,
+    /// The code on the screen for it.
+    shown_code: Option<Code>,
+    /// The small pictures of songs that are not on the card.
+    pictures: RefCell<art::Pictures>,
     /// The volume a finger asked for, and until when that is shown if the
     /// player does not get there.
     volume_asked: Option<(u8, u64)>,
@@ -483,6 +524,8 @@ pub struct Ui {
     on_banner: Option<f32>,
     /// What was drawn for a screen that is off; nothing while it is on.
     dark: Option<Dark>,
+    /// Whether the battery of the song there was drawn with the cable in.
+    dark_plugged: bool,
     /// The song to be drawn next there, and until when its cover may come.
     song_wait: Option<(TrackId, u64)>,
     /// When the screen came on from showing the song, while the light is
@@ -517,10 +560,21 @@ struct Metrics {
     /// The width of a switch in a list row.
     switch_w: f32,
     badge_w: f32,
+    mark_w: f32,
+    /// A code's card.
+    code: usize,
+    code_small: usize,
     /// Between a row's title and the value or switch at its right end.
     trail_gap: f32,
     /// The width of Now Playing's progress bar.
     now_bar_w: f32,
+    /// Where Now Playing's heart is: beside the play mode's block, which is
+    /// as wide as a skip block.
+    margin: f32,
+    now_block: f32,
+    now_heart_w: f32,
+    now_mode_y: f32,
+    now_mode_h: f32,
     /// The panel's cards: how far from the sides, how round, how far in the
     /// rows on them are; and where the buttons and the bars are.
     card_x: f32,
@@ -646,10 +700,12 @@ impl Ui {
         };
         view.on_back(push(&requests, Request::Back));
         view.on_open_now_playing(push(&requests, Request::OpenNowPlaying));
+        view.on_open_ad(push(&requests, Request::OpenAd));
         view.on_toggle(push(&requests, Request::Toggle));
         view.on_next(push(&requests, Request::Next));
         view.on_previous(push(&requests, Request::Previous));
         view.on_next_mode(push(&requests, Request::NextMode));
+        view.on_like(push(&requests, Request::Like));
         {
             let requests = requests.clone();
             view.on_row_tapped(move |row| {
@@ -666,6 +722,7 @@ impl Ui {
         }
 
         let theme = view.global::<Theme>();
+        let radius = theme.get_thumb_radius();
         let metrics = Metrics {
             status_h: theme.get_status_h(),
             nav_h: theme.get_nav_h(),
@@ -683,8 +740,16 @@ impl Ui {
             nav_text_w: theme.get_nav_text_w(),
             switch_w: theme.get_switch_w(),
             badge_w: theme.get_badge_w(),
+            mark_w: theme.get_mark_w(),
+            code: theme.get_code() as usize,
+            code_small: theme.get_code_small() as usize,
             trail_gap: theme.get_trail_gap(),
             now_bar_w: theme.get_now_bar_w(),
+            margin: theme.get_margin(),
+            now_block: theme.get_now_block(),
+            now_heart_w: theme.get_now_heart_w(),
+            now_mode_y: theme.get_now_mode_y(),
+            now_mode_h: theme.get_now_mode_h(),
             card_x: theme.get_card_x(),
             keys_y: theme.get_keys_y(),
             key_step: theme.get_key_step(),
@@ -757,9 +822,12 @@ impl Ui {
             scroll_from: 0,
             mode_until: None,
             slide: None,
+            song_slide: None,
             typing: None,
             pressing: None,
             shown_keys: None,
+            shown_code: None,
+            pictures: RefCell::new(art::Pictures::new(radius)),
             volume_asked: None,
             skip_slide: None,
             volume_until: None,
@@ -768,6 +836,7 @@ impl Ui {
             gesture: gesture::Recognizer::default(),
             swallow_touch: false,
             dark: None,
+            dark_plugged: false,
             song_wait: None,
             woke_at: None,
             song_ground: None,
@@ -862,6 +931,7 @@ impl Ui {
             (None, Page::NowPlaying) => "on Now Playing",
             (None, Page::Controls(_)) => "on the panel",
             (None, Page::Keyboard(_)) => "on the keyboard",
+            (None, Page::Code(_)) => "on a code to be scanned",
             (None, Page::Power(_)) => "on the power menu",
         }
     }
@@ -964,6 +1034,12 @@ impl Ui {
         // What was moving is not seen to its end on a screen that went off.
         self.transition = None;
         self.woke_at = None;
+        if self.song_slide.is_some() {
+            // The finger was the song's: the screen it wakes to has no part
+            // in what is left of it.
+            self.end_song_slide();
+            self.swallow_touch = true;
+        }
         if !self.app.screen_on() || !song_stayed {
             return;
         }
@@ -993,6 +1069,15 @@ impl Ui {
     pub fn waking(&self) -> Option<f32> {
         let passed = self.clock_ms.get() - self.woke_at?;
         (passed < WAKE_MS).then(|| ease_out_cubic(passed as f32 / WAKE_MS as f32))
+    }
+
+    /// How bright the screen is on that way, from the song's light to its
+    /// own, whichever of the two is more.
+    pub fn waking_light(&self) -> Option<u8> {
+        let risen = self.waking()?;
+        let from = f32::from(self.app.song_light());
+        let to = f32::from(self.app.brightness());
+        Some((from + (to - from) * risen).round() as u8)
     }
 
     /// The battery the app has, if it has one.
@@ -1044,10 +1129,14 @@ impl Ui {
     /// top edge of any screen takes it along, one going **up** on the panel
     /// takes it back, and where and how fast the finger lets go decides
     /// which way it goes from there (`pull.rs`).
+    ///
+    /// On a screen that is off nothing is touched, but for the right edge
+    /// while the song is on it: up and down there is the song's light.
     pub fn touch(&mut self, kind: Touch, x: f32, y: f32) {
         if !self.app.screen_on() {
             self.on_banner = None;
             self.forget_touch();
+            self.touch_song(kind, x, y);
             return;
         }
         if kind == Touch::Up && self.gesture.is_elsewhere(x, y) {
@@ -1084,10 +1173,14 @@ impl Ui {
                 if self.slide.is_some() {
                     return;
                 }
-                self.pressing = self
-                    .button_at(x, y)
-                    .filter(|_| still && matches!(self.app.page(), Page::Controls(_)))
-                    .map(|button| (button, self.clock_ms.get() + PRESS_MS));
+                let held = match self.app.page() {
+                    _ if !still => None,
+                    Page::Controls(_) => self.button_at(x, y).map(Held::Button),
+                    Page::List(_) => self.row_at(y).map(Held::Row),
+                    Page::NowPlaying => self.heart_at(x, y).then_some(Held::Heart),
+                    _ => None,
+                };
+                self.pressing = held.map(|held| (held, self.clock_ms.get() + PRESS_MS));
                 if let Some(key) = self.key_at(x, y).filter(|_| still) {
                     self.typing = Some(Typing {
                         key,
@@ -1191,6 +1284,7 @@ impl Ui {
                 Request::Row(row) => self.app.activate(row),
                 Request::Back => self.app.back(),
                 Request::OpenNowPlaying => self.app.open_now_playing(),
+                Request::OpenAd => self.app.open_ad(),
                 Request::Toggle => self.app.handle(Command::PlayPause),
                 Request::Next | Request::SwipeNext => self.app.handle(Command::NextTrack),
                 Request::Previous | Request::SwipePrevious => {
@@ -1200,8 +1294,53 @@ impl Ui {
                     self.mode_until = Some(self.clock_ms.get() + MODE_NAME_MS);
                     self.app.handle(Command::NextMode)
                 }
+                Request::Like => self.app.handle(Command::Like),
             };
             self.apply(effect);
+        }
+    }
+
+    /// A finger on the song on a dark screen. The picture stays as it is: only
+    /// the light changes, which whoever owns it follows
+    /// ([`App::song_light`]).
+    fn touch_song(&mut self, kind: Touch, x: f32, y: f32) {
+        if !self.shows_song() {
+            self.end_song_slide();
+            return;
+        }
+        if kind == Touch::Down {
+            self.end_song_slide();
+            let from = (x, y);
+            let on = x >= WIDTH as f32 - SONG_EDGE;
+            self.song_slide = on.then_some(SongSlide { from, level: None });
+            return;
+        }
+        // Lifting it can bring the last of the way with it.
+        if let Some(slide) = &mut self.song_slide {
+            let (across, up) = ((x - slide.from.0).abs(), slide.from.1 - y);
+            match slide.level {
+                Some(level) => {
+                    let level = f32::from(level) + up * 100.0 / SONG_WAY;
+                    self.app
+                        .set_song_light(level.round().clamp(0.0, 100.0) as u8);
+                }
+                None if across.max(up.abs()) < SONG_SLOP => {}
+                // From here on, so that the light does not jump.
+                None if up.abs() > across => {
+                    slide.from = (x, y);
+                    slide.level = Some(self.app.song_light());
+                }
+                None => self.song_slide = None,
+            }
+        }
+        if kind == Touch::Up {
+            self.end_song_slide();
+        }
+    }
+
+    fn end_song_slide(&mut self) {
+        if self.song_slide.take().is_some_and(|s| s.level.is_some()) {
+            self.app.keep_song_light();
         }
     }
 
@@ -1234,7 +1373,7 @@ impl Ui {
                 self.on_banner = None;
                 if self.banner_until.is_some() {
                     self.hide_banner(false);
-                    let effect = self.app.open_updates();
+                    let effect = self.app.open_message();
                     self.apply(effect);
                 }
             }
@@ -1246,6 +1385,71 @@ impl Ui {
         if self.banner_until.take().is_some() {
             self.view.set_banner_moves(slides);
             self.view.set_banner_shown(false);
+        }
+    }
+
+    /// Takes in music that has come to the card, when nothing moves and no
+    /// finger is down: rows make way for it, and none may do so under a
+    /// finger. What is on screen stays where it is, except at the top of a
+    /// list, which stays the top.
+    fn take_in(&mut self) {
+        let still = self.app.has_arrivals()
+            && self.transition.is_none()
+            && self.pull.is_none()
+            && self.hold.is_none()
+            && self.skip_slide.is_none()
+            && !self.begins
+            && self.gesture.start().is_none()
+            && !self.view.window().has_active_animations();
+        if !still {
+            return;
+        }
+        let depth = self.app.depth();
+        // How far each page of the stack is scrolled. The set-up's were there
+        // before anything was scrolled.
+        let unknown = (depth - 1).saturating_sub(self.scroll_stack.len());
+        let mut scrolls = vec![0.0; unknown];
+        scrolls.extend(self.scroll_stack.iter().map(|(scroll, _)| *scroll));
+        scrolls.push(match self.app.page() {
+            Page::List(_) => -self.rows_view().viewport_y(),
+            _ => 0.0,
+        });
+        let heights: Vec<f32> = self
+            .app
+            .pages()
+            .iter()
+            .map(|page| page.list().map_or(ROW_HEIGHT, row_height))
+            .collect();
+        let seen = |(scroll, height): (&f32, &f32)| (scroll.max(0.0) / height) as usize;
+        let before: Vec<usize> = scrolls.iter().zip(&heights).map(seen).collect();
+        let mut tops = before.clone();
+        let Some(albums) = self.app.take_in(&mut tops) else {
+            return;
+        };
+        for (level, scroll) in scrolls.iter_mut().enumerate() {
+            if *scroll > 0.0 {
+                *scroll += (tops[level] as f32 - before[level] as f32) * heights[level];
+            }
+        }
+        for (kept, scroll) in self.scroll_stack.iter_mut().zip(&scrolls[unknown..]) {
+            kept.0 = *scroll;
+        }
+
+        // An album without a cover may have one now.
+        let shelf = self.shelf.get_mut();
+        for album in albums {
+            if shelf.ask_again(album) && self.shown_setting == Some((album, true)) {
+                self.shown_setting = Some((album, false));
+            }
+        }
+        if matches!(self.app.page(), Page::List(_)) {
+            self.sync_page(true);
+            if let Some((_, max_scroll)) = self.list_extent() {
+                let scroll = scrolls[depth - 1].clamp(0.0, max_scroll);
+                self.rows_view().set_viewport_y(-scroll);
+            }
+            self.keep_focus_visible();
+            self.sync_window(true);
         }
     }
 
@@ -1304,14 +1508,48 @@ impl Ui {
         on.then_some(row as usize * 2 + column as usize)
     }
 
-    /// Opens the page behind the switch a finger has rested on for long
-    /// enough. Lifting it is then no tap.
+    /// The row of the list on screen at a height, if a finger there is on
+    /// one.
+    fn row_at(&self, y: f32) -> Option<usize> {
+        let m = &self.metrics;
+        let large = self.app.page().list().is_some_and(|list| list.large_title);
+        let top = m.status_h + if large { m.large_title_h } else { m.nav_h };
+        let bottom = HEIGHT as f32
+            - if self.view.get_has_track() || self.has_bar() {
+                m.mini_h
+            } else {
+                0.0
+            };
+        if !(top..bottom).contains(&y) {
+            return None;
+        }
+        let rows = self.rows_view();
+        let row = (y - top - rows.viewport_y()) / rows.row_height().max(1.0);
+        Some(row as usize)
+    }
+
+    /// The heart on Now Playing is under a finger there: as wide as the
+    /// space it has beside the title, and as high as the play mode's block.
+    fn heart_at(&self, x: f32, y: f32) -> bool {
+        let m = &self.metrics;
+        let right = WIDTH as f32 - m.margin - m.now_block;
+        let top = m.status_h + m.now_mode_y;
+        // The play mode's touch area reaches a little over it.
+        (right - m.now_heart_w..right - 4.0).contains(&x)
+            && (top - 14.0..top + m.now_mode_h + 6.0).contains(&y)
+    }
+
+    /// Opens what is behind what a finger has rested on for long enough.
+    /// Lifting it is then no tap.
     fn sync_pressing(&mut self) {
-        let due = |&mut (_, at): &mut (usize, u64)| self.clock_ms.get() >= at;
-        let Some((button, _)) = self.pressing.take_if(due) else {
+        let due = |&mut (_, at): &mut (Held, u64)| self.clock_ms.get() >= at;
+        let Some((held, _)) = self.pressing.take_if(due) else {
             return;
         };
-        let effect = self.app.hold(button);
+        let effect = match held {
+            Held::Button(row) | Held::Row(row) => self.app.hold(row),
+            Held::Heart => self.app.handle(Command::SongMenu),
+        };
         if effect != Effect::None {
             self.take_touch();
             self.apply(effect);
@@ -1423,19 +1661,18 @@ impl Ui {
         self.view.set_key_title_rtl(fit::reads_rtl(&typed.name));
         self.view.set_key_text(typed.text().into());
         let can_join = typed.can_join();
-        let hint = if can_join {
-            ""
-        } else {
-            "At least 8 characters"
-        };
-        self.view.set_key_hint(hint.into());
+        let wanted = typed.wanted;
+        self.view.set_key_hint(typed.hint().into());
+        self.view.set_key_wanted(wanted.name().into());
+        self.view
+            .set_key_refused(!typed.busy && !typed.note.is_empty());
         let focus = if self.show_focus {
             typed.focus as i32
         } else {
             -1
         };
         self.view.set_key_focus(focus);
-        let shown = Some((typed.layer, can_join));
+        let shown = Some((wanted, typed.layer, can_join));
         if self.shown_keys == shown {
             return;
         }
@@ -1449,7 +1686,7 @@ impl Ui {
                 Key::Figures => "123".into(),
                 Key::Signs => "#+=".into(),
                 Key::Space => "space".into(),
-                Key::Join => "Join".into(),
+                Key::Join => wanted.done().into(),
             };
             KeyData {
                 x: place.x,
@@ -1473,6 +1710,35 @@ impl Ui {
         });
         let keys: Vec<KeyData> = keys.collect();
         self.view.set_keys(Rc::new(VecModel::from(keys)).into());
+    }
+
+    /// Shows the code that is to be scanned as it is now.
+    fn sync_code(&mut self, list: &ListPage) {
+        self.view.set_screen(CODE_SCREEN);
+        let title = self.fit(&list.title, NAV_TITLE, self.metrics.nav_text_w);
+        self.view.set_code_title(title);
+        self.view.set_code_title_rtl(fit::reads_rtl(&list.title));
+        let button = |at: usize| list.rows.get(at).map_or("", |r| &r.title);
+        self.view.set_code_first(button(0).into());
+        self.view.set_code_second(button(1).into());
+        let code = self.app.code();
+        if code == self.shown_code {
+            return;
+        }
+        let link = code.as_ref().and_then(|code| code.link.as_ref());
+        let wordy = code.as_ref().is_some_and(|code| code.wordy);
+        let side = if wordy {
+            self.metrics.code_small
+        } else {
+            self.metrics.code
+        };
+        let picture = link.and_then(|link| code::picture(&link.0, side));
+        self.view.set_code_wordy(wordy);
+        self.view.set_has_code(picture.is_some());
+        self.view.set_code(picture.unwrap_or_default());
+        let caption = code.as_ref().map_or("", |code| &code.caption);
+        self.view.set_code_caption(caption.into());
+        self.shown_code = code;
     }
 
     /// Keeps the rest of the touch in progress from the toolkit, and calls
@@ -1597,9 +1863,10 @@ impl Ui {
             Swipe::Right => Some(Some(Request::Back)),
             Swipe::Left => Some(None),
             Swipe::Down if on_now_playing => Some(Some(Request::Back)),
-            Swipe::Up if !on_now_playing => {
+            Swipe::Up if matches!(self.app.page(), Page::List(_)) => {
                 let mini_top = HEIGHT as f32 - self.metrics.mini_h;
                 let from_mini = self.app.player_state().track.is_some()
+                    && !self.has_bar()
                     && began.is_some_and(|(_, y)| y >= mini_top);
                 from_mini.then_some(Some(Request::OpenNowPlaying))
             }
@@ -1616,6 +1883,12 @@ impl Ui {
         if self.app.tick(elapsed_ms) {
             self.mark_playing_rows();
         }
+        let moved = self.app.moved();
+        if moved == Effect::Popped {
+            // What the finger was on is gone.
+            self.forget_touch();
+        }
+        self.apply(moved);
         if self.gesture.start().is_some() {
             // A finger that rests is there too.
             self.app.touched();
@@ -1625,6 +1898,7 @@ impl Ui {
         if self.shelf.get_mut().collect() {
             self.sync_window(true);
         }
+        self.take_in();
         self.sync_player();
         self.sync_scroll();
         self.sync_volume();
@@ -1644,6 +1918,7 @@ impl Ui {
         slint::platform::update_timers_and_animations();
         // A flick may have scrolled the list since the last frame.
         self.sync_window(false);
+        self.look_ahead();
         let scene = &mut self.scene;
         // The panel is not seen on the first frame of its way down, only the
         // screen under it frosting over. It is drawn on the next.
@@ -1715,6 +1990,11 @@ impl Ui {
         if self.view.get_screen() != POWER_SCREEN && self.view.get_power_glass().size().width > 0 {
             self.view.set_power_glass(slint::Image::default());
         }
+        if self.shown_code.is_some() && self.view.get_screen() != CODE_SCREEN {
+            self.shown_code = None;
+            self.view.set_has_code(false);
+            self.view.set_code(slint::Image::default());
+        }
         if std::mem::take(&mut self.frost_wanted) && self.pull.is_none() {
             // A finger at the top edge may be about to pull the panel. Made
             // now, while nothing moves, the glass holds nothing up then.
@@ -1751,6 +2031,8 @@ impl Ui {
     /// Whether the screen is to be drawn at all now. One that is off is drawn
     /// once: black, or with the song on it, and then not before the next
     /// song, whatever goes on underneath. That is what makes it cost nothing.
+    /// Only the cable is worth a picture of its own: whoever puts it in looks
+    /// whether it charges.
     fn sync_dark(&mut self) -> bool {
         if self.app.screen_on() {
             if self.dark.take().is_some() || self.view.get_song_stays() {
@@ -1774,10 +2056,13 @@ impl Ui {
             return new;
         };
         let shown = self.dark_song().filter(|&(of, _)| of == track);
-        if matches!(shown, Some((_, false))) {
-            return false;
+        let plugged = self.app.charge().is_some_and(|charge| charge.plugged);
+        let cable = std::mem::replace(&mut self.dark_plugged, plugged) != plugged;
+        match shown {
+            Some((_, false)) => cable,
+            Some((_, true)) => self.lay_song(track, true) || cable,
+            None => self.lay_song(track, false),
         }
-        self.lay_song(track, shown.is_some())
     }
 
     /// Gives the dark screen its song. A cover that takes long does not keep
@@ -2032,7 +2317,7 @@ impl Ui {
                     back_to = self.scroll_stack.pop();
                 }
                 self.place = match (self.app.page(), back_to) {
-                    (Page::Controls(_) | Page::Power(_), _) => Place::Panel,
+                    (Page::Controls(_) | Page::Power(_) | Page::Code(_), _) => Place::Panel,
                     (_, Some((_, place))) => place,
                     // The other list screen than the last one, so that the
                     // page now left stays as it is.
@@ -2114,11 +2399,15 @@ impl Ui {
 
         let playing = self.app.player_state().track;
         let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
-        let shelf = &self.shelf;
+        let (shelf, pictures) = (&self.shelf, &self.pictures);
         let entry = |r: usize| {
             let row = &list.rows[r];
             let has_art = row.tint.is_some();
             let cover = row.cover.and_then(|album| shelf.borrow_mut().thumb(album));
+            let cover = cover.map(|c| c.image).or_else(|| {
+                let picture = row.picture.as_ref()?;
+                Some(pictures.borrow_mut().get(picture))
+            });
             let playing = row.track.is_some() && row.track == playing;
             let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)];
             let cut = |text: &str, style, width| {
@@ -2131,6 +2420,8 @@ impl Ui {
             let mut value = slint::SharedString::default();
             let trail = if row.switch.is_some() {
                 metrics.switch_w + gap
+            } else if row.mark.is_some() {
+                metrics.mark_w + gap
             } else if row.badge {
                 metrics.badge_w + gap
             } else if row.value.is_empty() {
@@ -2162,7 +2453,7 @@ impl Ui {
                 has_art,
                 art: color(row.tint.unwrap_or([0, 0, 0])),
                 has_cover: cover.is_some(),
-                cover: cover.map(|c| c.image).unwrap_or_default(),
+                cover: cover.unwrap_or_default(),
                 playing,
                 value,
                 tone: match row.tone {
@@ -2177,6 +2468,7 @@ impl Ui {
                 badge: row.badge,
                 progress: row.progress.map_or(-1, i32::from),
                 toggle: toggle_code(row.switch),
+                mark: row.mark.map_or(0, |marked| 1 + i32::from(marked)),
                 trail,
             }
         };
@@ -2207,9 +2499,20 @@ impl Ui {
     /// Pushes the current page into the Slint properties.
     fn sync_page(&mut self, rebuild_rows: bool) {
         self.view.set_screen_on(self.app.screen_on());
+        let (text, row) = self.app.bar().unwrap_or_default();
+        if self.view.get_bar_text() != text {
+            self.view.set_bar_text(text.into());
+        }
+        self.view.set_bar_row(row as i32);
+        self.view.set_has_ad(self.app.has_ad());
         match self.app.page() {
             Page::NowPlaying => self.view.set_screen(1),
             Page::Keyboard(_) => self.sync_keyboard(),
+            Page::Code(list) => {
+                let list = list.clone();
+                self.place = Place::Panel;
+                self.sync_code(&list);
+            }
             Page::Power(menu) => {
                 if self.view.get_screen() != POWER_SCREEN {
                     self.view.set_power_stock(menu.rows.len() > 3);
@@ -2243,14 +2546,7 @@ impl Ui {
         }
         // The rows, which a list screen and the panel have alike.
         if let Some(list) = self.app.page().list() {
-            let two_line = list.rows.iter().any(|r| !r.subtitle.is_empty());
-            self.rows_view().set_row_height(if list.text {
-                ROW_HEIGHT_TEXT
-            } else if two_line {
-                ROW_HEIGHT_TWO_LINE
-            } else {
-                ROW_HEIGHT
-            });
+            self.rows_view().set_row_height(row_height(list));
             self.rows_view().set_row_count(list.rows.len() as i32);
             let focus = if self.show_focus {
                 list.focus as i32
@@ -2401,6 +2697,7 @@ impl Ui {
         if self.mode_until.is_some_and(|until| now >= until) {
             self.mode_until = None;
         }
+        self.view.set_liked(np.liked);
         self.view.set_play_mode(match state.mode {
             PlayMode::InOrder => 0,
             PlayMode::Shuffle => 1,
@@ -2602,6 +2899,20 @@ impl Ui {
         self.fitter.measured()
     }
 
+    /// A button lies over the end of the list, in the mini player's place.
+    fn has_bar(&self) -> bool {
+        !self.view.get_bar_text().is_empty()
+    }
+
+    /// Tells the app how far down its list can be seen.
+    fn look_ahead(&mut self) {
+        if let Some((visible, _)) = self.list_extent() {
+            let row_height = self.rows_view().row_height().max(1.0);
+            let end = visible - self.rows_view().viewport_y();
+            self.app.saw((end / row_height).max(0.0) as usize);
+        }
+    }
+
     /// The height of the list's visible part and how far it can scroll, for
     /// the page on screen. `None` on a page that is not a list.
     fn list_extent(&self) -> Option<(f32, f32)> {
@@ -2614,7 +2925,7 @@ impl Ui {
         } else {
             m.nav_h
         };
-        let mini = self.app.player_state().track.is_some();
+        let mini = self.app.player_state().track.is_some() || self.has_bar();
         let below = if mini { m.mini_h } else { 0.0 };
         let visible = HEIGHT as f32 - m.status_h - above - below;
         let content = list.rows.len() as f32 * self.rows_view().row_height();
@@ -2646,6 +2957,17 @@ impl Ui {
         }
         self.rows_view()
             .set_viewport_y(-scroll.clamp(0.0, max_scroll));
+    }
+}
+
+/// How high the rows of a list are.
+fn row_height(list: &ListPage) -> f32 {
+    if list.text {
+        ROW_HEIGHT_TEXT
+    } else if list.rows.iter().any(|r| !r.subtitle.is_empty()) {
+        ROW_HEIGHT_TWO_LINE
+    } else {
+        ROW_HEIGHT
     }
 }
 

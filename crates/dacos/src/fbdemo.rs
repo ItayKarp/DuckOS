@@ -25,9 +25,9 @@ use crate::cost::{self, Cost};
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, build, catalog, demo};
 use dacos_ui::{Boot, Ui};
-use dacos_ui_model::{App, Button, Ending, FakePlayer, Press, PressDetector};
+use dacos_ui_model::{App, Button, Command, Ending, FakePlayer, Press, PressDetector};
 
-use crate::keys::{KeySource, button_for};
+use crate::keys::{KeySource, Remote, button_for, remote_for};
 use crate::touch::TouchSource;
 
 /// The same instant as the self-test, so the same mixes are on screen.
@@ -158,13 +158,6 @@ fn note(timings: &mut Vec<f64>, ms: f64) {
         timings.push(ms);
     }
 }
-
-/// About to go off, the screen is at this part of its brightness.
-const DIM: u8 = 3;
-
-/// The brightness of the song on a screen that is otherwise off: the least
-/// there is. The light is nearly all that such a screen costs.
-const SONG_LIGHT: u8 = 0;
 
 /// A frame this long is seen as a catch, and is told of by itself.
 const SLOW_MS: f64 = 50.0;
@@ -480,6 +473,28 @@ pub fn live(
             break;
         }
         for edge in keys.edges() {
+            if edge.remote {
+                // A press on headphones is acted on as it goes down.
+                let remote = remote_for(edge.code);
+                if edge.down {
+                    log(&format!("headphones: key {} -> {remote:?}", edge.code));
+                }
+                let command = match remote {
+                    _ if !edge.down => None,
+                    Some(Remote::Toggle) => Some(Command::PlayPause),
+                    Some(Remote::Stop) if ui.app().player_state().playing => {
+                        Some(Command::PlayPause)
+                    }
+                    Some(Remote::Next) => Some(Command::NextTrack),
+                    Some(Remote::Previous) => Some(Command::PreviousTrack),
+                    Some(Remote::Stop) | None => None,
+                };
+                if let Some(command) = command {
+                    presses += 1;
+                    ui.command(command);
+                }
+                continue;
+            }
             let button = button_for(edge.code);
             if !typing(ui) && seconds.is_some() {
                 log(&format!(
@@ -571,8 +586,12 @@ pub fn live(
                 log(&format!("the screen's power: {why}"));
             }
             // It comes on again as bright as it was before it was dimmed,
-            // or low for the song. Set now, it is not seen to change.
-            let next = if song { SONG_LIGHT } else { brightness };
+            // or as bright as the song is to be. Set now, it is not seen to change.
+            let next = if song {
+                ui.app().song_light()
+            } else {
+                brightness
+            };
             if !on && light != next {
                 light = next;
                 let _ = screen.brightness(light);
@@ -645,19 +664,18 @@ pub fn live(
                 log(&format!("the brightness cannot be kept: {why}"));
             }
         }
-        // Low as soon as Power is pressed, also while the song's cover is
-        // waited for, so that the press is seen to do something.
+        // The song's as soon as Power is pressed, also while its cover is
+        // waited for, so that the press is seen to do something. There it
+        // follows a finger on the edge.
         let due = if lit && (song || ui.shows_song()) {
-            SONG_LIGHT
+            ui.app().song_light()
         } else if !ui.app().screen_on() {
             // Not up again for the moment before it goes off.
             light
         } else if ui.app().dimmed() {
-            brightness / DIM
-        } else if let Some(risen) = ui.waking() {
-            // From the song's light to its own, with the picture.
-            let way = f32::from(brightness.saturating_sub(SONG_LIGHT));
-            SONG_LIGHT + (way * risen).round() as u8
+            ui.app().dimmed_light()
+        } else if let Some(light) = ui.waking_light() {
+            light
         } else {
             brightness
         };
@@ -1395,9 +1413,73 @@ mod tests {
             let due: Vec<_> = self.0.iter().filter(|e| e.0 <= now).copied().collect();
             self.0.retain(|e| e.0 > now);
             due.into_iter()
-                .map(|(at_ms, code, down)| crate::keys::Edge { code, down, at_ms })
+                .map(|(at_ms, code, down)| crate::keys::Edge {
+                    code,
+                    down,
+                    at_ms,
+                    // Above 1000: from headphones.
+                    remote: code >= 1000,
+                })
+                .map(|edge| crate::keys::Edge {
+                    code: edge.code % 1000,
+                    ..edge
+                })
                 .collect()
         }
+    }
+
+    /// A key on headphones, for a [`Script`].
+    const HEADPHONES: u16 = 1000;
+
+    #[test]
+    fn headphones_buttons_are_the_transport_on_every_screen() {
+        use crate::keys::{KEY_NEXTSONG, KEY_PAUSECD, KEY_PLAYCD, KEY_PLAYPAUSE, KEY_PREVIOUSSONG};
+        use crate::keys::{KEY_STOPCD, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
+
+        let mut ui = interface().unwrap();
+        // With the player's own Play: the first mix, its first song, and
+        // back to the mix's list with a long press. Then the headphones:
+        // Next twice, Previous once, pause, play and stop by their words.
+        // The player's own volume keys end it.
+        let tap = |at: f64, code: u16| {
+            [
+                (at, HEADPHONES + code, true),
+                (at + 80.0, HEADPHONES + code, false),
+            ]
+        };
+        let keys = [
+            vec![
+                (100.0, KEY_PLAYPAUSE, true),
+                (180.0, KEY_PLAYPAUSE, false),
+                (600.0, KEY_PLAYPAUSE, true),
+                (680.0, KEY_PLAYPAUSE, false),
+                (1_200.0, KEY_PLAYPAUSE, true),
+                (1_900.0, KEY_PLAYPAUSE, false),
+            ],
+            tap(2_500.0, KEY_NEXTSONG).to_vec(),
+            tap(2_900.0, KEY_NEXTSONG).to_vec(),
+            tap(3_300.0, KEY_PREVIOUSSONG).to_vec(),
+            tap(3_700.0, KEY_PAUSECD).to_vec(),
+            tap(4_100.0, KEY_PLAYCD).to_vec(),
+            tap(4_500.0, KEY_STOPCD).to_vec(),
+            tap(4_900.0, KEY_STOPCD).to_vec(),
+            vec![
+                (6_000.0, KEY_VOLUMEUP, true),
+                (6_050.0, KEY_VOLUMEDOWN, true),
+            ],
+        ];
+        let (_, report) = by_keys(&mut ui, keys.concat(), 60);
+        // The list never moved: they are not the player's own skip keys.
+        let Page::List(list) = ui.app().page() else {
+            panic!("not on the list: {:?}", ui.app().page());
+        };
+        assert_eq!(list.focus, 0);
+        let state = ui.app().player_state();
+        assert!(!state.playing, "stopped, and the second stop did nothing");
+        assert_eq!(state.queue_index, 1, "next, next, back one");
+        // Three of the player's own and six of the headphones' acted on, and
+        // the two volume keys.
+        assert_eq!(report.presses, 11, "{report:?}");
     }
 
     #[test]
@@ -1824,6 +1906,78 @@ mod tests {
             "kept once for the drag, and once at the end"
         );
         assert!(ui.app().brightness() > 90);
+    }
+
+    #[test]
+    fn the_songs_light_follows_a_finger_on_its_edge_without_a_picture() {
+        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER};
+        use crate::touch::Contact;
+        use dacos_ui::Touch;
+
+        let library = demo::library();
+        let app = App::new(catalog(&library, None, NOW, 0), Box::new(FakePlayer::new()))
+            .with_brightness(30)
+            .with_song_staying(true, Box::new(|_| ()));
+        let mut ui = Ui::new(app).unwrap();
+        let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
+        let keys = [
+            press(500.0, KEY_PLAYPAUSE),
+            press(1_500.0, KEY_PLAYPAUSE),
+            press(2_500.0, KEY_PLAYPAUSE),
+            press(3_500.0, KEY_PLAYPAUSE),
+            press(6_000.0, KEY_POWER),
+            press(12_000.0, KEY_POWER),
+        ];
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let mut keys = Script(keys.concat(), clock.clone());
+        // Up the edge in steps, from the least light to 60 of 100.
+        let at = |at_ms: f64, kind: Touch, y: f32| Contact {
+            kind,
+            x: 230.0,
+            y,
+            at_ms,
+        };
+        let mut way = vec![at(8_000.0, Touch::Down, 260.0)];
+        for step in 0..=12u8 {
+            let since = f64::from(step) * 30.0;
+            let y = 240.0 - f32::from(step) * 10.0;
+            way.push(at(8_050.0 + since, Touch::Move, y));
+        }
+        way.push(at(8_500.0, Touch::Up, 120.0));
+        let mut touches = Taps(way, clock.clone());
+        let mut screen = All::default();
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        live(
+            &mut ui,
+            &mut screen,
+            &mut keys,
+            &mut touches,
+            Some(15),
+            || steady.get(),
+            || wall.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |_| {},
+            "test",
+        )
+        .unwrap();
+        let low = screen.0.iter().position(|s| s == "light 0").unwrap();
+        let top = screen.0.iter().position(|s| s == "light 60").unwrap();
+        let up: Vec<_> = (0..=12).map(|step| format!("light {}", step * 5)).collect();
+        let lights: Vec<_> = screen.0[low..=top]
+            .iter()
+            .filter(|s| *s != "picture")
+            .collect();
+        assert_eq!(lights, up.iter().collect::<Vec<_>>());
+        let first = screen.0.iter().position(|s| s == "light 5").unwrap();
+        assert!(!screen.0[first..top].contains(&"picture".to_string()));
+        // Woken, it goes down to what the screen has of its own.
+        let down: Vec<u8> = screen.0[top..]
+            .iter()
+            .filter_map(|s| s.strip_prefix("light ")?.parse().ok())
+            .collect();
+        assert!(down.len() > 5 && down.windows(2).all(|w| w[0] > w[1]));
+        assert_eq!(down.last(), Some(&30));
+        assert_eq!((ui.app().song_light(), ui.app().brightness()), (60, 30));
     }
 
     struct Taps(Vec<crate::touch::Contact>, std::rc::Rc<Cell<f64>>);

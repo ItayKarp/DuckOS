@@ -3,6 +3,7 @@ name = "dacos-ui-model"
 description = "Renderer-agnostic view models for the DACOS interface: navigation, button mapping, catalogue and player state"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

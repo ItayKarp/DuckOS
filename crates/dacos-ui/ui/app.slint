@@ -37,6 +37,8 @@ export struct RowData {
     progress: int,
     // 0 not a switch, 1 off, 2 on.
     toggle: int,
+    // 0 not to be marked, 1 it can be, 2 it is.
+    mark: int,
     // How much of the row's right end the value or the switch takes, so
     // that the title stops short of it.
     trail: length,
@@ -116,7 +118,10 @@ export global Theme {
     out property <length> now-mode-y: 163px;
     out property <length> now-mode-h: 38px;
     out property <length> now-mode-radius: 13px;
-    out property <length> now-text-w: self.page-text-w - self.now-block - self.now-block-gap;
+    // The heart, between the song's two lines and the play mode's block.
+    out property <length> now-heart-w: 30px;
+    out property <color> heart: #ff375f;
+    out property <length> now-text-w: self.page-text-w - self.now-block - self.now-heart-w;
     // Between the end of a name that scrolls and its beginning again.
     out property <length> scroll-gap: 36px;
     // The progress bar, with room for a time on either side of it.
@@ -170,6 +175,12 @@ export global Theme {
     // A switch in a list row.
     out property <length> switch-w: 40px;
     out property <length> badge-w: 20px;
+    // The ring of a row that can be marked.
+    out property <length> mark-w: 22px;
+    // A code to be scanned: its card, below the status bar.
+    out property <length> code: 184px;
+    out property <length> code-small: 124px;
+    out property <length> code-y: 38px;
     // A message: a card that comes down from the top over a list.
     out property <length> banner-y: self.status-h + 4px;
     out property <length> banner-h: 54px;
@@ -333,6 +344,19 @@ component ModeIcon inherits Path {
         : root.mode == 3 ? "M 3 11 L 3 9 Q 3 5.5 6.5 5.5 L 20.5 5.5 M 17.7 2.6 L 20.7 5.5 L 17.7 8.4 M 21 13 L 21 15 Q 21 18.5 17.5 18.5 L 3.5 18.5 M 6.3 15.6 L 3.3 18.5 L 6.3 21.4 M 10.4 10.6 L 12.5 9.4 L 12.5 15"
         : "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 14 18";
     stroke: ink;
+    stroke-width: 2px;
+}
+
+// A heart: drawn round, or filled once the song is liked.
+component HeartIcon inherits Path {
+    in property <bool> full;
+    width: 20px;
+    height: 20px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M 12 20.3 L 10.6 19 C 5.6 14.5 2.3 11.5 2.3 7.9 C 2.3 5 4.6 2.7 7.5 2.7 C 9.1 2.7 10.7 3.5 12 4.7 C 13.3 3.5 14.9 2.7 16.5 2.7 C 19.4 2.7 21.7 5 21.7 7.9 C 21.7 11.5 18.4 14.5 13.4 19 Z";
+    fill: root.full ? Theme.heart : transparent;
+    stroke: root.full ? Theme.heart : Theme.label;
     stroke-width: 2px;
 }
 
@@ -601,6 +625,9 @@ component StatusBar inherits Rectangle {
     in property <int> wifi;
     // It is charging.
     in property <bool> plugged;
+    // The chat below has an ad.
+    in property <bool> ad;
+    callback open-ad();
     height: Theme.status-h;
 
     // The colours are a phone's: green while it charges, whatever the
@@ -628,6 +655,37 @@ component StatusBar inherits Rectangle {
         height: 16px;
         stroke-width: 1.5px;
         ink: root.bluetooth == 2 ? Theme.label : Theme.label-3;
+    }
+
+    // Left of the radios, where nothing else is. All there is to see of an ad
+    // until it is touched.
+    if root.ad: Rectangle {
+        x: root.wifi-x + 23px - (root.wifi > 0 ? 23px : 0px) - (root.bluetooth > 0 ? 14px : 0px) - 7px - self.width;
+        y: (parent.height - self.height) / 2;
+        width: 20px;
+        height: 14px;
+        border-radius: 4.5px;
+        background: #2f8fd8;
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: "Ad";
+            font-size: 11px;
+            font-weight: 700;
+            color: Theme.label;
+        }
+        // Wider than the mark: a finger is.
+        TouchArea {
+            x: (parent.width - self.width) / 2;
+            y: -parent.y;
+            width: 44px;
+            height: Theme.status-h;
+            clicked => {
+                root.open-ad();
+            }
+        }
     }
 
     // Right after the clock, or in its place while the time is not known.
@@ -803,6 +861,28 @@ component ListRow inherits Rectangle {
             height: 20px;
             border-radius: 10px;
             background: @linear-gradient(180deg, #ffffff 0%, #dcdce2 100%);
+        }
+    }
+
+    if data.mark > 0: Rectangle {
+        x: root.right-end - self.width;
+        y: (parent.height - self.height) / 2;
+        width: Theme.mark-w;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: data.mark == 1 ? 1.5px : 0px;
+        border-color: root.focused ? Theme.on-accent-2 : Theme.label-3;
+        background: data.mark == 1 ? transparent : root.focused ? Theme.on-accent : Theme.accent;
+        if data.mark == 2: Path {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 12px;
+            height: 10px;
+            viewbox-width: 12;
+            viewbox-height: 10;
+            commands: "M 1.2 5.2 L 4.6 8.6 L 10.8 1.4";
+            stroke: root.focused ? Theme.accent : Theme.on-accent;
+            stroke-width: 2px;
         }
     }
 
@@ -1164,11 +1244,13 @@ component NowPlayingScreen inherits Rectangle {
     in property <int> mode;
     in property <length> title-run;
     in property <length> title-shift;
+    in property <bool> liked;
     callback back();
     callback toggle();
     callback next();
     callback previous();
     callback next-mode();
+    callback like();
 
     in property <image> glow;
     in property <bool> has-cover;
@@ -1286,6 +1368,32 @@ component NowPlayingScreen inherits Rectangle {
             y: (parent.height - self.height) / 2;
             mode: root.mode;
             ink: root.mode > 0 ? #0b0b0f : Theme.label;
+        }
+    }
+
+    // The heart, beside the play mode's block. Held, it is the song's menu:
+    // the Rust side times that, and this tap is then not taken.
+    Rectangle {
+        x: parent.width - Theme.margin - Theme.now-block - Theme.now-heart-w;
+        y: Theme.now-mode-y;
+        width: Theme.now-heart-w;
+        height: Theme.now-mode-h;
+        border-radius: Theme.now-mode-radius;
+        background: heart-area.pressed ? #ffffff22 : transparent;
+        HeartIcon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            full: root.liked;
+        }
+    }
+
+    heart-area := TouchArea {
+        x: parent.width - Theme.margin - Theme.now-block - Theme.now-heart-w;
+        y: Theme.now-mode-y - 14px;
+        width: Theme.now-heart-w;
+        height: Theme.now-mode-h + 14px + 6px;
+        clicked => {
+            root.like();
         }
     }
 
@@ -1611,7 +1719,7 @@ component ControlsScreen inherits Rectangle {
     }
 }
 
-// The keyboard, for a network's password. Fingers are followed in Rust: a key
+// The keyboard, for passwords and numbers. Fingers are followed in Rust: a key
 // is typed when the finger is lifted from it, and until then the finger can
 // move to another, since each is narrower than a fingertip. The key under the
 // finger is shown large above it.
@@ -1620,6 +1728,10 @@ component KeyboardScreen inherits Rectangle {
     in property <bool> title-rtl;
     in property <string> text;
     in property <string> hint;
+    // The hint says what was wrong.
+    in property <bool> refused;
+    // Shown while nothing is typed.
+    in property <string> wanted;
     in property <[KeyData]> keys;
     in property <int> pressed;
     in property <int> focus-index;
@@ -1681,7 +1793,7 @@ component KeyboardScreen inherits Rectangle {
             x: 16px;
             height: parent.height;
             vertical-alignment: center;
-            text: "Password";
+            text: root.wanted;
             font-size: 16px;
             color: Theme.label-3;
         }
@@ -1705,7 +1817,7 @@ component KeyboardScreen inherits Rectangle {
         vertical-alignment: center;
         text: root.hint;
         font-size: 12px;
-        color: Theme.label-2;
+        color: root.refused ? Theme.danger : Theme.label-2;
     }
 
     for key[i] in root.keys: Rectangle {
@@ -1724,7 +1836,7 @@ component KeyboardScreen inherits Rectangle {
             horizontal-alignment: center;
             vertical-alignment: center;
             text: key.label;
-            font-size: key.kind > 0 ? 14px : 18px;
+            font-size: key.kind == 0 ? (key.width > 60px ? 26px : 18px) : key.kind == 2 && key.width > 60px ? 18px : 14px;
             color: parent.focused || (key.kind == 2 && key.on) ? Theme.on-accent : key.on ? Theme.label : Theme.label-3;
         }
 
@@ -1756,7 +1868,7 @@ component KeyboardScreen inherits Rectangle {
 
     // The character under the finger, where the finger does not hide it.
     for key[i] in root.keys: Rectangle {
-        visible: root.pressed == i && key.kind == 0;
+        visible: root.pressed == i && key.kind == 0 && key.width <= 60px;
         x: clamp(key.x + key.width / 2 - self.width / 2, 2px, root.width - self.width - 2px);
         y: Theme.keys-y + key.row * Theme.key-step - self.height - 4px;
         width: 42px;
@@ -1859,6 +1971,110 @@ component PowerButton inherits Rectangle {
     area := TouchArea {
         clicked => {
             root.clicked();
+        }
+    }
+}
+
+// A code to be scanned with the phone: white and as large as it goes, since
+// it is read off a small screen, with a line or two under it and a button or
+// two at the bottom.
+component CodeScreen inherits Rectangle {
+    in property <string> title;
+    in property <bool> title-rtl;
+    in property <bool> has-code;
+    in property <image> code;
+    in property <string> caption;
+    in property <string> first-button;
+    in property <string> second-button;
+    in property <int> focus-index: -1;
+    // The caption is long: the code gives it room.
+    in property <bool> wordy;
+    property <length> side: root.wordy ? Theme.code-small : Theme.code;
+    property <bool> two: root.second-button != "";
+    callback row-tapped(int);
+    callback back();
+    background: Theme.bg;
+
+    Text {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: Theme.nav-text-w;
+        height: Theme.nav-h;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.title;
+        font-size: 17px;
+        font-weight: 600;
+        color: Theme.label;
+    }
+
+    BackChevron {
+        x: Theme.margin;
+        y: (Theme.nav-h - self.height) / 2;
+    }
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 60px;
+        height: Theme.nav-h + 8px;
+        clicked => {
+            root.back();
+        }
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: Theme.code-y;
+        width: root.side;
+        height: root.side;
+        border-radius: 14px;
+        clip: true;
+        background: root.has-code ? #ffffff : Theme.bg-elevated;
+        if root.has-code: Image {
+            width: parent.width;
+            height: parent.height;
+            source: root.code;
+            image-rendering: pixelated;
+        }
+    }
+
+    Text {
+        x: Theme.margin;
+        y: Theme.code-y + root.side + 2px;
+        width: parent.width - 2 * Theme.margin;
+        height: Theme.code - root.side + 34px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: word-wrap;
+        overflow: elide;
+        text: root.caption;
+        font-size: 12px;
+        color: Theme.label-2;
+    }
+
+    for label[i] in root.two ? [root.first-button, root.second-button] : [root.first-button]: PowerButton {
+        property <length> each: root.two ? (parent.width - 2 * Theme.margin - 8px) / 2 : parent.width - 2 * Theme.margin;
+        x: Theme.margin + i * (self.each + 8px);
+        y: parent.height - self.height - 4px;
+        width: self.each;
+        height: 32px;
+        border-radius: self.height / 2;
+        fill: Theme.bg-pressed;
+        focused: root.focus-index == i;
+        clicked => {
+            root.row-tapped(i);
+        }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: label;
+            font-size: 14px;
+            font-weight: 600;
+            color: Theme.label;
         }
     }
 }
@@ -2042,6 +2258,17 @@ component SongScreen inherits Rectangle {
         color: #ffffffd0;
         overflow: elide;
     }
+
+    // A finger going up or down on this edge changes the light (`touch_song`
+    // in lib.rs). It says only that: it does not show how bright it is.
+    Rectangle {
+        x: 232px;
+        y: 96px;
+        width: 3px;
+        height: 64px;
+        border-radius: 1.5px;
+        background: #ffffff70;
+    }
 }
 
 export component AppWindow inherits Window {
@@ -2066,7 +2293,7 @@ export component AppWindow inherits Window {
     in property <image> song-cover;
 
     // Which screen: 0 = list, 1 = Now Playing, 2 = the pull-down panel,
-    // 3 = the keyboard, 4 = the power menu
+    // 3 = the keyboard, 4 = the power menu, 5 = a code to be scanned
     in property <int> screen: 0;
 
     // The pull-down panel and Bluetooth
@@ -2087,9 +2314,25 @@ export component AppWindow inherits Window {
     in property <bool> key-title-rtl;
     in property <string> key-text;
     in property <string> key-hint;
+    in property <string> key-wanted;
+    in property <bool> key-refused;
     in property <[KeyData]> keys;
     in property <int> key-pressed: -1;
     in property <int> key-focus: -1;
+
+    // The code to be scanned
+    in property <string> code-title;
+    in property <bool> code-title-rtl;
+    in property <bool> has-code;
+    in property <image> code;
+    in property <string> code-caption;
+    in property <bool> code-wordy;
+    in property <string> code-first;
+    in property <string> code-second;
+
+    // The button over the end of a list, and the row it stands for.
+    in property <string> bar-text;
+    in property <int> bar-row;
 
     // Two list screens, of which one is shown while the other keeps the page
     // it last had. Laying out a page's text is most of the work of drawing it
@@ -2182,10 +2425,14 @@ export component AppWindow inherits Window {
     callback row-tapped(int);
     callback back();
     callback open-now-playing();
+    callback open-ad();
+    in property <bool> has-ad;
     callback toggle();
     callback next();
     callback previous();
     callback next-mode();
+    callback like();
+    in property <bool> liked;
 
     ListScreen {
         x: 0px;
@@ -2202,7 +2449,7 @@ export component AppWindow inherits Window {
         focus-index: root.list-a-focus;
         row-height: root.list-a-row-height;
         viewport-y <=> root.list-a-viewport-y;
-        bottom-inset: root.has-track ? Theme.mini-h : 0px;
+        bottom-inset: root.has-track || root.bar-text != "" ? Theme.mini-h : 0px;
         row-tapped(i) => {
             root.row-tapped(i);
         }
@@ -2226,7 +2473,7 @@ export component AppWindow inherits Window {
         focus-index: root.list-b-focus;
         row-height: root.list-b-row-height;
         viewport-y <=> root.list-b-viewport-y;
-        bottom-inset: root.has-track ? Theme.mini-h : 0px;
+        bottom-inset: root.has-track || root.bar-text != "" ? Theme.mini-h : 0px;
         row-tapped(i) => {
             root.row-tapped(i);
         }
@@ -2236,7 +2483,7 @@ export component AppWindow inherits Window {
     }
 
     if root.has-track: MiniPlayer {
-        visible: root.screen == 0;
+        visible: root.screen == 0 && root.bar-text == "";
         x: 0px;
         y: parent.height - self.height;
         width: parent.width;
@@ -2262,6 +2509,37 @@ export component AppWindow inherits Window {
         }
     }
 
+    // What is done with the rows that are marked, where the mini player is
+    // otherwise.
+    if root.bar-text != "" && root.screen == 0: Rectangle {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: Theme.mini-h;
+        background: Theme.bg;
+        PowerButton {
+            x: Theme.margin;
+            y: Theme.mini-gap;
+            width: parent.width - 2 * Theme.margin;
+            height: parent.height - 2 * Theme.mini-gap;
+            border-radius: self.height / 2;
+            fill: Theme.accent;
+            clicked => {
+                root.row-tapped(root.bar-row);
+            }
+            Text {
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                text: root.bar-text;
+                font-size: 17px;
+                font-weight: 600;
+                color: Theme.on-accent;
+            }
+        }
+    }
+
     // Kept once it has been made, for the same reason as the lists.
     if root.has-track || root.screen == 1: NowPlayingScreen {
         visible: root.screen == 1;
@@ -2283,6 +2561,10 @@ export component AppWindow inherits Window {
         remaining: root.remaining;
         queue-text: root.queue-text;
         mode: root.play-mode;
+        liked: root.liked;
+        like => {
+            root.like();
+        }
         title-run: root.now-title-run;
         title-shift: root.screen == 1 ? root.title-shift : 0px;
         next-mode => {
@@ -2332,9 +2614,33 @@ export component AppWindow inherits Window {
         title-rtl: root.key-title-rtl;
         text: root.key-text;
         hint: root.key-hint;
+        wanted: root.key-wanted;
+        refused: root.key-refused;
         keys: root.keys;
         pressed: root.key-pressed;
         focus-index: root.key-focus;
+        back => {
+            root.back();
+        }
+    }
+
+    if root.screen == 5: CodeScreen {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        title: root.code-title;
+        title-rtl: root.code-title-rtl;
+        has-code: root.has-code;
+        code: root.code;
+        wordy: root.code-wordy;
+        caption: root.code-caption;
+        first-button: root.code-first;
+        second-button: root.code-second;
+        focus-index: root.panel-focus;
+        row-tapped(i) => {
+            root.row-tapped(i);
+        }
         back => {
             root.back();
         }
@@ -2363,6 +2669,10 @@ export component AppWindow inherits Window {
         bluetooth: root.bt-status;
         wifi: root.wifi-status;
         volume: root.volume;
+        ad: root.has-ad;
+        open-ad => {
+            root.open-ad();
+        }
         background: root.screen == 0 ? Theme.bg : transparent;
         opacity: root.volume-visible ? 0 : 1;
         animate opacity { duration: 150ms; }

@@ -66,3 +66,9 @@ A release waits until the owner merges it themselves, whenever they think there 
 The first number is a milestone, with a checklist. No commit raises it: the owner says so, and a commit's body ends with `Release-As: 1.0.0`.
 
 Why the numbers mean what they do, and how the workflow is set up: [docs/versioning.md](docs/versioning.md).
+
+## Licence
+
+DACOS is free software: you may share it and change it under the terms of the **GNU General Public License, version 3 or (at your choice) any later version**, as published by the Free Software Foundation. It comes with **no warranty**. The full text is in [LICENSE](LICENSE).
+
+The interface is drawn with [Slint](https://slint.dev), which DACOS uses under the GPLv3. The two fonts in `crates/dacos-ui/ui/fonts` keep their own licence, the SIL Open Font Licence, beside them.

@@ -418,7 +418,7 @@ mod tests {
         assert_eq!(player.app.message(), None);
 
         // Downloaded while the listener is elsewhere, it says so.
-        player.app.open_updates();
+        player.app.open_message();
         player.choose("Download");
         player.app.back();
         player.pass(FAKE_DOWNLOAD_MS + 200);
@@ -463,7 +463,7 @@ mod tests {
         player.pass(2_000);
         player.app.message_shown();
         assert!(!player.row("Settings").badge);
-        player.app.open_updates();
+        player.app.open_message();
         player.row("Download");
         // One that failed is named, and cannot be had again.
         {
@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn going_back_is_asked_about_first() {
         let mut player = Player::new(false);
-        player.app.open_updates();
+        player.app.open_message();
         player.row("Connect to Wi-Fi");
         player.choose("Go Back to 0.2.0");
         assert_eq!(player.app.ending(), None);

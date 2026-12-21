@@ -15,11 +15,13 @@
 //! every megabyte of the executable sits in the player's RAM.
 //! - [`sound`]: music to a connected device, through BlueALSA.
 //! - [`records`]: whether a device takes its volume from the player.
+//! - [`remote`]: tells headphones whether music plays.
 
 pub mod bluez;
 pub mod bus;
 pub mod diag;
 pub mod records;
+pub mod remote;
 pub mod sound;
 pub mod wire;
 

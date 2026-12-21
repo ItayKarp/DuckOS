@@ -17,18 +17,20 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use dacos_audio::{Request, Service, Volume};
-use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, Today, build, catalog, refresh};
+use dacos_bt::remote::{Announcer, Playing};
+use dacos_daily::{CardCovers, Ids, Params, RefreshOptions, Sources, Today, build, refresh};
 use dacos_events::Event;
 use dacos_library::{LibIndex, ScanOptions, scan};
 use dacos_ui_model::battery::{Charge, Gauge};
 use dacos_ui_model::catalog::TrackId;
-use dacos_ui_model::{PlayMode, PlayedFrom, Player, PlayerState};
+use dacos_ui_model::{PlayMode, PlayedFrom, Player, PlayerState, Said, Taste};
 
+use crate::arrivals::{self, Library, NewSongs, Paths};
 use crate::last::{Keeper, Last};
 use crate::playlog::{self, About, PlayLog};
 
@@ -57,7 +59,8 @@ pub struct Options {
 /// brought up to date in [`Player::tick`].
 pub struct RealPlayer {
     service: Service,
-    paths: HashMap<TrackId, PathBuf>,
+    /// Changed from outside when songs come while DACOS runs.
+    paths: Paths,
     /// The queue as the interface gave it: (track, length in ms).
     queue: Vec<(TrackId, u32)>,
     /// Which entries of `queue` were sent to the audio thread, in order.
@@ -86,6 +89,17 @@ pub struct RealPlayer {
     /// What `keeper` was last given, and how long until it is given more.
     kept: Last,
     keep_in_ms: Option<u32>,
+    /// Tells Bluetooth headphones whether music plays.
+    announcer: Option<Announcer>,
+}
+
+/// What headphones are told of this state.
+fn told_of(state: &PlayerState) -> Playing {
+    match state.track {
+        None => Playing::Stopped,
+        Some(_) if state.playing => Playing::Playing,
+        Some(_) => Playing::Paused,
+    }
 }
 
 /// The volume DACOS begins at is no louder than this, whatever it was when
@@ -137,7 +151,7 @@ impl RealPlayer {
         let status = service.status();
         RealPlayer {
             service,
-            paths,
+            paths: Arc::new(Mutex::new(paths)),
             queue: Vec::new(),
             sent: Vec::new(),
             state: PlayerState {
@@ -157,7 +171,26 @@ impl RealPlayer {
             keeper: None,
             kept: Last::default(),
             keep_in_ms: None,
+            announcer: None,
         }
+    }
+
+    /// Where it looks for the files, for whoever finds out that they changed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn paths(&self) -> Paths {
+        self.paths.clone()
+    }
+
+    fn path(&self, track: TrackId) -> Option<PathBuf> {
+        let paths = self.paths.lock().unwrap_or_else(PoisonError::into_inner);
+        paths.get(&track).cloned()
+    }
+
+    /// Has `announcer` told what plays from here on.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn announced_by(mut self, announcer: Announcer) -> RealPlayer {
+        self.announcer = Some(announcer);
+        self
     }
 
     /// Takes up `last`, paused, and keeps where it is in `file` from here on.
@@ -168,13 +201,13 @@ impl RealPlayer {
         last: Option<Last>,
         length_ms: impl Fn(TrackId) -> u32,
     ) -> RealPlayer {
-        let last = last.map(|last| last.of_those(|track| self.paths.contains_key(&track)));
+        let last = last.map(|last| last.of_those(|track| self.path(track).is_some()));
         if let Some(last) = last.filter(|last| !last.tracks.is_empty()) {
             // Loop One too: its song is still the one that is on.
             self.set_mode(last.mode);
             let tracks: Vec<(TrackId, u32)> =
                 last.tracks.iter().map(|&t| (t, length_ms(t))).collect();
-            let queue = last.tracks.iter().map(|t| self.paths[t].clone()).collect();
+            let queue = last.tracks.iter().filter_map(|&t| self.path(t)).collect();
             self.sent = (0..tracks.len()).collect();
             self.tracks = last.tracks.clone();
             self.queue = tracks;
@@ -289,6 +322,26 @@ impl RealPlayer {
         self.log = Some(log);
         self.ahead = ahead;
         self
+    }
+
+    /// Writes something said about a song to the log, at once.
+    fn log_said(&mut self, track: TrackId, said: Said) {
+        let Some(log) = self.log.as_mut() else {
+            return;
+        };
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs().min(u64::from(u32::MAX)) as u32);
+        let event = playlog::feedback_for(track, said, time, self.ahead.load(Ordering::Relaxed));
+        match log.write(&event).and_then(|()| log.sync()) {
+            Ok(()) => println!("  logged: {}", playlog::describe(&event)),
+            Err(why) => {
+                println!(
+                    "  the listening log cannot be written ({why}): plays are no longer logged"
+                );
+                self.log = None;
+            }
+        }
     }
 
     /// Writes the plays that have ended since the last call to the log.
@@ -424,8 +477,8 @@ impl Player for RealPlayer {
         let mut paths = Vec::new();
         let mut sent = Vec::new();
         for (at, (track, _)) in tracks.iter().enumerate() {
-            if let Some(path) = self.paths.get(track) {
-                paths.push(path.clone());
+            if let Some(path) = self.path(*track) {
+                paths.push(path);
                 sent.push(at);
             }
         }
@@ -471,6 +524,10 @@ impl Player for RealPlayer {
         self.service.send(Request::Next);
     }
 
+    fn tell(&mut self, track: TrackId, said: Said) {
+        self.log_said(track, said);
+    }
+
     fn previous(&mut self) {
         self.service.send(Request::Previous);
     }
@@ -500,6 +557,9 @@ impl Player for RealPlayer {
 
     fn tick(&mut self, elapsed_ms: u32) {
         self.refresh();
+        if let Some(announcer) = &self.announcer {
+            announcer.say(told_of(&self.state));
+        }
         self.log_played();
         self.keep_place(elapsed_ms);
     }
@@ -605,6 +665,9 @@ pub struct Start {
     pub today: Today,
     /// Plays read from the log.
     pub heard: usize,
+    /// What the listener said about songs, oldest first: likes and hides
+    /// from any day, and what is not for a mix from today's mixes only.
+    pub said: Vec<(TrackId, Said)>,
     pub log: Option<PlayLog>,
     pub utc_offset_s: i32,
 }
@@ -617,6 +680,17 @@ pub fn data_folder(options: &Options) -> PathBuf {
         .unwrap_or_else(|| options.music.join(".dacos"))
 }
 
+/// Where the sign-in to Telegram is kept: in the player's own memory. With it
+/// anybody has the listener's account, so it must not travel with a card.
+#[cfg(target_os = "linux")]
+const SIGNED_IN: &str = "/usr/data/dacos/telegram";
+
+/// Where the index is kept.
+fn library_file(options: &Options) -> PathBuf {
+    let usual = || data_folder(options).join("library.tsv");
+    options.library.clone().unwrap_or_else(usual)
+}
+
 /// Reads and brings up to date everything kept in the data folder.
 ///
 /// Nothing here stops the music: a folder that cannot be written (a card
@@ -624,11 +698,7 @@ pub fn data_folder(options: &Options) -> PathBuf {
 /// on without it.
 pub fn start(options: &Options, now: u32, utc_offset_s: i32) -> Result<Start, String> {
     let data = data_folder(options);
-    let library = options
-        .library
-        .clone()
-        .unwrap_or_else(|| data.join("library.tsv"));
-    let (index, index_kept) = index_for(&options.music, Some(&library))?;
+    let (index, index_kept) = index_for(&options.music, Some(&library_file(options)))?;
     Ok(start_from(index, index_kept, &data, now, utc_offset_s))
 }
 
@@ -721,14 +791,36 @@ pub fn start_from(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    // A mix's slot is today's: a song kept out of it yesterday may well
+    // belong in the mix that has its number today.
+    let today_began =
+        dacos_daily::job::day_start(dacos_daily::local_day(now, utc_offset_s), utc_offset_s);
+    let said = events
+        .iter()
+        .filter_map(|event| {
+            let said = playlog::said(event)?;
+            let today = event.time >= today_began;
+            (today || !matches!(said.1, Said::NotForMix(_))).then_some(said)
+        })
+        .collect();
     Start {
         index,
         index_kept,
         today,
         heard: events.len(),
+        said,
         log,
         utc_offset_s,
     }
+}
+
+/// What the listener has said about songs, as the interface keeps it.
+pub fn taste_from(said: &[(TrackId, Said)], catalog: &dacos_ui_model::Catalog) -> Taste {
+    let mut taste = Taste::new();
+    for &(track, said) in said {
+        taste.apply(catalog, track, said);
+    }
+    taste
 }
 
 /// Puts the calling thread behind the music and the screen.
@@ -822,13 +914,21 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 index_kept,
                 today,
                 log,
+                said,
                 ..
             } = start(options, now, offset)?;
-            let shown = catalog(&index, Some(&today), now, offset);
+            let mut library = Library {
+                music: options.music.clone(),
+                file: library_file(options),
+                today,
+                ids: Ids::default(),
+                ahead: ahead.clone(),
+            };
+            let shown = arrivals::begin(&mut library, &index, now);
             // Set by the radio code while headphones are connected; read by
             // the playback thread, which then plays to them and not the DAC.
-            let to_bluetooth = Arc::new(AtomicBool::new(false));
-            let wanted = to_bluetooth.clone();
+            let to_bluetooth = Arc::new(dacos_audio::Switch::default());
+            let switch = to_bluetooth.clone();
             let last_file = data_folder(options).join("last");
             let last = Last::read(&last_file);
             let volume = options
@@ -842,7 +942,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                     Ok(Box::new(dacos_audio::Routed::new(
                         Box::new(dac),
                         Box::new(bluetooth),
-                        wanted.clone(),
+                        switch.clone(),
                     )) as Box<dyn Output>)
                 },
                 Volume::new(volume, options.ceiling),
@@ -860,13 +960,23 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 };
                 player = player.remembering_place(last_file, last, length_ms);
             }
+            // Without it they take every tap for "play".
+            let radio = dacos_bt::Config::default();
+            match Announcer::start(&radio.socket, &radio.adapter, Duration::from_secs(5)) {
+                Ok(announcer) => player = player.announced_by(announcer),
+                Err(why) => println!("bluetooth: headphones are not told what plays: {why}"),
+            }
             let covers = Sources::new(&shown, &index, &options.music);
+            let taste = taste_from(&said, &shown);
+            drop(index);
+            let paths = player.paths();
             let mut app = App::new(shown, Box::new(player))
+                .with_taste(taste)
                 .with_brightness(brightness)
                 // Without the commit, which is for the log.
                 .with_version(env!("DACOS_VERSION").split(' ').next().unwrap_or(""))
                 .with_clock(Box::new(time))
-                .with_battery(Box::new(Supplies::new("/sys/class/power_supply".into())));
+                .with_battery(Box::new(supplies()));
             if options.alone {
                 app = app.with_stock();
             }
@@ -880,6 +990,11 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             app = app.with_song_staying(
                 stays.exists(),
                 Box::new(move |on| keep_song_staying(&stays, on)),
+            );
+            let light = data_folder(options).join("song-light");
+            app = app.with_song_light(
+                song_light(&light),
+                Box::new(move |level| keep_song_light(&light, level)),
             );
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.
@@ -949,13 +1064,46 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                     }
                 }));
             }
-            let mut ui = Ui::new(app).map_err(|e| format!("the interface did not start: {e:?}"))?;
-            ui.set_covers(Box::new(CardCovers::start(
+            let covers = CardCovers::start(
                 covers,
-                ui.cover_sides(),
+                crate::covers::SIDES,
                 Some(data_folder(options).join("covers")),
                 behind_the_music,
-            )));
+            );
+            if index_kept {
+                let (send, fetched) = std::sync::mpsc::channel();
+                match dacos_fetch::Api::built_in() {
+                    Some(api) => {
+                        let queue = dacos_fetch::Config::new(
+                            options.music.clone(),
+                            library.file.clone(),
+                            now_s,
+                            behind_the_music,
+                        );
+                        let setup = dacos_fetch::Setup {
+                            queue,
+                            session: SIGNED_IN.into(),
+                            api,
+                        };
+                        let music = dacos_fetch::Music::start(setup, move |song| {
+                            // Without the library it is found at the next start.
+                            let _ = send.send(song);
+                        });
+                        app = app.with_add_music(Box::new(music));
+                    }
+                    None => println!("telegram not in this build"),
+                }
+                app = app.with_arrivals(Box::new(NewSongs::start(
+                    library,
+                    arrivals::LETTER_BOX.into(),
+                    fetched,
+                    paths,
+                    covers.sources(),
+                    behind_the_music,
+                )));
+            }
+            let mut ui = Ui::new(app).map_err(|e| format!("the interface did not start: {e:?}"))?;
+            ui.set_covers(Box::new(covers));
             Ok::<Ui, String>(ui)
         })();
         if ui.is_ok() {
@@ -1029,18 +1177,54 @@ fn keep_song_staying(file: &Path, on: bool) {
     }
 }
 
+/// How bright that song is, as kept in `file`: the least unless it was
+/// chosen, since the light costs battery.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn song_light(file: &Path) -> u8 {
+    let kept = std::fs::read_to_string(file).unwrap_or_default();
+    let kept = kept.trim().parse().ok();
+    kept.filter(|&level| level <= 100).unwrap_or(0)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_song_light(file: &Path, level: u8) {
+    println!("  the song's light: {level}");
+    if let Err(why) = std::fs::write(file, level.to_string()) {
+        println!("  the song's light is not kept: {why}");
+    }
+}
+
 /// The power supplies as Linux lists them: a folder each.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct Supplies {
     folder: PathBuf,
     /// What was last written to the log.
     said: String,
+    /// Rung when the kernel says that one of them has changed.
+    bell: Arc<AtomicBool>,
+    /// Also without that, they are looked at this often: the kernel's word
+    /// for the cable has not been seen to come on this player yet.
+    every: Duration,
+    looked: Instant,
+    /// What the cable and the charging were then.
+    state: String,
+    /// How the last change was found, for the log.
+    how: &'static str,
 }
 
 impl Supplies {
-    fn new(folder: PathBuf) -> Supplies {
-        let said = String::new();
-        Supplies { folder, said }
+    fn new(folder: PathBuf, bell: Arc<AtomicBool>) -> Supplies {
+        let mut supplies = Supplies {
+            folder,
+            said: String::new(),
+            bell,
+            every: Duration::from_secs(1),
+            looked: Instant::now(),
+            state: String::new(),
+            how: "at the start",
+        };
+        supplies.state = supplies.look();
+        supplies
     }
 
     /// Logs when the charging begins or ends, or the cable goes in or out.
@@ -1048,10 +1232,38 @@ impl Supplies {
         let cable = if cable { "in" } else { "out" };
         let now = format!("cable {cable}, {status}");
         if now != self.said {
-            println!("  battery {percent}%: {now}");
+            println!("  battery {percent}%: {now} ({})", self.how);
             self.said = now;
         }
+        self.how = "read in its turn";
     }
+
+    /// Only what changes with the cable, to be compared with the last time.
+    fn look(&self) -> String {
+        let mut supplies: Vec<PathBuf> = std::fs::read_dir(&self.folder)
+            .map(|all| all.flatten().map(|supply| supply.path()).collect())
+            .unwrap_or_default();
+        supplies.sort();
+        let mut state = String::new();
+        for file in supplies
+            .iter()
+            .flat_map(|supply| [supply.join("online"), supply.join("status")])
+        {
+            state += &std::fs::read_to_string(file).unwrap_or_default();
+            state.push(';');
+        }
+        state
+    }
+}
+
+/// The player's own, which say when they change.
+#[cfg(target_os = "linux")]
+fn supplies() -> Supplies {
+    let bell = Arc::new(AtomicBool::new(false));
+    if let Err(why) = crate::uevent::ring_for("power_supply", bell.clone()) {
+        println!("  the kernel's messages cannot be heard: {why}");
+    }
+    Supplies::new("/sys/class/power_supply".into(), bell)
 }
 
 /// The battery's charge, and whether a cable feeds it.
@@ -1066,6 +1278,24 @@ impl Supplies {
 /// lists two: `battery`, the fuel gauge, and `axp_battery`, the power chip's
 /// own, which always says 0. The highest reading is the real one.
 impl Gauge for Supplies {
+    fn changed(&mut self) -> bool {
+        if self.bell.swap(false, Ordering::SeqCst) {
+            self.how = "the kernel said so";
+            return true;
+        }
+        if self.looked.elapsed() < self.every {
+            return false;
+        }
+        self.looked = Instant::now();
+        let state = self.look();
+        if state == self.state {
+            return false;
+        }
+        self.state = state;
+        self.how = "seen by looking";
+        true
+    }
+
     fn read(&mut self) -> Option<Charge> {
         let mut percent = None;
         let mut plugged = false;
@@ -1098,6 +1328,16 @@ mod tests {
     use super::*;
     use dacos_audio::{Output, Samples};
     use std::time::Duration;
+
+    #[test]
+    fn headphones_hear_playing_paused_or_nothing() {
+        let mut state = PlayerState::default();
+        assert_eq!(told_of(&state), Playing::Stopped);
+        state.track = Some(7);
+        assert_eq!(told_of(&state), Playing::Paused);
+        state.playing = true;
+        assert_eq!(told_of(&state), Playing::Playing);
+    }
 
     /// Accepts sound at about the speed a card would, and makes none.
     struct Quiet;
@@ -1180,7 +1420,8 @@ mod tests {
         supply("ac", &[("type", "Mains\n"), ("online", "0\n")]);
         supply("usb", &[("type", "USB\n"), ("online", "0\n")]);
         supply("axp_battery", &[("type", "Battery\n"), ("capacity", "0\n")]);
-        let mut supplies = Supplies::new(folder.clone());
+        let bell = Arc::new(AtomicBool::new(false));
+        let mut supplies = Supplies::new(folder.clone(), bell.clone());
         supply("battery", &[("type", "Battery\n"), ("capacity", "92\n")]);
         let says = |percent, plugged| Some(Charge { percent, plugged });
         assert_eq!(supplies.read(), says(92, false));
@@ -1194,6 +1435,24 @@ mod tests {
             supply("battery", &[("status", fed)]);
             assert_eq!(supplies.read(), says(92, true), "{fed}");
         }
+
+        // Told of a change, it is to be read at once, and once.
+        supplies.every = Duration::from_secs(3_600);
+        assert!(!supplies.changed());
+        bell.store(true, Ordering::SeqCst);
+        assert!(supplies.changed());
+        assert!(!supplies.changed());
+        // Not told, it is seen at the next look.
+        supplies.every = Duration::ZERO;
+        supplies.changed();
+        assert!(!supplies.changed(), "all as it was");
+        supply("battery", &[("capacity", "91\n")]);
+        assert!(!supplies.changed(), "the charge is no such change");
+        supply("usb", &[("online", "0\n")]);
+        assert!(supplies.changed());
+        assert!(!supplies.changed());
+        supply("battery", &[("status", "Discharging\n")]);
+        assert!(supplies.changed());
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(supplies.read(), None);
     }
@@ -1224,6 +1483,23 @@ mod tests {
             keep_song_staying(&file, on);
             assert_eq!(file.exists(), on);
         }
+    }
+
+    #[test]
+    fn the_songs_light_is_kept_and_a_spoilt_one_is_the_least() {
+        let name = format!("dacos-song-light-{}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(song_light(&file), 0, "before any was chosen");
+        for level in [100, 1, 42] {
+            keep_song_light(&file, level);
+            assert_eq!(song_light(&file), level);
+        }
+        for spoilt in ["", "101", "-3", "bright"] {
+            std::fs::write(&file, spoilt).unwrap();
+            assert_eq!(song_light(&file), 0, "{spoilt:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

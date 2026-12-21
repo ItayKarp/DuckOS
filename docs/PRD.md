@@ -140,7 +140,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-LIB-1 | Index the microSD. Rescan incrementally. Track ids stay stable across rescans. | P0 |
 | FR-LIB-2 | Browse by artist, album, genre and folder. Prefix search that ignores diacritics. | P0 |
 | FR-LIB-3 | Read tags including MusicBrainz IDs and embedded or folder art; pre-scale art to RGB565. | P0 |
-| FR-LIB-4 | Favourites (♥). Hide a track or artist everywhere. | P0 |
+| FR-LIB-4 | Favourites (♥). Hide a track or artist: it never comes up by itself again, and stays in the library, greyed, to be chosen or shown again (the owner, 2026-12-20). | P0 |
 | FR-LIB-5 | Correct display of non-Latin tags (Hebrew, Cyrillic, CJK as present in the owner's library). | P1 |
 | FR-LIB-6 | USB mass-storage file transfer. | P0 |
 | FR-LIB-7 | Playlists (M3U8 import). | P2 |
@@ -166,7 +166,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-UI-10 | A macOS simulator running the same UI at 240×320. | P0 |
 | FR-UI-11 | A panel pulled down from the top edge of any screen, holding quick controls: Bluetooth and Wi-Fi (a tap switches, holding opens their pages in Settings), play and pause, Settings, brightness and volume. Frosted glass over the screen under it, following the finger down and up. Usable from the buttons once open. | P1 |
 | FR-UI-12 | A start-up film: the DACOS logo (the owner's six-petal flower) drawn petal by petal for as long as DACOS takes to start, then completed, held for a moment, and Home showing through it. Never shorter than one drawing of every petal (about three seconds). | P1 |
-| FR-UI-13 | Always-on song: when the screen goes off while a song plays, by itself or with Power, the cover, the title, the artist and the battery stay on it at the lowest light, over the cover's own colours running into each other. One picture a song and nothing else: no time, no progress, no play state. Power takes it smoothly into the screen it covered, with the light coming up to the brightness that is set. Off unless switched on in Settings → Display. | P1 |
+| FR-UI-13 | Always-on song: when the screen goes off while a song plays, by itself or with Power, the cover, the title, the artist and the battery stay on it at a low light, over the cover's own colours running into each other. One picture a song and nothing else: no time, no progress, no play state. Power takes it smoothly into the screen it covered, with the light coming up to the brightness that is set. A finger going up or down on the right edge, marked by a faint line that does not move, changes how bright the song is; that is a level of its own, which is remembered, and starts at the lowest. Off unless switched on in Settings → Display. | P1 |
 
 ### 5.5 Buttons
 
@@ -345,15 +345,15 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 | Battery life and suspend under a custom userspace | Could fall short of stock | Idle frame loop, large audio periods, measure against stock early |
 | Recommender budgets are arithmetic; single-user methods are unvalidated | Budgets or mix quality may miss | Spike S4; replay for regressions; interleaving for taste |
 | ListenBrainz access rules keep tightening; similarity data is sparse for obscure artists | Discovery quality or availability may drop | Token, proper User-Agent, 30-day caching, Last.fm as a second source |
-| Telegram's rules for apps, or an unaudited library for its protocol | The source is cut off, or the listener's account is at risk | Its rules kept, the sign-in in the player's own memory only, one song at a time, no messages sent; the queue and the other sources do not depend on it |
-| Licences, if the project is ever published | GPLv3 (Slint, bliss-rs), CC BY-NC-SA (Essentia models), aptX patents, redistribution of vendor kernel modules | Private use raises none of them; decide deliberately before sharing anything |
+| Telegram's rules for apps, or an unaudited library for its protocol | The source is cut off, or the listener's account is at risk | Its rules kept, but for its ads, which are only a mark until touched ([add-music-plan.md](add-music-plan.md) §7), the sign-in in the player's own memory only, one song at a time, no messages sent; the queue and the other sources do not depend on it |
+| Licences, if the project is ever published | GPLv3 (Slint, bliss-rs), CC BY-NC-SA (Essentia models), aptX patents, redistribution of vendor kernel modules | **Decided 2026-12-20: DACOS is GPLv3 or later**, which is what Slint on a device needs; bliss-rs and the Essentia models are not used; the release still needs the notices of the other libraries ([update-plan.md §11](update-plan.md#11-before-duckos-becomes-public)) |
 
 ---
 
 ## 10. Open questions
 
 1. **Q1, button mapping.** Is "Previous/Next move focus, Play selects, long-press Play goes back" comfortable in real use, or should the volume keys scroll in lists?
-2. **Q2, sharing.** Will DACOS ever be published? **Yes** (the owner, 2026-12-20); what that asks for is in [update-plan.md §11](update-plan.md#11-before-duckos-becomes-public). It decides whether GPLv3, the non-commercial model licence and vendor blobs matter.
+2. **Q2, sharing.** Will DACOS ever be published? **Yes** (the owner, 2026-12-20); what that asks for is in [update-plan.md §11](update-plan.md#11-before-duckos-becomes-public). It is public, under GPLv3 or later (the owner, 2026-12-20).
 3. **Q3, scripts.** Which non-Latin scripts appear in the library's tags (Hebrew, Cyrillic, CJK)? This decides how much the text path costs and may decide Slint vs LVGL.
 4. **Q4, history sources.** Which exports exist to bootstrap from: Spotify extended history, Last.fm, ListenBrainz, Music.app?
 5. **Q5, ListenBrainz.** Token-only, or opt into submitting listens for collaborative-filtering recommendations (listens become public)?

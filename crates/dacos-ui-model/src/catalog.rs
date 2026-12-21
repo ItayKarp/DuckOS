@@ -143,6 +143,18 @@ impl Catalog {
         }
     }
 
+    /// Has [`track`](Self::track) give the kept one of a song that is stored
+    /// twice for its copy as well: (copy, kept). It is listed once, but a
+    /// queue made while the other file was missing may hold the copy.
+    pub fn with_copies(mut self, copies: impl IntoIterator<Item = (TrackId, TrackId)>) -> Catalog {
+        for (copy, kept) in copies {
+            if let Some(&at) = self.track_at.get(&kept) {
+                self.track_at.entry(copy).or_insert(at);
+            }
+        }
+        self
+    }
+
     pub fn artists(&self) -> &[Artist] {
         &self.artists
     }

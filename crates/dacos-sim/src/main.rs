@@ -40,8 +40,8 @@ use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
 use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
 use dacos_ui_model::{
-    App, Button, Catalog, FakeBluetooth, FakeClock, FakePlayer, FakeUpdates, FakeWifi,
-    PressDetector,
+    AddMusic, App, Button, Catalog, FakeAddMusic, FakeBluetooth, FakeClock, FakePlayer,
+    FakeUpdates, FakeWifi, PressDetector,
 };
 use minifb::{Key, MouseButton, MouseMode, Scale, Window, WindowOptions};
 
@@ -78,6 +78,8 @@ struct Options {
     rebuild: bool,
     /// Go straight to the home screen, without the start-up film.
     no_boot: bool,
+    /// Sign in to the real Telegram, and put songs into this folder.
+    telegram: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -92,6 +94,7 @@ fn parse_args() -> Result<Options, String> {
         date: None,
         rebuild: false,
         no_boot: false,
+        telegram: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -137,6 +140,9 @@ fn parse_args() -> Result<Options, String> {
             }
             "--rebuild" => options.rebuild = true,
             "--no-boot" => options.no_boot = true,
+            "--telegram" => {
+                options.telegram = Some(args.next().ok_or("--telegram needs a folder")?.into());
+            }
             "-h" | "--help" => {
                 println!("usage: dacos-sim [--library <library.tsv> [--events <events.log>]...]");
                 println!("                 [--date YYYY-MM-DD] [--rebuild] [--scale true|1|2|4]");
@@ -168,7 +174,10 @@ fn parse_args() -> Result<Options, String> {
                     "  --scale 1|2|4   Enlarged 2x, 4x or 8x on a Retina display (default 2)."
                 );
                 println!("                  Easier to use; looks blockier than the real panel.");
-                println!("  --no-boot       Skip the logo being drawn at the start.\n");
+                println!("  --no-boot       Skip the logo being drawn at the start.");
+                println!("  --telegram DIR  Add Music with the real Telegram, into that folder");
+                println!("                  (run by os/with-telegram.sh). Songs that come are");
+                println!("                  put there and are not in the lists here.\n");
                 println!("  Up / Down       Previous / Next");
                 println!("  Enter or Space  Play (hold: back)");
                 println!("  = / -           Volume up / down");
@@ -187,6 +196,29 @@ fn parse_args() -> Result<Options, String> {
         return Err("--events, --state and --music need --library".to_string());
     }
     Ok(options)
+}
+
+/// The made-up source, or the real one with a folder in place of the card.
+fn add_music(options: &Options) -> Result<Box<dyn AddMusic>, String> {
+    let Some(folder) = &options.telegram else {
+        return Ok(Box::new(FakeAddMusic::new()));
+    };
+    let api = dacos_fetch::Api::built_in();
+    let api = api.ok_or("built without Telegram: run it by os/with-telegram.sh")?;
+    std::fs::create_dir_all(folder.join(".dacos"))
+        .map_err(|e| format!("{}: {e}", folder.display()))?;
+    let now = || {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        now.map_or(0, |d| d.as_secs() as u32)
+    };
+    let index = folder.join(".dacos/library.tsv");
+    let setup = dacos_fetch::Setup {
+        queue: dacos_fetch::Config::new(folder.clone(), index, now, || ()),
+        // Beside the folder, as on the player it is not on the card.
+        session: folder.with_extension("signed-in").join("telegram"),
+        api,
+    };
+    Ok(Box::new(dacos_fetch::Music::start(setup, |_| ())))
 }
 
 /// Seconds the local time zone is ahead of UTC at `unix_seconds`.
@@ -337,6 +369,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .with_song_staying(true, Box::new(|_| ()))
         .with_wifi(Box::new(FakeWifi::new()))
         .with_updates(Box::new(FakeUpdates::new()))
+        .with_add_music(add_music(&options)?)
         .with_bluetooth(Box::new(FakeBluetooth::new()));
     let mut ui = Ui::new(app)?;
     if let Some(covers) = covers {
@@ -469,11 +502,9 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         if dirty || warm_up > 0 {
             warm_up = warm_up.saturating_sub(1);
             let brightness = match ui.app() {
-                _ if ui.shows_song() => 0,
-                app if app.dimmed() => app.brightness() / 3,
-                app if let Some(risen) = ui.waking() => {
-                    (f32::from(app.brightness()) * risen).round() as u8
-                }
+                app if ui.shows_song() => app.song_light(),
+                app if app.dimmed() => app.dimmed_light(),
+                _ if let Some(light) = ui.waking_light() => light,
                 app => app.brightness(),
             };
             to_window(&mut pixels, ui.frame(), brightness);

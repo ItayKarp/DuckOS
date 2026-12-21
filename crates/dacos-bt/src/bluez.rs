@@ -24,12 +24,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use dacos_audio::{Goes, Switch};
 use dacos_ui_model::bluetooth::{Bluetooth, Device, Kind, Link, Power, State};
 
 use crate::SYSTEM_BUS;
@@ -47,6 +47,9 @@ const AUDIO_SINK: &str = "0000110b-0000-1000-8000-00805f9b34fb";
 const CALL: Duration = Duration::from_secs(5);
 /// How many times in a row BlueZ may fail to answer before it is given up.
 const MISSES: u32 = 3;
+/// A device whose sound was put right longer ago than this and has lost it
+/// again starts from the gentlest way once more.
+const MENDED: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -63,15 +66,26 @@ pub struct Config {
     pub scan: Duration,
     /// How long pairing and connecting may take before it has failed.
     pub attempt: Duration,
+    /// How long sound waits, on its way from one device to another, once
+    /// BlueZ has answered that the new one is connected or that it is not:
+    /// for the device to show as connected, and for the old one to go. After
+    /// a "not" as well, because the owner's speaker has been connected a
+    /// moment after BlueZ said that it could not be.
+    pub settle: Duration,
     /// How long BlueZ may take over one answer. After a few answers in a
     /// row that did not come, the switch says Bluetooth is not available,
     /// until BlueZ answers again.
     pub call: Duration,
-    /// Kept set while a device that plays sound is connected, for whoever
+    /// Kept at [`Goes::Other`] while a device that plays sound is connected,
+    /// and at [`Goes::Moving`] while one is let go for another, for whoever
     /// decides where the music goes ([`dacos_audio::Routed`]). While BlueZ
     /// is not answering it is left as it was: the headphones may well still
     /// be there, and if they are not, the sound finds that out by itself.
-    pub sound: Arc<AtomicBool>,
+    ///
+    /// It also says when a connected device takes no sound, which is then
+    /// put right here: AirPods have been seen connected with no way for
+    /// sound to them after a long pause.
+    pub sound: Arc<Switch>,
 }
 
 impl Default for Config {
@@ -83,6 +97,7 @@ impl Default for Config {
             poll_off: Duration::from_secs(5),
             scan: Duration::from_secs(30),
             attempt: Duration::from_secs(40),
+            settle: Duration::from_secs(5),
             call: CALL,
             sound: Arc::default(),
         }
@@ -435,6 +450,19 @@ impl Drop for BluezBluetooth {
 enum Stage {
     Pairing,
     Connecting,
+    /// It is connected, and only its sound is asked for.
+    Sound,
+    /// It is being disconnected, to be connected again.
+    LettingGo,
+}
+
+/// Sound on its way from one device to another.
+struct Moving {
+    /// The device it goes to.
+    to: String,
+    /// BlueZ has answered, and the rest is waited for until this
+    /// ([`Config::settle`]).
+    until: Option<Instant>,
 }
 
 struct Attempt {
@@ -474,6 +502,10 @@ struct Worker {
     scan_until: Option<Instant>,
     /// Devices being paired with or connected to, by path.
     attempts: HashMap<String, Attempt>,
+    moving: Option<Moving>,
+    /// The device whose sound was last put right, how many ways of doing
+    /// that have been tried, and when the last was.
+    mended: Option<(String, u32, Instant)>,
     /// Devices whose last attempt failed, by path.
     failed: HashSet<String>,
     /// Device paths in the order they were first seen, so the list does
@@ -567,6 +599,8 @@ impl Worker {
             powers: 0,
             scan_until: None,
             attempts: HashMap::new(),
+            moving: None,
+            mended: None,
             failed: HashSet::new(),
             order: Vec::new(),
             misses: 0,
@@ -631,7 +665,7 @@ impl Worker {
             self.rest();
             let _ = self.set_power(false);
         }
-        self.config.sound.store(false, Ordering::Relaxed);
+        self.config.sound.set(Goes::Main);
     }
 
     /// A line for the log, with the time since the radio code started.
@@ -653,6 +687,9 @@ impl Worker {
         }
         self.alive = false;
         self.attempts.clear();
+        if self.moving.take().is_some() {
+            self.config.sound.set(Goes::Main);
+        }
         self.failed.clear();
         self.turning = None;
         self.scan_until = None;
@@ -702,19 +739,27 @@ impl Worker {
                 };
                 // Searching and connecting at once often fails.
                 self.stop_scan();
-                // Sound goes to one place.
-                let others: Vec<String> = self
+                // Sound goes to one place: what is connected is let go, and
+                // so is what is being connected to.
+                let others: Vec<(String, bool)> = self
                     .snapshot
                     .devices
                     .iter()
-                    .filter(|d| d.connected && d.path != device.path)
-                    .map(|d| d.path.clone())
+                    .filter(|d| d.path != device.path)
+                    .filter(|d| d.connected || self.attempts.contains_key(&d.path))
+                    .map(|d| (d.path.clone(), d.connected))
                     .collect();
-                for other in others {
-                    self.attempts.remove(&other);
-                    let _ = self
-                        .bus
-                        .send(Message::call(BLUEZ, &other, DEVICE, "Disconnect"));
+                if self.moving.is_some() || others.iter().any(|(_, connected)| *connected) {
+                    // Said before the first one goes, so that the music
+                    // waits for the next and does not break off.
+                    self.moving = Some(Moving {
+                        to: device.path.clone(),
+                        until: None,
+                    });
+                    self.config.sound.set(Goes::Moving);
+                }
+                for (other, _) in others {
+                    self.let_go(&other);
                 }
                 self.failed.remove(&device.path);
                 let stage = if device.paired {
@@ -739,16 +784,7 @@ impl Worker {
                     return;
                 };
                 self.say(&format!("asked to disconnect {address}"));
-                if let Some(attempt) = self.attempts.remove(&path)
-                    && attempt.stage == Stage::Pairing
-                {
-                    let _ = self
-                        .bus
-                        .send(Message::call(BLUEZ, &path, DEVICE, "CancelPairing"));
-                }
-                let _ = self
-                    .bus
-                    .send(Message::call(BLUEZ, &path, DEVICE, "Disconnect"));
+                self.let_go(&path);
             }
             Request::Search => {
                 if self.snapshot.powered {
@@ -762,6 +798,7 @@ impl Worker {
                 };
                 self.say(&format!("asked to forget \"{}\" ({address})", device.name));
                 self.attempts.remove(&device.path);
+                self.moving.take_if(|moving| moving.to == device.path);
                 self.failed.remove(&device.path);
                 // BlueZ lets it go if it is connected, and drops the keys
                 // it was paired with.
@@ -788,19 +825,124 @@ impl Worker {
         self.snapshot.devices.iter().find(|d| d.address == address)
     }
 
+    /// Disconnects a device, or ends the attempt to connect to it.
+    fn let_go(&mut self, path: &str) {
+        self.moving.take_if(|moving| moving.to == path);
+        if let Some(attempt) = self.attempts.remove(path)
+            && attempt.stage == Stage::Pairing
+        {
+            let _ = self
+                .bus
+                .send(Message::call(BLUEZ, path, DEVICE, "CancelPairing"));
+        }
+        let _ = self
+            .bus
+            .send(Message::call(BLUEZ, path, DEVICE, "Disconnect"));
+    }
+
+    /// Whether sound is still on its way from one device to another: until
+    /// the new one is connected and the old one gone, or nobody is
+    /// connecting to it any more.
+    fn still_moving(&mut self) -> bool {
+        let Some(moving) = &self.moving else {
+            return false;
+        };
+        let still = match moving.until {
+            _ if self.attempts.contains_key(&moving.to) => true,
+            None => false,
+            Some(until) => {
+                let connected = |there: bool| {
+                    let mut devices = self.snapshot.devices.iter();
+                    devices.any(|d| d.connected && (d.path == moving.to) == there)
+                };
+                Instant::now() < until && (!connected(true) || connected(false))
+            }
+        };
+        if !still {
+            self.moving = None;
+        }
+        still
+    }
+
+    /// A device is connected and takes no sound. First its sound alone is
+    /// asked for; if there is still none, it is disconnected and connected
+    /// again, which is what has helped when done by hand; and after that it
+    /// is let go, so that it does not say "connected" and stay silent.
+    fn mend(&mut self) {
+        if self.moving.is_some() || !self.attempts.is_empty() {
+            return;
+        }
+        let mut devices = self.snapshot.devices.iter();
+        let Some(path) = devices.find(|d| d.connected).map(|d| d.path.clone()) else {
+            return;
+        };
+        let tried = match &self.mended {
+            Some((who, tried, at)) if *who == path && at.elapsed() < MENDED => *tried,
+            _ => 0,
+        };
+        match tried {
+            0 => {
+                self.say(&format!("{path} takes no sound: asking for its sound"));
+                self.mend_by(&path, Stage::Sound);
+            }
+            1 => self.connect_afresh(&path),
+            _ => {
+                self.say(&format!("{path} still takes no sound: letting it go"));
+                self.mended = None;
+                self.let_go(&path);
+                self.failed.insert(path);
+            }
+        }
+    }
+
+    fn connect_afresh(&mut self, path: &str) {
+        let mut devices = self.snapshot.devices.iter();
+        if !devices.any(|d| d.path == path && d.connected) {
+            // It has gone away meanwhile: put back in its case, most
+            // likely, and not to be called back from there.
+            self.moving = None;
+            return;
+        }
+        self.say(&format!("{path} takes no sound: connecting it afresh"));
+        self.mend_by(path, Stage::LettingGo);
+    }
+
+    fn mend_by(&mut self, path: &str, stage: Stage) {
+        self.stop_scan();
+        let tried = if stage == Stage::Sound { 1 } else { 2 };
+        self.mended = Some((path.to_owned(), tried, Instant::now()));
+        // The music waits while this is under way.
+        self.moving = Some(Moving {
+            to: path.to_owned(),
+            until: None,
+        });
+        self.begin(path, stage);
+    }
+
     /// Sends the call that starts a stage; its answer comes when BlueZ is
     /// done, which for a device that is not there is some seconds later.
     fn begin(&mut self, path: &str, stage: Stage) {
         let member = match stage {
             Stage::Pairing => "Pair",
             Stage::Connecting => "Connect",
+            Stage::Sound => "ConnectProfile",
+            Stage::LettingGo => "Disconnect",
         };
-        match self.bus.send(Message::call(BLUEZ, path, DEVICE, member)) {
+        let mut call = Message::call(BLUEZ, path, DEVICE, member);
+        let mut within = self.config.attempt;
+        if stage == Stage::Sound {
+            call = call.arg(Value::Str(AUDIO_SINK.into()));
+        }
+        if matches!(stage, Stage::Sound | Stage::LettingGo) {
+            // Nobody is to be found first: it is connected.
+            within /= 4;
+        }
+        match self.bus.send(call) {
             Ok(serial) => {
                 let attempt = Attempt {
                     stage,
                     serial,
-                    deadline: Instant::now() + self.config.attempt,
+                    deadline: Instant::now() + within,
                 };
                 self.attempts.insert(path.to_owned(), attempt);
             }
@@ -813,6 +955,7 @@ impl Worker {
     /// Nothing under way any more, before the radio goes off.
     fn rest(&mut self) {
         self.attempts.clear();
+        self.moving = None;
         self.failed.clear();
         self.stop_scan();
     }
@@ -943,8 +1086,16 @@ impl Worker {
             .map(|(path, _)| path.clone())
             .collect();
         for path in late {
-            self.attempts.remove(&path);
-            self.failed.insert(path);
+            match self.attempts.remove(&path).map(|a| a.stage) {
+                Some(Stage::Sound) => self.connect_afresh(&path),
+                Some(Stage::LettingGo) => self.begin(&path, Stage::Connecting),
+                _ => {
+                    self.failed.insert(path);
+                }
+            }
+        }
+        if self.config.sound.take_asked() && self.snapshot.powered {
+            self.mend();
         }
         if let Some(turning) = self.turning {
             if self.snapshot.powered == turning.on {
@@ -978,7 +1129,7 @@ impl Worker {
         self.publish();
     }
 
-    /// An answer to `Pair` or `Connect`.
+    /// An answer to the call that started a stage.
     fn answered(&mut self, message: Message) {
         let path = self
             .attempts
@@ -987,6 +1138,37 @@ impl Worker {
             .map(|(path, _)| path.clone());
         let Some(path) = path else { return };
         let stage = self.attempts.remove(&path).map(|a| a.stage);
+        // Unless another attempt follows below.
+        if let Some(moving) = self.moving.as_mut().filter(|m| m.to == path) {
+            moving.until = Some(Instant::now() + self.config.settle);
+        }
+        match stage {
+            Some(Stage::Sound) => {
+                // Being at it already is as good; if nothing comes of that,
+                // the sound asks again.
+                let error = message.error.as_deref().unwrap_or("");
+                if message.kind != ERROR
+                    || [".InProgress", ".AlreadyConnected"]
+                        .iter()
+                        .any(|fine| error.ends_with(fine))
+                {
+                    self.say(&format!("BlueZ has asked {path} for its sound {error}"));
+                } else {
+                    self.say(&format!(
+                        "no sound from {path}: {} ({error})",
+                        message.text()
+                    ));
+                    self.connect_afresh(&path);
+                }
+                return;
+            }
+            // Gone, or gone before it was asked to be.
+            Some(Stage::LettingGo) => {
+                self.begin(&path, Stage::Connecting);
+                return;
+            }
+            _ => {}
+        }
         let already = message
             .error
             .as_deref()
@@ -1083,9 +1265,13 @@ impl Worker {
         } else {
             Vec::new()
         };
-        if self.alive {
+        if self.still_moving() {
+            self.config.sound.set(Goes::Moving);
+        } else if self.alive {
             let connected = devices.iter().any(|d| d.link == Link::Connected);
-            self.config.sound.store(connected, Ordering::Relaxed);
+            self.config
+                .sound
+                .set(if connected { Goes::Other } else { Goes::Main });
         }
         let state = State {
             power,

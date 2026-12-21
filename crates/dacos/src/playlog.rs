@@ -1,17 +1,19 @@
-//! The listening log: every play, written as it ends.
+//! The listening log: every play, written as it ends, and what the listener
+//! said about songs.
 //!
 //! The audio thread says how each track's playing ended ([`Played`]); this
 //! turns that into the 16-byte record of `dacos-events` and appends it to
 //! the log the recommender reads (docs/recommendation-engine.md §2.2). It is
 //! the one dataset that cannot be made again, so it is written at once and
-//! pushed to the card at every track boundary.
+//! pushed to the card at every track boundary. A like or a hide
+//! ([`Said`]) goes in the same log, as it is said.
 
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use dacos_audio::{End, Played};
 use dacos_events::{Context, Daypart, Event, EventLog, Kind, Reader, Route};
-use dacos_ui_model::PlayedFrom;
+use dacos_ui_model::{PlayedFrom, Said};
 
 /// Plays from before this, on a clock that was never set, are logged all the
 /// same, marked, and the recommender does not date them.
@@ -76,6 +78,50 @@ pub fn event_for(played: &Played, about: &About) -> Event {
     }
 }
 
+/// The record for something said about `track` at `time`. An artist is
+/// named by the song it was hidden from.
+pub fn feedback_for(track: u32, said: Said, time: u32, utc_offset_s: i32) -> Event {
+    let kind = match said {
+        Said::Like => Kind::Like,
+        Said::Unlike => Kind::Unlike,
+        Said::HideSong => Kind::HideTrack,
+        Said::ShowSong => Kind::UnhideTrack,
+        Said::HideArtist => Kind::HideArtist,
+        Said::ShowArtist => Kind::UnhideArtist,
+        Said::NotForMix(_) => Kind::NotForMix,
+    };
+    let (context, context_id) = match said {
+        Said::NotForMix(slot) => (Context::Mix, slot),
+        _ => (Context::None, 0),
+    };
+    let (daypart, weekend) = local_parts(time, utc_offset_s);
+    Event {
+        context,
+        context_id,
+        daypart,
+        weekend,
+        clock_untrusted: time < CLOCK_FLOOR,
+        user_started: true,
+        ..Event::feedback(track, time, kind)
+    }
+}
+
+/// What a record says about a song, if it is something said rather than a
+/// play: the other way round from [`feedback_for`].
+pub fn said(event: &Event) -> Option<(u32, Said)> {
+    let said = match event.kind {
+        Kind::Like => Said::Like,
+        Kind::Unlike => Said::Unlike,
+        Kind::HideTrack => Said::HideSong,
+        Kind::UnhideTrack => Said::ShowSong,
+        Kind::HideArtist => Said::HideArtist,
+        Kind::UnhideArtist => Said::ShowArtist,
+        Kind::NotForMix => Said::NotForMix(event.context_id),
+        _ => return None,
+    };
+    Some((event.subject, said))
+}
+
 /// The part of the day and whether it is the weekend (Saturday or Sunday,
 /// as the history importer has it), in local time.
 fn local_parts(time: u32, utc_offset_s: i32) -> (Daypart, bool) {
@@ -88,6 +134,18 @@ fn local_parts(time: u32, utc_offset_s: i32) -> (Daypart, bool) {
 
 /// One line about a record, for the run's printout.
 pub fn describe(event: &Event) -> String {
+    if let Some((track, said)) = said(event) {
+        let what = match said {
+            Said::Like => "liked".to_string(),
+            Said::Unlike => "no longer liked".to_string(),
+            Said::HideSong => "hidden".to_string(),
+            Said::ShowSong => "shown again".to_string(),
+            Said::HideArtist => "its artist hidden".to_string(),
+            Said::ShowArtist => "its artist shown again".to_string(),
+            Said::NotForMix(slot) => format!("not for mix {slot}"),
+        };
+        return format!("track {track} {what}");
+    }
     let how = match event.kind {
         Kind::Finished => "finished",
         Kind::Skipped => "skipped",
@@ -164,6 +222,33 @@ impl PlayLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_said_about_a_song_is_read_back_as_it_was_said() {
+        let all = [
+            Said::Like,
+            Said::Unlike,
+            Said::HideSong,
+            Said::ShowSong,
+            Said::HideArtist,
+            Said::ShowArtist,
+            Said::NotForMix(3),
+        ];
+        for said_now in all {
+            let event = feedback_for(42, said_now, CLOCK_FLOOR + 100, 7_200);
+            assert_eq!(said(&event), Some((42, said_now)));
+            assert!(!event.kind.is_play());
+            assert!(!event.clock_untrusted);
+            // Through the bytes on the card and back.
+            let bytes = event.encode();
+            assert_eq!(said(&Event::decode(&bytes)), Some((42, said_now)));
+        }
+        let mine = feedback_for(42, Said::NotForMix(3), CLOCK_FLOOR + 100, 0);
+        assert_eq!((mine.context, mine.context_id), (Context::Mix, 3));
+        assert!(said(&Event::play(42, 1, 1, 1, Kind::Skipped)).is_none());
+        assert_eq!(describe(&mine), "track 42 not for mix 3");
+    }
+
     use std::time::Duration;
 
     // 2026-12-19 (a Saturday) 21:30:00 UTC.

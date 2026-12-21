@@ -1,6 +1,6 @@
 # Adding music over Wi-Fi, Telegram first
 
-**Planned 2026-12-21. Nothing is built.** The owner's wish: a page of integrations from which songs are downloaded straight to the memory card over Wi-Fi, instead of being copied by hand, with Telegram as the first. "it should just allow you to log in, and download songs from one of the chats", "its important tho to download the cover art too", "each person has its own sources which we shouldnt limit", and signing in with a QR code too.
+**Planned 2026-12-21. Of §9, step 1 ran on the player the same day and nothing in it ends the plan; step 2 is built, tested on the Mac and seen on the player.** The owner's wish: a page of integrations from which songs are downloaded straight to the memory card over Wi-Fi, instead of being copied by hand, with Telegram as the first. "it should just allow you to log in, and download songs from one of the chats", "its important tho to download the cover art too", "each person has its own sources which we shouldnt limit", and signing in with a QR code too.
 
 ## 1. What it is
 
@@ -78,7 +78,7 @@ One song at a time, for every source together, by one thread at low priority. Mu
 5. **Rename it into place,** after it has been brought onto the card. The power can go at any moment, and there is either a whole song or none.
 6. **Add it to the library** without a scan of the card and without a restart.
 
-**Step 6 is new work.** The library is read once, when DACOS starts, and everything is built from that. A new song has to come into the index, the lists and the covers while the listener is in them. Track ids stay as they are, but the numbers of albums change when the library does, so a page that is open has to find its album again. Today's mixes stay as they are until tomorrow. A song copied to the card in any other way will profit from this too.
+**Step 6 is built** (2026-12-21, on the Mac and seen on the player). A thread behind the music reads the song's tags, gives it its id, keeps the index and makes the lists anew; the interface swaps them in when nothing moves and no finger is down, and what is on screen stays where it is. Artists and albums keep their numbers while DACOS runs, so open pages, covers and the song that plays are not disturbed. A song whose id cannot be kept on the card is not added. Today's mixes stay as they are for as long as DACOS runs; started again the same day, it builds them anew, as it does whenever the library has changed. Until there are downloads, `dacos add <file>...` tells DACOS of a song that was copied to the card in another way.
 
 **The same song twice.** A song already fetched from the same message, or one with the same title and artist and a length within two seconds, is marked "On the player" before anything is downloaded. It can still be chosen. One that turns out to be the same to the byte is not kept twice. Replacing an MP3 by a better FLAC is not in the first version.
 
@@ -106,7 +106,7 @@ Read on 2026-12-21; to be read again before a release that has this.
 | Rule | What it means here |
 |---|---|
 | [An app needs its own ID](https://core.telegram.org/api/terms) (`api_id`, `api_hash`), and [one that was published is refused](https://core.telegram.org/method/auth.importBotAuthorization) | **The owner registers DACOS** at my.telegram.org. The ID is put in when the release is built, from GitHub's secrets, and is never in the repository. Without it a build has no Telegram row. It can still be dug out of the program, which nothing prevents; a new one would come with an update. |
-| [Sponsored messages](https://core.telegram.org/api/sponsored-messages) have to be shown by apps that give access to channels, and are asked for whenever a channel **or a chat with a bot** is opened. Apps that do not show them are cut off | They are shown: marked "Ad", above the songs of a bot and below those of a channel. A link cannot be opened on the player, so touching one shows it as a QR code. Whether a list of songs counts as opening the chat is not said there; taking it as yes is the safe reading. |
+| [Sponsored messages](https://core.telegram.org/api/sponsored-messages) have to be shown by apps that give access to channels, and are asked for whenever a channel **or a chat with a bot** is opened. Apps that do not show them are cut off | **A small "Ad" in the status bar of the chat, and nothing else until it is touched;** then the whole text, and its link as a code. The owner decided so on 2026-12-21. This is less than Telegram describes: below the posts of a channel, and in a bar above a chat with a bot, with title and text to be seen at once. Telegram is told of a view only when the text was on the screen. The [terms](https://core.telegram.org/api/terms) (3.3) name channels; the page on ads describes them for chats with bots too, without saying that an app with bots alone must have them. On a breach Telegram writes to the account the ID belongs to, and cuts the ID off if nothing changes in 10 days (4.1, 4.2). That would end Telegram for everybody whose DACOS has this ID. How it finds out is not said. Leaving channels out would do away with what the terms name. |
 | [Accounts that sign in with other apps are watched](https://core.telegram.org/api/obtaining_api_id) for abuse such as spam | DACOS sends no messages and joins nothing. It fetches one song at a time and waits as long as Telegram tells it to. |
 | Nothing is done in the listener's name without their knowing, and what is read is not hidden | The switch of §2 is off until it is turned on. DACOS shows no messages, so it marks none as read. |
 | The name and logo are Telegram's | The row says "Telegram"; no logo is drawn. The sign-in page says that DACOS uses Telegram's interface and is not made by Telegram. |
@@ -133,21 +133,76 @@ Read on 2026-12-21; to be read again before a release that has this.
 
 | | What | Where | Goes on when |
 |---|---|---|---|
-| 1 | A throwaway program: sign in by QR code, list the songs of the owner's bot chat, fetch one of 30 MB and one cover | Mac, then player beside a run | It works on the player, the music does not stutter, and memory and speed are written down here |
-| 2 | A song comes into the library while DACOS runs | Mac | Lists, covers and an open page are right afterwards |
-| 3 | The queue, the checks, the naming, `added.tsv` and the covers, with a made-up source | Mac | The tests of §10 pass |
-| 4 | The pages: Add Music, signing in, chats, songs | Mac; pictures for the owner | The owner likes the look |
-| 5 | Telegram behind them, with sponsored messages | Mac, then player | The owner fetches songs from their own bot |
-| 6 | "Download new songs" | Mac, then player | A song asked for on the phone turns up by itself |
+| 1 | **Done 2026-12-21.** A throwaway program: sign in by QR code, list the songs of the owner's bot chat, fetch one of 30 MB and one cover | Mac, then player beside a run | It works on the player, the music does not stutter, and memory and speed are written down here |
+| 2 | A song comes into the library while DACOS runs. **Built 2026-12-21** | Mac | Lists, covers and an open page are right afterwards |
+| 3 | The queue, the checks, the naming, `added.tsv` and the covers, with a made-up source. **Built 2026-12-21** | Mac | The tests of §10 pass |
+| 4 | The pages: Add Music, signing in, chats, songs. **Built 2026-12-21; the owner likes the look** | Mac; pictures for the owner | The owner likes the look |
+| 5 | Telegram behind them. **Built 2026-12-21; 80 songs fetched on the player with the owner's account, without stutters in the music beside them** | Mac, then player | The owner fetches songs from their own bot |
+| 6 | "Download new songs", called "Get New Songs". **Done on the player, 2026-12-21** | Mac, then player | A song asked for on the phone turns up by itself |
 
-Step 1 comes first because it alone could end the plan. It needs two things of the owner: the ID from my.telegram.org, and the scan of the QR code. Step 2 is of use even without the rest.
+Step 1 came first because it alone could end the plan. Step 2 is of use even without the rest. On the player it takes 45 to 160 ms a song with the owner's 201 songs and about 1 MB for a moment (2026-12-21), and a song that was added came up in Songs while the owner watched.
 
-**What step 1 has to answer**
+**What was settled while building step 6** (2026-12-21, on the Mac against a scripted Telegram)
 
-- Does the lower part of grammers run on this processor? It has no 64-bit atomics, and nobody is known to have tried.
-- How much memory does it take? With DACOS alone 27.6 MB or more were free over 38 minutes with Wi-Fi joined and music going to AirPods (2026-12-20).
-- How fast is it, and does fetching disturb Bluetooth? Both use the one radio.
-- Are chats with bots in the search over all chats? Does the two-step password come after a QR code? What is answered when there is no cover?
+- Chats are asked every three minutes. A connection that is always there would hear of a song at once, but it would have to be kept alive all day.
+- What is new goes by the number of the message. What the listener saw in the open chat when the switch was put on counts as known; without that, Telegram is asked what is there.
+- The number is kept only once the queue has the songs. The other way round a power cut would lose them.
+- Ended from the phone, the numbers are forgotten and the switches stay: the next to sign in may be somebody else, whose messages have other numbers. Signed out on the player, the switches go too.
+- A song that a bot puts into an older message later on is not noticed.
+
+**What was settled while building step 5** (2026-12-21, on the Mac against a scripted Telegram)
+
+- The chats come from three searches (people and bots, groups, channels) and not one: in one search over all chats the owner's bot alone, with 753 songs, would fill every page. Up to 40 of the newest chats that were not in them are looked at one by one, Saved Messages first.
+- A song goes by its chat, its message and its file. By chat and message alone, another account's song could pass for one that is on the player.
+- What Telegram says of a file is good for some hours, so it is asked for again when the song's turn comes.
+- The picture in the lists is the one of 40 pixels inside the message. Nothing is fetched for it.
+- The sign-in is in `/usr/data/dacos`. The data folder of DACOS is on the card and was never an option.
+- Signed out with no network, the keys are kept apart until Telegram has been told, and then deleted.
+- One word of Telegram's that the key is unknown does not sign out; the same on a second connection does.
+- Of Telegram's [rules for ads](https://core.telegram.org/api/sponsored-messages), three are not kept: the text is not there before the mark is touched, one cannot be reported, and who is behind it is not shown (§7).
+- The songs' files are not compared with Telegram's SHA-256: every message is checked by the protocol already.
+- Decrypting took half of the processor time of a download. The library is made for any computer; a copy of its encryption part in `vendor/grammers-crypto` decrypts by tables, in 79 ms for a megabyte and not 284. Its `DACOS.md` says why that is safe here.
+- One connection and two pieces on their way. A second connection was tried: Telegram closes one of the two, and the whole is slower.
+
+**What was settled while building step 4** (2026-12-21, on the Mac with a made-up source)
+
+- The sketch of §2 had headings. A row is 54 pixels high and the screen shows less than five, so they are left out.
+- In a chat the first two rows are "Select Songs" and "Options". Pinning and "Get New Songs" ("Download new songs" until now, too long for a row with a switch) are in Options, which holding a finger on a chat opens too.
+- While songs are marked, a button at the bottom downloads them, in the mini player's place, however far down the list is. The row at the top does the same for the six buttons.
+- A song that is on the player is not fetched at a tap; marked, it is.
+- The size comes before the artist, or it would be what is cut off.
+- After a code was scanned the chats come by themselves. If the account has a password, the keyboard for it comes instead. It can type only what is on a Wi-Fi keyboard: no Hebrew, and no other letters with marks.
+- The link in a code opens the account, so it is hidden from anything that is logged.
+- The message goes "3 Songs Added" once nothing is left to come, and leads to Songs.
+- These pages and the queue of step 3 met in step 5.
+
+**What was settled while building step 3** (2026-12-21)
+
+- After a restart it goes on one piece before the last whole one: the end of a file may have a length and not yet its bytes.
+- What is known of a song is written to `added.tsv` before the song gets its place, not after. A power cut between the two leaves a line for no song, which does no harm; the other way round it would leave a song with no name.
+- If the source does not answer for a cover twice running, the song comes without one.
+- After no room, a fault of the card, a song that is gone or protected, or a file that is not what was said, the song waits for the listener. After no answer, a request to wait or a sign-out it goes on by itself, and nothing else from that source is tried meanwhile.
+- With the card pulled out, nothing is written where it was: that is the player's own memory. The queue takes `.dacos` as the sign that the card is there, and never makes it.
+- `.dacos/incoming` is cleared of whatever belongs to no song in the queue.
+- Kinds of file: FLAC, MP3 and WAV, what DACOS plays. Others are refused before anything is fetched.
+- What the pages need of a source (signing in, chats, lists of songs) is left to step 4, with the pages that use it.
+- The tests of §10 pass, but for those that need the pages or Telegram: signing in, a wrong password, a code that runs out. That no name is in the log was checked by reading what is logged, not by a test.
+
+**What step 1 answered** (2026-12-21, on the player, beside DACOS, signed in as the owner by one scan)
+
+- **The lower part of grammers (0.12) runs on this processor.** Only its upper crates use 64-bit atomics. Connecting with a new key takes 2.5 s, 0.9 s of it the processor's.
+- **Memory:** 2.6 MB signed in, 4.5 MB at most while fetching; 24.9 MB were still free with music going to the AirPods.
+- **Speed:** a FLAC of 21 MB came in 23.4 s, or 17.8 s with two pieces on the way; one of 32 MB at priority 15 beside music in 44.6 and 36.6 s. Writing and `fsync` after every piece is 1.5 to 2.5 s of that. **It costs the processor:** 10 s for 21 MB, about half of it for as long as it lasts, most likely Telegram's encryption (AES in software, a block at a time) and its SHA-256. Worth making lighter in step 5.
+- **Music beside it:** 81 s of fetching while a song played to the AirPods. No fault in DACOS's log, whose own share of the processor stayed where it was (13 to 16%). The owner, asked whether it played without stutters: "Yes, no stutters".
+- **Chats with bots are in the search over all chats:** the owner's bot was found by it, with all of its 753 songs, and none of the 6 bots among the newest 100 chats was missed. The first 500 songs were looked at in 0.7 s, and the newest 30 of a chat listed in 0.1 s. So the list of chats can be made from that search.
+- **All of those 30 were sent as music, with title, artist and a small picture**, and were FLAC. No plain files in that chat.
+- **The song was whole:** its first 4 MB were compared with Telegram's SHA-256, and all of it was decoded. It was filed by its tags and taken into the library while music played, in 166 ms.
+- **The cover** of 1200 × 1200 was inside the file. For such a song Telegram's own cover is answered with `WEBFILE_NOT_AVAILABLE`; the small picture was 300 × 300. A song with no cover inside has not been tried.
+- **The account is at one data centre, the files at another, the covers at a third perhaps.** Each needs a key of its own once, 2.5 s, and is kept.
+- **Wi-Fi went away** two minutes after the last fetch: the router's network was lost, back for half a minute, lost again and not heard for some minutes, while the owner's Mac stayed on it. Most likely it was too far away: back on it, the player heard the router at only -91 dBm. The program noticed only after 60 s without an answer, so the real one has to look at the connection itself and try again (§8). Signed out from the player afterwards, and the key deleted.
+- Not tried: a two-step password, as the owner's account asked for none; a protected chat; a download that is cut off.
+
+For the building: the player's glibc (2.22) has no `getrandom`, which the library's random numbers want, so the call to the kernel is made by us. The library asks for new salts first on every connection, and takes no request until that is answered. The test program is kept in `data/telegram-spike`, outside the repository.
 
 ## 10. Tests
 
@@ -176,9 +231,10 @@ In this order, each through the same queue. None is planned in detail, and none 
 
 ## 12. For the owner to decide
 
-- [ ] Register DACOS at my.telegram.org. Each phone number can have [one ID](https://core.telegram.org/api/obtaining_api_id). Needed for step 1.
-- [ ] Sponsored messages are shown for bots and channels alike (§7). The other way is to leave channels out; chats with bots have the same rule.
-- [ ] Whether "Download new songs" may also run with the screen off and no cable. Planned as yes; what it costs in battery is to be measured.
+- [x] Register DACOS at my.telegram.org. Each phone number can have [one ID](https://core.telegram.org/api/obtaining_api_id). Done 2026-12-21: the owner had one from before, and it is used. It is kept on the owner's Mac, outside the repository, and `os/with-telegram.sh` builds with it; to be put into GitHub's secrets before a release that has this.
+- [x] Sponsored messages: a small mark in the status bar (the owner, 2026-12-21: "a small logo in the top bar and thats it"). What may come of it is in §7.
+- [ ] Whether channels are left out before a release, so that DACOS keeps to Telegram's terms. Bots, people and groups would stay.
+- [x] Whether "Download new songs" may also run with the screen off and no cable: yes, down to 15% (put to the owner as a suggestion, who said "Yes, build it", 2026-12-21). A look at one chat takes less than 10 ms of the processor (measured on the player, 2026-12-21); what it costs in battery without a cable is to be measured.
 
 ## Sources
 

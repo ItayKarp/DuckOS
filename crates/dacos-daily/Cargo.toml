@@ -3,6 +3,7 @@ name = "dacos-daily"
 description = "The DACOS daily job: library index and event log in, today's named mixes out, saved between runs; plus the catalogue the interface shows"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [dependencies]

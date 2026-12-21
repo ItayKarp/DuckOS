@@ -1,0 +1,441 @@
+//! Songs that come to the card while DACOS runs, taken into the library
+//! without a scan and without starting again (docs/add-music-plan.md, step 2).
+//!
+//! A thread behind the music does all of it: it reads the tags, gives the
+//! song its id, writes the index and makes the catalogue anew. The interface
+//! is handed the result and swaps it in between two frames.
+//!
+//! It is told of songs by the queue of downloads, and with `dacos add`, which
+//! leaves their names in a file in the player's memory.
+
+// Off the player only the tests use most of this.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use dacos_daily::{Ids, SharedSources, Sources, Today, catalog_with};
+use dacos_library::{LibIndex, take_in};
+use dacos_ui_model::catalog::TrackId;
+use dacos_ui_model::{Arrival, Arrivals, Catalog};
+
+/// Where `dacos add` leaves the names, one a line. Not on the card: it is
+/// looked for all the time.
+pub const LETTER_BOX: &str = "/tmp/dacos-new-songs";
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// Longer than it takes a DACOS that runs to find them, with a card that is
+/// busy.
+const PICKED_UP_WITHIN: Duration = Duration::from_secs(15);
+
+/// Where each track's file is, for the player to look up and the library to
+/// change.
+pub type Paths = Arc<Mutex<HashMap<TrackId, PathBuf>>>;
+
+/// The library as the thread keeps it. The index itself is read from the card
+/// each time: of a large one a second copy in memory would be missed.
+pub struct Library {
+    pub music: PathBuf,
+    /// Where the index is kept.
+    pub file: PathBuf,
+    pub today: Today,
+    pub ids: Ids,
+    /// Seconds local time is ahead of UTC.
+    pub ahead: Arc<AtomicI32>,
+}
+
+/// The library with new songs in it.
+struct News {
+    arrival: Arrival,
+    paths: HashMap<TrackId, PathBuf>,
+    sources: Sources,
+}
+
+impl Library {
+    /// Takes songs in and keeps the index. What cannot be taken in is said
+    /// and left out; nothing if that is all of them.
+    ///
+    /// An index that cannot be kept changes nothing: a new song's id would
+    /// be given to another one the next time, and its plays with it.
+    fn take_in(&mut self, songs: &[PathBuf], now: u32) -> Result<Option<News>, String> {
+        let started = Instant::now();
+        let mut index = LibIndex::read(&self.file)?;
+        let mut taken: Vec<TrackId> = Vec::new();
+        for song in songs {
+            match take_in(&self.music, &mut index, song) {
+                Ok(track) => taken.push(track),
+                Err(why) => println!("  a song was not added: {why}"),
+            }
+        }
+        if taken.is_empty() {
+            return Ok(None);
+        }
+        index.write(&self.file)?;
+        let offset = self.ahead.load(Ordering::Relaxed);
+        let catalog = catalog_with(&mut self.ids, &index, Some(&self.today), now, offset);
+        // By number: the names of what the listener fetches are not for the
+        // log.
+        println!(
+            "  added in {:.0} ms: song {taken:?}",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+        let on = |&track: &TrackId| catalog.track(track).map(|t| t.album);
+        let albums: HashSet<_> = taken.iter().filter_map(on).collect();
+        Ok(Some(News {
+            sources: Sources::new(&catalog, &index, &self.music),
+            paths: crate::run::paths_of(&index, &self.music),
+            arrival: Arrival {
+                catalog,
+                albums: albums.into_iter().collect(),
+            },
+        }))
+    }
+}
+
+/// What the interface asks for new music.
+pub struct NewSongs {
+    news: Receiver<News>,
+    paths: Paths,
+    covers: SharedSources,
+}
+
+impl NewSongs {
+    /// Starts the thread, which is told of songs by `fetched` and looks for
+    /// names in `letter_box`. `begin` is run first on it.
+    pub fn start(
+        mut library: Library,
+        letter_box: PathBuf,
+        fetched: Receiver<PathBuf>,
+        paths: Paths,
+        covers: SharedSources,
+        begin: impl FnOnce() + Send + 'static,
+    ) -> NewSongs {
+        // What was left there before has been found by the scan.
+        let _ = std::fs::remove_file(&letter_box);
+        let (send, news) = channel();
+        std::thread::spawn(move || {
+            begin();
+            loop {
+                let mut songs = Vec::new();
+                match fetched.recv_timeout(LOOK_EVERY) {
+                    Ok(song) => songs.push(song),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    // Nothing is downloaded by this DACOS.
+                    Err(RecvTimeoutError::Disconnected) => std::thread::sleep(LOOK_EVERY),
+                }
+                songs.extend(fetched.try_iter());
+                if let Ok(names) = std::fs::read_to_string(&letter_box) {
+                    // Gone, it says that they have been picked up.
+                    if let Err(why) = std::fs::remove_file(&letter_box) {
+                        println!("  new songs cannot be looked for any more: {why}");
+                        return;
+                    }
+                    songs.extend(names.lines().map(PathBuf::from));
+                }
+                if songs.is_empty() {
+                    continue;
+                }
+                match library.take_in(&songs, crate::run::now_s()) {
+                    Ok(Some(news)) => {
+                        if send.send(news).is_err() {
+                            // The interface has gone.
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(why) => println!("  no song was added: {why}"),
+                }
+            }
+        });
+        NewSongs {
+            news,
+            paths,
+            covers,
+        }
+    }
+}
+
+impl Arrivals for NewSongs {
+    fn take(&mut self) -> Option<Arrival> {
+        let news = self.news.try_recv().ok()?;
+        // First where the files are, and then what can be chosen.
+        *self.paths.lock().unwrap_or_else(PoisonError::into_inner) = news.paths;
+        self.covers.replace(news.sources);
+        Some(news.arrival)
+    }
+}
+
+/// `dacos add`: tells the DACOS that runs of songs that were copied into the
+/// music folder.
+pub fn add(songs: &[String], letter_box: &Path) -> Result<String, String> {
+    add_within(songs, letter_box, PICKED_UP_WITHIN)
+}
+
+fn add_within(songs: &[String], letter_box: &Path, within: Duration) -> Result<String, String> {
+    let mut names = String::new();
+    for song in songs {
+        let path = std::path::absolute(song).map_err(|e| format!("{song}: {e}"))?;
+        if !path.is_file() {
+            return Err(format!("{song}: there is no such file"));
+        }
+        match path.to_str() {
+            Some(name) if !name.contains('\n') => names += &format!("{name}\n"),
+            _ => return Err(format!("{song}: its name cannot be read")),
+        }
+    }
+    if letter_box.exists() {
+        return Err("DACOS has not picked up the songs before these: is it running?".to_string());
+    }
+    // Under another name first, so that half a list is never read.
+    let unfinished = letter_box.with_extension("tmp");
+    std::fs::write(&unfinished, names)
+        .and_then(|()| std::fs::rename(&unfinished, letter_box))
+        .map_err(|e| format!("{}: {e}", letter_box.display()))?;
+    let started = Instant::now();
+    while letter_box.exists() {
+        if started.elapsed() > within {
+            let _ = std::fs::remove_file(letter_box);
+            return Err("no DACOS picked them up. They will be there when it is started".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok("DACOS has picked them up; its log says what came of it".to_string())
+}
+
+/// The catalogue DACOS starts with, and the library to go on from it.
+pub fn begin(library: &mut Library, index: &LibIndex, now: u32) -> Catalog {
+    let offset = library.ahead.load(Ordering::Relaxed);
+    catalog_with(&mut library.ids, index, Some(&library.today), now, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dacos_daily::CardCovers;
+    use dacos_library::{ScanOptions, scan};
+    use dacos_ui_model::covers::Sides;
+
+    /// A second of silence at `path`, with no tags.
+    fn song(music: &Path, path: &str) -> PathBuf {
+        let mut file: Vec<u8> = Vec::new();
+        file.extend(b"RIFF");
+        file.extend((36 + 8_000u32).to_le_bytes());
+        file.extend(b"WAVEfmt ");
+        file.extend(16u32.to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.extend(8_000u32.to_le_bytes());
+        file.extend(8_000u32.to_le_bytes());
+        file.extend(1u16.to_le_bytes());
+        file.extend(8u16.to_le_bytes());
+        file.extend(b"data");
+        file.extend(8_000u32.to_le_bytes());
+        file.resize(file.len() + 8_000, 0x80);
+        let path = music.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, file).unwrap();
+        path
+    }
+
+    /// A music folder with one song, scanned.
+    fn card(name: &str) -> (PathBuf, LibIndex, Library) {
+        let name = format!("dacos-arrivals-{name}-{}", std::process::id());
+        let music = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&music);
+        song(&music, "Artists/First.wav");
+        let (index, _) = scan(&music, &LibIndex::default(), &ScanOptions::default()).unwrap();
+        let file = music.join(".dacos/library.tsv");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        index.write(&file).unwrap();
+        let library = Library {
+            music: music.clone(),
+            file,
+            today: Today::default(),
+            ids: Ids::default(),
+            ahead: Arc::default(),
+        };
+        (music, index, library)
+    }
+
+    fn titles(catalog: &Catalog) -> Vec<&str> {
+        catalog.tracks().iter().map(|t| t.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_song_that_was_added_can_be_chosen_and_found_and_is_kept() {
+        let (music, index, mut library) = card("added");
+        let file = library.file.clone();
+        let shown = begin(&mut library, &index, 0);
+        assert_eq!(titles(&shown), ["First"]);
+        let sides = Sides { thumb: 4, full: 8 };
+        let covers = CardCovers::start(Sources::new(&shown, &index, &music), sides, None, || ());
+        let paths = Paths::default();
+        let letter_box = music.join(".dacos/new-songs");
+        let mut news = NewSongs::start(
+            library,
+            letter_box.clone(),
+            channel().1,
+            paths.clone(),
+            covers.sources(),
+            || (),
+        );
+        assert!(news.take().is_none(), "nothing has come");
+
+        let second = song(&music, "Artists/Second.wav");
+        let broken = music.join("Artists/Broken.wav");
+        std::fs::write(&broken, "no music").unwrap();
+        let names = [&broken, &second].map(|p| p.to_str().unwrap().to_string());
+        add(&names, &letter_box).unwrap();
+        let started = Instant::now();
+        let arrival = loop {
+            if let Some(arrival) = news.take() {
+                break arrival;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "it never came");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(titles(&arrival.catalog), ["First", "Second"]);
+        let new = &arrival.catalog.tracks()[1];
+        assert_eq!(arrival.albums, [new.album]);
+        assert_eq!(paths.lock().unwrap()[&new.id], second);
+        // The next start finds it there, under the same id.
+        let kept = LibIndex::read(&file).unwrap();
+        assert_eq!(kept.track(new.id).unwrap().title, "Second");
+        let (again, report) = scan(&music, &kept, &ScanOptions::default()).unwrap();
+        assert_eq!((again, report.new), (kept, 0));
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
+    #[test]
+    fn a_song_that_is_fetched_comes_into_the_library_of_a_dacos_that_runs() {
+        use dacos_fetch::made_up::{MadeUp, Offered};
+        let (music, index, mut library) = card("fetched");
+        let file = library.file.clone();
+        let shown = begin(&mut library, &index, 0);
+        let sides = Sides { thumb: 4, full: 8 };
+        let covers = CardCovers::start(Sources::new(&shown, &index, &music), sides, None, || ());
+        let paths = Paths::default();
+        let letter_box = music.join(".dacos/new-songs");
+        let (songs, sources) = (paths.clone(), covers.sources());
+        let (send, fetched) = channel();
+        let mut news = NewSongs::start(library, letter_box, fetched, songs, sources, || ());
+
+        // A file with nothing in it but sound, as its source has it.
+        let bare = song(&music, "Artists/Bare.wav");
+        let bytes = std::fs::read(&bare).unwrap();
+        std::fs::remove_file(bare).unwrap();
+        let source = MadeUp::default();
+        let offered = Offered {
+            bytes: [bytes, vec![0; 7]].concat(),
+            covers: Vec::new(),
+        };
+        let chosen = source.offer("Night Bus", "Some Friend", "wav", offered);
+        let config = dacos_fetch::Config::new(music.clone(), file.clone(), || 0, || ());
+        let there = move |_: &dacos_fetch::Song, path: PathBuf| {
+            send.send(path).unwrap();
+        };
+        let queue = dacos_fetch::Fetcher::start(config, vec![Box::new(source)], there);
+        queue.add(vec![chosen]);
+        let started = Instant::now();
+        let arrival = loop {
+            if let Some(arrival) = news.take() {
+                break arrival;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "it never came");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        queue.end();
+        assert_eq!(titles(&arrival.catalog), ["First", "Night Bus"]);
+        let new = &arrival.catalog.tracks()[1];
+        let album = arrival.catalog.album(new.album).unwrap();
+        assert_eq!(album.title, "Night Bus");
+        assert!(paths.lock().unwrap()[&new.id].ends_with("Some Friend/Night Bus/Night Bus.wav"));
+        let kept = LibIndex::read(&file).unwrap();
+        let (again, report) = scan(&music, &kept, &ScanOptions::default()).unwrap();
+        assert_eq!((again, report.new), (kept, 0));
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
+    #[test]
+    fn a_song_whose_id_cannot_be_kept_is_not_added() {
+        let (music, _, mut library) = card("unkept");
+        let second = song(&music, "Artists/Second.wav");
+        // The index can be read and its new version not be written.
+        let kept = std::fs::read(&library.file).unwrap();
+        let mut unfinished = library.file.clone().into_os_string();
+        unfinished.push(".tmp");
+        std::fs::create_dir(&unfinished).unwrap();
+        assert!(library.take_in(std::slice::from_ref(&second), 0).is_err());
+        assert_eq!(std::fs::read(&library.file).unwrap(), kept);
+        std::fs::remove_dir(&unfinished).unwrap();
+        assert!(library.take_in(&[second], 0).unwrap().is_some());
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
+    #[test]
+    fn with_no_dacos_running_adding_says_so() {
+        let (music, ..) = card("alone");
+        let letter_box = music.join("new-songs");
+        let name = |path: &str| [music.join(path).to_str().unwrap().to_string()];
+        let within = Duration::from_millis(150);
+        let why = add_within(&name("Artists/First.wav"), &letter_box, within).unwrap_err();
+        assert!(why.contains("no DACOS"), "{why}");
+        assert!(!letter_box.exists(), "nothing is left for later");
+        assert!(add_within(&name("Artists/None.wav"), &letter_box, within).is_err());
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
+    /// What taking in a song costs with a real library, of which only the
+    /// index's copy is written:
+    /// `DACOS_MUSIC=<card> DACOS_INDEX=<library.tsv> <test program> --ignored --nocapture cost_of`
+    #[test]
+    #[ignore = "a timing run over real songs"]
+    fn cost_of_taking_in_a_song() {
+        let from = |name| PathBuf::from(std::env::var_os(name).expect(name));
+        let (music, index) = (from("DACOS_MUSIC"), from("DACOS_INDEX"));
+        let file = std::env::temp_dir().join(format!("dacos-cost-{}.tsv", std::process::id()));
+        std::fs::copy(index, &file).unwrap();
+        let memory = |when: &str| {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let of = |name: &str| {
+                status
+                    .lines()
+                    .find(|l| l.starts_with(name))
+                    .map(str::to_string)
+            };
+            println!("{when}: {:?} {:?}", of("VmRSS"), of("VmHWM"));
+        };
+        let index = LibIndex::read(&file).unwrap();
+        let there = |t: &&dacos_library::LibTrack| !t.missing;
+        let songs: Vec<PathBuf> = index
+            .tracks
+            .iter()
+            .filter(there)
+            .step_by(40)
+            .map(|t| music.join(&t.path))
+            .collect();
+        println!("{} songs in the library", index.tracks.len());
+        let mut library = Library {
+            music,
+            file: file.clone(),
+            today: Today::default(),
+            ids: Ids::default(),
+            ahead: Arc::default(),
+        };
+        let shown = begin(&mut library, &index, 0);
+        drop(index);
+        memory("with one catalogue");
+        for song in songs {
+            let started = Instant::now();
+            let news = library.take_in(&[song], 0).unwrap().unwrap();
+            println!("{:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+            memory("with both");
+            drop(news);
+        }
+        drop(shown);
+        std::fs::remove_file(&file).unwrap();
+    }
+}
