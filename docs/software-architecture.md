@@ -303,7 +303,8 @@ Both radios are **off by default** and their daemons run only while the radio is
 **Wi-Fi (2.4 GHz, Wi-Fi 4)**
 - The stock closed `cywdhd` driver with the stock `wpa_supplicant`.
 - Uses, in order of payoff: (1) network time for the recommender's decay clock, (2) discovery pool refresh on the device, (3) optional ListenBrainz listen submission. See [Recommendations §5](recommendation-engine.md#5-discovery).
-- Only while charging and on a known network, unless the user starts it.
+- **Adding music** (planned 2026-12-21, [add-music-plan.md](add-music-plan.md)): songs downloaded to the card from sources the listener signs in to, Telegram first. One queue for all sources, one song at a time, behind the music. The library, read once at the start today, has to take in a song while DACOS runs.
+- Only while charging and on a known network, unless the user starts it. (A chat whose new songs are to be fetched by themselves counts as started by the user.)
 - **First-time setup as built (2026-12-19):** Welcome (the Wi-Fi page with a way past it; the radio is switched on without being asked), the time zone, and only without a network the date and time by hand. The pages are those of Settings. They lie over Home, with no way back out, and the pull-down panel stays shut. That it has been gone through is a file on the card, `.dacos/set-up`. The choice of a language comes in between when there is a second one.
 - First-time setup asks for a network for one thing, the clock, and can be gone through without one (the owner's wish, 2026-12-19); the time is then set by hand. Setup downloads nothing. The owner asked for only the chosen language and zone to be kept, unless the rest has no impact. For the zones it has next to none: the rules of all 418 are 12 KB in a program of 12 MB, read only when a zone is looked up. The texts of a language should be of that order too (an estimate: there is only English so far). What is large is fonts (1.1 MB now), and the Hebrew one is needed for song titles whatever the language is.
 - **`dacos-net` (2026-12-19)** talks to `wpa_supplicant` over its control socket (datagrams of text), from one thread, as the Bluetooth thread does: it asks how things stand twice a second and is told when a search ends or a password is refused. Joining is `ADD_NETWORK`, `SET_NETWORK`, `SELECT_NETWORK`; once there is an address, `SAVE_CONFIG`. What did not work is undone with `RECONFIGURE`, so a wrong password is never written down. The address comes from the stock `udhcpc`. One that is found there counts only with a default route beside it: switching the radio off takes the route and leaves the address. Wi-Fi is left on or off as it was found.
@@ -595,12 +596,14 @@ Artists/
   events.log                  what was played (the one file here that cannot be made again)
   today.tsv                   today's mixes: lists of song ids
   covers/                     small copies of the covers, made by DACOS
+  downloads, incoming/        planned: songs being downloaded, and those not complete yet
+  added.tsv                   planned: where added songs came from, and what their tags lack
 ```
 
 - **One song, one file.** A mix is a list of ids. An id leads through `library.tsv` to the one file, so a mix takes a few bytes, the same song can be in several, and a file that is renamed or moved keeps its id, its history and its place in the mixes. Nothing ever copies music into a folder for a mix or a playlist. Playlists, when they come (FR-LIB-7), are lists too.
 - **Folders follow the album artist,** not each song's artists, so an album with guests or by several artists stays in one piece.
 - **What is shown comes from the tags,** not from the names of files and folders. Music laid out in any other way works too; this is the layout to aim for. A picture in a folder that holds several albums is not used.
-- **Everything in `.dacos/` except `events.log` and the ids in `library.tsv` can be deleted** and is made again. Without `library.tsv` the songs get new ids, and the log no longer says what was played.
+- **Everything in `.dacos/` except `events.log` and the ids in `library.tsv` can be deleted** and is made again. (`added.tsv`, once there is one, cannot be made again either: songs whose own tags lack a name would lose it.) Without `library.tsv` the songs get new ids, and the log no longer says what was played.
 - Names leave out the characters exFAT does not allow (`" * / : < > ? \ |`), with `-` in their place.
 
 ---
@@ -626,6 +629,7 @@ DACOS/
 │   ├── dacos-sim/            # macOS simulator at 240×320
 │   ├── dacos-net/            # wpa_supplicant control, time sync, HTTP
 │   ├── dacos-bt/             # BlueZ / BlueALSA control over D-Bus
+│   ├── dacos-fetch/          # adding music: the queue, checks, naming, covers, and one module a source (planned)
 │   └── dacos-sync/           # Mac companion CLI: scan | library-from-history | import | replay | report | mixes (analyze, discover planned)
 ├── .cargo/config.toml        # names the linker for the player's target; nothing else
 ├── os/                       # build-mips.sh, toolchain/, upt/ (unpack and pack .upt firmware) and backup/ (dump every partition over ADB) exist; microSD hook and rootfs build (planned)
@@ -651,6 +655,7 @@ DACOS/
 | Atomics | `portable-atomic` | No 64-bit atomics on MIPS32 |
 | D-Bus | none: `dacos-bt`'s own client | BlueZ boundary only; `zbus` was planned and dropped for its size (§9) |
 | HTTP + TLS | `ureq` + `rustls` (`ring`) | Player-side use is late and unconfirmed on MIPS |
+| Telegram's protocol | `grammers-mtproto`, `-crypto`, `-tl-types` | Planned; unconfirmed on MIPS and not audited. The crates above them need `tokio`, so the client is our own ([add-music-plan.md §8](add-music-plan.md#8-how-it-is-built)) |
 | Time | `jiff` | |
 | Logging | `log` + a RAM ring buffer | |
 | **Companion only (macOS)** | `ort` (ONNX Runtime, Core ML provider), `rustfft`/`realfft`, `ebur128`, `ureq`, `rusqlite` | Runs Discogs-EffNet and the DSP features |
@@ -698,6 +703,7 @@ Dropped from v0.1: `gpui`, `tokio`, `tract-onnx` on the device, `bluer`, `ntpd-r
 - What is done on the keyboard is left out of the log of a run: where a finger went there is what it typed. (The first run with Wi-Fi did log it; the log was wiped the same evening.)
 - A Wi-Fi password goes from the keyboard to `wpa_supplicant`, which keeps it in its own file in the player's memory (`/data/wpa_supplicant.conf`, shared with the stock player), in plain text as it always does. It is not on the memory card and not in any log.
 - The ListenBrainz token lives on the Mac by default; if on-device refresh is enabled it is stored in `userdata` with tight permissions.
+- Planned: a sign-in to Telegram is kept in `userdata` too, never on the card, because it opens the listener's whole account. It is ended from the player or from the phone. Names of chats and songs stay out of the log of a run. DACOS's own ID there is put in when a release is built and is not in the repository.
 
 ---
 

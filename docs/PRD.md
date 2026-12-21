@@ -63,11 +63,11 @@ The research inverted the project's centre of gravity. On this device the kernel
 | G5 | Weekly discovery outside the library | About 30 album suggestions a week with reasons, for 16 weeks between syncs |
 | G6 | Fits the device | About 30 MB of RAM for DACOS; daily mix job < 15 s and < 3 MB |
 | G7 | Battery life no worse than stock | Within 10% of stock on the same unit and files (stock: 12.5 h on 3.5 mm) |
-| G8 | Private | No telemetry. Listening history stays on the card. Only seed artist IDs and style tags leave your machines, sent with a token you created. |
+| G8 | Private | No telemetry. Listening history stays on the card. Only seed artist IDs and style tags leave your machines, sent with a token you created. A source the listener signs in to (FR-LIB-8) sees what is fetched from it, as it does on a phone. |
 
 ### Non-goals
 
-- Streaming-service apps, video, web browsing, an app store, third-party apps.
+- Streaming-service apps, video, web browsing, an app store, third-party apps. (Downloading song files from places the listener already gets them is in: FR-LIB-8.)
 - MQA; DSD (until the hardware's native support is understood).
 - A commercial product. Several components are licensed for non-commercial use only (§9).
 - Designing hardware. The v0.1 board is archived.
@@ -100,6 +100,7 @@ There is one user: the owner. Three hats.
 | US-10 | touch user | swipe back, scroll with momentum, and see blurred art behind Now Playing | it feels like a modern Apple interface |
 | US-11 | developer | run the recommender against my imported Spotify and Last.fm history on the Mac | I can catch regressions before they reach the device |
 | US-12 | developer | reboot into the stock firmware at any time | experiments are never risky |
+| US-13 | listener | fetch songs from my own Telegram chats on the player itself | I need no computer to add music |
 
 ---
 
@@ -143,6 +144,11 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-LIB-5 | Correct display of non-Latin tags (Hebrew, Cyrillic, CJK as present in the owner's library). | P1 |
 | FR-LIB-6 | USB mass-storage file transfer. | P0 |
 | FR-LIB-7 | Playlists (M3U8 import). | P2 |
+| FR-LIB-8 | Add Music: a page of sources from which songs are downloaded to the microSD over Wi-Fi. Checked, filed by artist and album, and in the library without a restart. ([Plan](add-music-plan.md)) | P1 |
+| FR-LIB-9 | Telegram as the first source: sign in with a QR code or a phone number, and choose songs from any of the listener's own chats. | P1 |
+| FR-LIB-10 | A cover for every added song, if there is one to be had. | P1 |
+| FR-LIB-11 | New songs of a chosen chat downloaded by themselves; off at first. | P2 |
+| FR-LIB-12 | Further sources: a browser on the same Wi-Fi, a music server, podcasts, online storage. | P2 |
 
 ### 5.4 Interface
 
@@ -304,7 +310,7 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 | **2. Spikes on the stock system** | Toolchain, framebuffer, input, ALSA, decode and dot-product measurements over ADB. Nothing flashed. | The estimates in the design docs are replaced by measurements |
 | **3. DACOS from the microSD** | The hook (the one `rootfs` write). `audiod`, `shell`, library scan, event logging and v0 mixes running from the card with fallback to stock. | Daily use for music, with stock one reboot away |
 | **4. Audio intelligence** | Companion analyzer, sidecars, audio-based clustering, style names, kernel-density selection, sequencing. | int8 recall ≥ 0.85; mix skip rate < 25% over two weeks; slot names stable on > 80% of days |
-| **5. Own system and radios** | Squashfs with Rust PID 1 and stock modules as a `.upt`. Bluetooth. Wi-Fi time sync. Companion discovery with the pool; then Wi-Fi pool refresh. | The stock userland is no longer needed for daily use |
+| **5. Own system and radios** | Squashfs with Rust PID 1 and stock modules as a `.upt`. Bluetooth. Wi-Fi time sync. Companion discovery with the pool; then Wi-Fi pool refresh. Adding music over Wi-Fi, Telegram first. | The stock userland is no longer needed for daily use |
 | **6. Optional** | Rebuilt 4.4.94 kernel with zram. USB-DAC mode. A mainline-kernel track based on the HiBy R1 patches. Bandits and live skip-aware reordering. | Only if wanted |
 
 ### 8.1 First spikes
@@ -319,6 +325,7 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 | S6 | **Embeddings.** Discogs-EffNet through `ort` on 200 tracks; golden test against Essentia; quantisation recall test. | Mac | Cosine > 0.99 vs Essentia; recall@20 ≥ 0.85 |
 | S7 | **History.** Import the owner's exports; report the match rate; run the v0 replay. | Mac | Match rate ≥ 60%; replay beats baselines |
 | S8 | **Radios** (later). BlueZ + BlueALSA against the 4.4 kernel with the stock patch file; an authenticated ListenBrainz call from the device with memory recorded while Wi-Fi is up. | Device | A2DP SBC plays; HTTPS works within the memory budget |
+| S9 | **Telegram** (later). Sign in by QR code, list the songs of one chat, fetch one of 30 MB and a cover, beside a run with music. | Mac → device | It runs on the player, the music does not stutter, memory and speed recorded |
 
 ---
 
@@ -338,6 +345,7 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 | Battery life and suspend under a custom userspace | Could fall short of stock | Idle frame loop, large audio periods, measure against stock early |
 | Recommender budgets are arithmetic; single-user methods are unvalidated | Budgets or mix quality may miss | Spike S4; replay for regressions; interleaving for taste |
 | ListenBrainz access rules keep tightening; similarity data is sparse for obscure artists | Discovery quality or availability may drop | Token, proper User-Agent, 30-day caching, Last.fm as a second source |
+| Telegram's rules for apps, or an unaudited library for its protocol | The source is cut off, or the listener's account is at risk | Its rules kept, the sign-in in the player's own memory only, one song at a time, no messages sent; the queue and the other sources do not depend on it |
 | Licences, if the project is ever published | GPLv3 (Slint, bliss-rs), CC BY-NC-SA (Essentia models), aptX patents, redistribution of vendor kernel modules | Private use raises none of them; decide deliberately before sharing anything |
 
 ---
