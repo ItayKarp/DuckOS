@@ -29,6 +29,8 @@ pub struct About {
     /// measure.
     pub known_length_ms: u32,
     pub from: PlayedFrom,
+    /// It was put into the queue by hand, so it is not from there.
+    pub added: bool,
     /// The listener chose this track, as opposed to it coming up next.
     pub user_started: bool,
     pub utc_offset_s: i32,
@@ -57,6 +59,7 @@ pub fn event_for(played: &Played, about: &About) -> Event {
     let listened_s = (played.played_ms / 1000).min(u32::from(u16::MAX)) as u16;
     let duration_s = ((length_ms + 500) / 1000).min(u32::from(u16::MAX)) as u16;
     let (context, context_id) = match about.from {
+        _ if about.added => (Context::Queue, 0),
         // The whole library shuffled: what came up says nothing about what
         // goes with what (docs/recommendation-engine.md).
         PlayedFrom::Library if played.shuffled && !about.user_started => (Context::ShuffleAll, 0),
@@ -157,6 +160,7 @@ pub fn describe(event: &Event) -> String {
     let from = match event.context {
         Context::Mix => format!(", from mix {}", event.context_id),
         Context::Album => ", from an album".to_string(),
+        Context::Queue => ", added to the queue".to_string(),
         _ => String::new(),
     };
     format!(
@@ -272,6 +276,7 @@ mod tests {
             track: 77,
             known_length_ms: 200_000,
             from,
+            added: false,
             user_started,
             utc_offset_s: 0,
         }

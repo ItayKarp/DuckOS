@@ -31,15 +31,17 @@ use dacos_ui_model::bluetooth::Power;
 use dacos_ui_model::catalog::{AlbumId, Tint, TrackId};
 use dacos_ui_model::covers::{Covers, Sides};
 use dacos_ui_model::{
-    App, Button, Code, Command, Effect, Key, Layer, ListPage, Page, PlayMode, Press, Switch, Tone,
-    Wanted, input,
+    App, Button, Code, Command, Effect, Key, Layer, ListPage, Page, PlayMode, Press, Sideways,
+    Switch, Tone, Wanted, input,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
 
 pub use boot::Boot;
-pub use compositor::{dissolve, ease_out_cubic, glass_panel, pan, sheet, slide, wake};
+pub use compositor::{
+    dissolve, ease_out_cubic, glass_panel, nudge, pan, pan_foot, sheet, slide, wake,
+};
 
 slint::include_modules!();
 
@@ -59,12 +61,11 @@ pub const WAKE_MS: u64 = 450;
 /// How long the volume bar stays after the last press of a volume key.
 pub const VOLUME_BAR_MS: u64 = 1500;
 
-/// How long after a swipe on Now Playing a change of track still counts as
-/// that swipe's, and slides in. The simulator's player changes track at
-/// once; the real one is another thread, and says so a little later. A swipe
-/// that changes nothing (the last track of the queue, or a track started
-/// again) is forgotten after this, so that the next track coming by itself
-/// does not slide.
+/// How long after a swipe on Now Playing or the mini player a change of
+/// track still counts as that swipe's, and slides in. The simulator's player
+/// changes track at once; the real one is another thread, and says so a
+/// little later. A swipe that changes nothing after all is forgotten after
+/// this, so that the next track coming by itself does not slide.
 pub const SKIP_SLIDE_WAIT_MS: u64 = 1000;
 
 /// A downward swipe that begins this close to the top of the screen pulls
@@ -79,6 +80,25 @@ const ROW_HEIGHT_TEXT: f32 = 22.0;
 /// How long a message stays, and how far up it is pushed to go sooner.
 pub const BANNER_MS: u64 = 6_000;
 const BANNER_PUSH: f32 = 8.0;
+
+/// A finger that carries a song this close to an end of the list scrolls it,
+/// by so many pixels a millisecond at the most.
+const CARRY_EDGE: f32 = 36.0;
+const CARRY_SPEED: f32 = 0.35;
+
+/// A swipe to the right that begins this close to the left edge goes back,
+/// whatever is under it; further in, one that begins on a song takes the
+/// song. Of the owner's 180 swipes to the right in the logs up to
+/// 2026-12-21, 86% began within it.
+pub const BACK_EDGE: f32 = 36.0;
+/// How far a finger takes a song sideways before letting go of it does
+/// something: a good quarter of the screen. Sliding back calls it off.
+pub const SWEEP_DISTANCE: f32 = 72.0;
+/// No song is taken further than this.
+const SWEEP_MOST: f32 = 120.0;
+/// How long a song that was let go of takes to go back, to a third of the
+/// way that is left.
+const SWEEP_BACK_MS: f32 = 50.0;
 
 /// How many rows of a list the renderer holds at a time. A list of any
 /// length costs the same to draw; the window follows the scroll position.
@@ -100,6 +120,21 @@ enum Place {
     /// Its rows are drawn as buttons, all of them in their places, so that of
     /// what is asked of rows here only the focus means something.
     Panel,
+}
+
+/// A song that a finger takes sideways, or that is on its way back.
+#[derive(Debug, Clone, Copy)]
+struct Swept {
+    row: usize,
+    track: Option<TrackId>,
+    right: bool,
+    /// Where the finger came down.
+    from: f32,
+    /// How far the row is from its place.
+    shift: f32,
+    /// Letting go of it now does something.
+    armed: bool,
+    held: bool,
 }
 
 /// Calls one of the list screens' getters or setters, by place, or does
@@ -143,6 +178,10 @@ impl RowsView<'_> {
             (),
             height
         )
+    }
+    /// How much less high the rows are together than so many rows.
+    fn set_raised(&self, by: f32) {
+        at!(self, set_list_a_raised, set_list_b_raised, (), by)
     }
     fn set_row_count(&self, count: i32) {
         at!(self, set_list_a_row_count, set_list_b_row_count, (), count)
@@ -307,7 +346,7 @@ const DELETE_AFTER_MS: u64 = 450;
 const DELETE_EVERY_MS: u64 = 90;
 
 /// Things the Slint side asks for (taps on rows and controls).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
     Row(usize),
     Back,
@@ -317,13 +356,16 @@ enum Request {
     Toggle,
     Next,
     Previous,
-    /// The same two, asked for by a swipe on Now Playing: the screen slides
+    /// The same two, asked for by a swipe on Now Playing or on the mini
+    /// player: what it was on slides
     /// the way the finger went.
     SwipeNext,
     SwipePrevious,
     NextMode,
     /// The heart on Now Playing.
     Like,
+    /// The list at the top of Now Playing.
+    OpenQueue,
 }
 
 /// What a finger is resting on that does something of its own when held.
@@ -357,6 +399,15 @@ enum Motion {
     /// Now Playing goes off to the right and the previous track's follows
     /// it in from the left.
     PreviousTrack,
+    /// The same two on a list, where only the mini player goes.
+    NextOnBar,
+    PreviousOnBar,
+    /// A swipe to where there is no track: what it was on gives a little and
+    /// comes back.
+    Nudge {
+        left: bool,
+        on_bar: bool,
+    },
     /// The song on a dark screen gives way to the screen it covered, both
     /// going up by this many rows: the cover's way to its place there.
     Wake(usize),
@@ -369,13 +420,22 @@ impl Motion {
             _ => TRANSITION_MS,
         }
     }
+
+    /// Only the mini player moves; the list over it is as it is.
+    fn is_on_bar(self) -> bool {
+        matches!(
+            self,
+            Motion::NextOnBar | Motion::PreviousOnBar | Motion::Nudge { on_bar: true, .. }
+        )
+    }
 }
 
-/// A swipe on Now Playing has asked for another track, and the screen is to
-/// slide when the player says it has changed.
+/// A swipe has asked for another track, and Now Playing, or the mini player
+/// if that is where it was, is to slide when the player says it has changed.
 #[derive(Debug, Clone, Copy)]
 struct SkipSlide {
-    motion: Motion,
+    /// To the next track, not to the one before.
+    next: bool,
     /// On the interface's clock; see [`SKIP_SLIDE_WAIT_MS`].
     until_ms: u64,
 }
@@ -508,6 +568,10 @@ pub struct Ui {
     seek_times: Option<(u32, u32)>,
     /// The finger on the keyboard.
     typing: Option<Typing>,
+    /// How high the finger is that moves a song of the queue.
+    carry: Option<f32>,
+    /// The song that a finger takes sideways.
+    swept: Option<Swept>,
     /// What a finger is resting on, and when that counts as holding it.
     pressing: Option<(Held, u64)>,
     /// What the keys on screen were made from: the layer, and whether Join
@@ -530,6 +594,9 @@ pub struct Ui {
     /// Which change of the Bluetooth state the status bar and the page on
     /// screen were last made from ([`App::live_version`]).
     shown_bluetooth: Option<u32>,
+    /// Which order of the queue its page was last scrolled for
+    /// ([`App::queue_version`]).
+    shown_queue: u64,
     /// Watches the finger for swipes.
     gesture: gesture::Recognizer,
     /// The touch in progress became a swipe that DACOS acted on, so the rest
@@ -580,6 +647,8 @@ struct Metrics {
     switch_w: f32,
     badge_w: f32,
     mark_w: f32,
+    handle_w: f32,
+    heading_h: f32,
     /// A code's card.
     code: usize,
     code_small: usize,
@@ -638,6 +707,7 @@ struct Metrics {
 const ROW_TITLE: fit::Style = fit::Style::new(17.0, 400);
 const ROW_TITLE_PLAYING: fit::Style = fit::Style::new(17.0, 600);
 const ROW_TEXT: fit::Style = fit::Style::new(15.0, 400);
+const ROW_HEADING: fit::Style = fit::Style::new(13.0, 600);
 const ROW_SUBTITLE: fit::Style = fit::Style::new(13.0, 400);
 const LARGE_TITLE: fit::Style = fit::Style {
     size: 28.0,
@@ -735,6 +805,7 @@ impl Ui {
         view.on_previous(push(&requests, Request::Previous));
         view.on_next_mode(push(&requests, Request::NextMode));
         view.on_like(push(&requests, Request::Like));
+        view.on_open_queue(push(&requests, Request::OpenQueue));
         {
             let requests = requests.clone();
             view.on_row_tapped(move |row| {
@@ -770,6 +841,8 @@ impl Ui {
             switch_w: theme.get_switch_w(),
             badge_w: theme.get_badge_w(),
             mark_w: theme.get_mark_w(),
+            handle_w: theme.get_handle_w(),
+            heading_h: theme.get_heading_h(),
             code: theme.get_code() as usize,
             code_small: theme.get_code_small() as usize,
             trail_gap: theme.get_trail_gap(),
@@ -867,6 +940,8 @@ impl Ui {
             slide: None,
             song_slide: None,
             typing: None,
+            carry: None,
+            swept: None,
             pressing: None,
             shown_keys: None,
             shown_code: None,
@@ -876,6 +951,7 @@ impl Ui {
             volume_until: None,
             shown_volume: None,
             shown_bluetooth: None,
+            shown_queue: 0,
             gesture: gesture::Recognizer::default(),
             swallow_touch: false,
             dark: None,
@@ -948,6 +1024,7 @@ impl Ui {
             || self.waking().is_some()
             || self.pull.as_ref().is_some_and(|pull| !pull.is_held())
             || self.bar_end.is_some()
+            || self.swept.is_some_and(|swept| !swept.held)
             || self.view.window().has_active_animations()
     }
 
@@ -973,6 +1050,8 @@ impl Ui {
         match (&self.transition, self.app.page()) {
             (Some(t), _) => match t.motion {
                 Motion::NextTrack | Motion::PreviousTrack => "sliding to a track",
+                Motion::NextOnBar | Motion::PreviousOnBar => "sliding the mini player",
+                Motion::Nudge { .. } => "nowhere to slide to",
                 Motion::Wake(_) => "waking from the song",
                 _ => "sliding to a screen",
             },
@@ -1126,7 +1205,7 @@ impl Ui {
     pub fn waking_light(&self) -> Option<u8> {
         let risen = self.waking()?;
         let from = f32::from(self.app.song_light());
-        let to = f32::from(self.app.brightness());
+        let to = f32::from(self.app.light());
         Some((from + (to - from) * risen).round() as u8)
     }
 
@@ -1159,15 +1238,21 @@ impl Ui {
     /// Taps and scrolling are the toolkit's business and every touch is
     /// passed on to it. Swipes are DACOS's own:
     ///
-    /// - **right**, on a list: back one level, as the back arrow does;
-    /// - **left** on Now Playing: the next track, as its next key does;
-    /// - **right** on Now Playing: the previous track, as its previous key
-    ///   does (so it starts the track again if it is more than a few seconds
-    ///   in);
+    /// - **right**, on a list: back one level, as the back arrow does, from
+    ///   the left edge or from a row that is not a song's;
+    /// - **right** on a song further in: into Up Next, once it is let go of
+    ///   far enough from its place; **left** on one of the queue: out of it;
+    /// - **left** on Now Playing: the next track;
+    /// - **right** on Now Playing: the previous track, however far in this
+    ///   one is (its key starts the track again first);
     ///
     ///   and when the track does change, the screen slides the way the
-    ///   finger went, the new track's following the old one's;
+    ///   finger went, the new track's following the old one's. Where there
+    ///   is no track that way it gives a little and comes back, and the
+    ///   music goes on;
     /// - **down** on Now Playing: back to the list it was opened from;
+    /// - **left** and **right** on the mini player, from one end of it to the
+    ///   other: the same two, and only the mini player slides;
     /// - **up** from the mini player: opens Now Playing.
     ///
     /// A swipe is acted on while the finger is still down, as soon as it has
@@ -1231,6 +1316,9 @@ impl Ui {
                 if still && self.on_seek_bar(x, y) && self.take_seek_bar(x) {
                     return;
                 }
+                if still && self.take_song(x, y) {
+                    return;
+                }
                 let held = match self.app.page() {
                     _ if !still => None,
                     Page::Controls(_) => self.button_at(x, y).map(Held::Button),
@@ -1239,6 +1327,13 @@ impl Ui {
                     _ => None,
                 };
                 self.pressing = held.map(|held| (held, self.clock_ms.get() + PRESS_MS));
+                if self.on_mini_player(y) {
+                    // It may be about to skip: the covers that would show are
+                    // asked for now, to be there when they slide in.
+                    for (album, _) in self.app.neighbours().into_iter().flatten() {
+                        self.shelf.get_mut().thumb(album);
+                    }
+                }
                 if let Some(key) = self.key_at(x, y).filter(|_| still) {
                     self.typing = Some(Typing {
                         key,
@@ -1270,6 +1365,27 @@ impl Ui {
                 if self.seek_with(x, y) {
                     return;
                 }
+                if self.sweep_to(x) {
+                    return;
+                }
+                if self.carry.is_some() {
+                    let began = self.gesture.start();
+                    if self.gesture.moved(x, y) == Some(gesture::Swipe::Left) {
+                        // By its handle, but not up or down: it is taken
+                        // sideways, as from anywhere else on the row.
+                        let still =
+                            began.is_some_and(|(_, y0)| self.row_at(y0) == self.app.carried());
+                        if still {
+                            self.drop_song();
+                            self.take_sideways(gesture::Swipe::Left, began);
+                            self.sweep_to(x);
+                            return;
+                        }
+                    }
+                    self.carry = Some(y);
+                    self.carry_song();
+                    return;
+                }
                 if self.swallow_touch
                     || self.type_to(x, y)
                     || self.slide_to(x, y)
@@ -1278,11 +1394,13 @@ impl Ui {
                     return;
                 }
                 let began = self.gesture.start();
-                let claimed = self
-                    .gesture
-                    .moved(x, y)
-                    .and_then(|swipe| self.swipe_request(swipe, began));
-                match claimed {
+                let swipe = self.gesture.moved(x, y);
+                if swipe.is_some_and(|swipe| self.take_sideways(swipe, began)) {
+                    self.take_touch();
+                    self.sweep_to(x);
+                    return;
+                }
+                match swipe.and_then(|swipe| self.swipe_request(swipe, began)) {
                     Some(request) => {
                         self.take_touch();
                         self.requests.borrow_mut().extend(request);
@@ -1308,6 +1426,14 @@ impl Ui {
                     grip.lifted(self.clock_ms.get());
                     self.choose_place(&grip);
                     let effect = self.app.end_choosing(true);
+                    self.apply(effect);
+                    return;
+                }
+                if self.let_sweep_go() {
+                    return;
+                }
+                if self.carry.take().is_some() {
+                    let effect = self.app.let_row_go(true);
                     self.apply(effect);
                     return;
                 }
@@ -1337,16 +1463,16 @@ impl Ui {
         }
         let requests: Vec<Request> = self.requests.borrow_mut().drain(..).collect();
         for request in requests {
-            // A swipe on Now Playing slides the screen once the track has
+            // A swipe that skips slides what it was on once the track has
             // changed, which `sync_player` sees. Anything else asked for in
             // the meantime calls that off.
             let slide = match request {
-                Request::SwipeNext => Some(Motion::NextTrack),
-                Request::SwipePrevious => Some(Motion::PreviousTrack),
+                Request::SwipeNext => Some(true),
+                Request::SwipePrevious => Some(false),
                 _ => None,
             };
-            self.skip_slide = slide.map(|motion| SkipSlide {
-                motion,
+            self.skip_slide = slide.map(|next| SkipSlide {
+                next,
                 until_ms: self.clock_ms.get() + SKIP_SLIDE_WAIT_MS,
             });
             let effect = match request {
@@ -1355,15 +1481,22 @@ impl Ui {
                 Request::OpenNowPlaying => self.app.open_now_playing(),
                 Request::OpenAd => self.app.open_ad(),
                 Request::Toggle => self.app.handle(Command::PlayPause),
-                Request::Next | Request::SwipeNext => self.app.handle(Command::NextTrack),
-                Request::Previous | Request::SwipePrevious => {
-                    self.app.handle(Command::PreviousTrack)
+                Request::Next => self.app.handle(Command::NextTrack),
+                Request::Previous => self.app.handle(Command::PreviousTrack),
+                Request::SwipeNext | Request::SwipePrevious => {
+                    let next = request == Request::SwipeNext;
+                    self.app.push_away(next).unwrap_or_else(|| {
+                        self.skip_slide = None;
+                        self.nudge(next);
+                        Effect::None
+                    })
                 }
                 Request::NextMode => {
                     self.mode_until = Some(self.clock_ms.get() + MODE_NAME_MS);
                     self.app.handle(Command::NextMode)
                 }
                 Request::Like => self.app.handle(Command::Like),
+                Request::OpenQueue => self.app.open_queue(),
             };
             self.apply(effect);
         }
@@ -1530,6 +1663,9 @@ impl Ui {
             let listing = matches!(self.app.page(), Page::List(_)) && self.app.screen_on();
             if !listing {
                 self.hide_banner(false);
+            } else if self.app.answers() && self.on_banner.is_none() {
+                // What was just asked for takes its place.
+                self.say_message(now);
             } else if now >= until && self.on_banner.is_none() {
                 self.hide_banner(true);
             }
@@ -1539,6 +1675,10 @@ impl Ui {
         if !still || self.gesture.start().is_some() {
             return;
         }
+        self.say_message(now);
+    }
+
+    fn say_message(&mut self, now: u64) {
         let Some(message) = self.app.message() else {
             return;
         };
@@ -1593,8 +1733,7 @@ impl Ui {
             return None;
         }
         let rows = self.rows_view();
-        let row = (y - top - rows.viewport_y()) / rows.row_height().max(1.0);
-        Some(row as usize)
+        self.row_under(y - top - rows.viewport_y())
     }
 
     /// The heart on Now Playing is under a finger there: as wide as the
@@ -1640,6 +1779,179 @@ impl Ui {
         *self.app.page() == Page::NowPlaying
             && (top..m.now_blocks_y - 1.0).contains(&y)
             && seek::Grip::reaches(x, self.seek_ends())
+    }
+
+    /// Takes hold of a song of the queue, if the finger came down on its
+    /// handle. The finger is the song's from here on, wherever it goes.
+    fn take_song(&mut self, x: f32, y: f32) -> bool {
+        let reach = self.metrics.handle_w + 2.0 * self.metrics.margin;
+        if !self.on_queue() || x < WIDTH as f32 - reach {
+            return false;
+        }
+        let taken = self.row_at(y).is_some_and(|row| self.app.take_row(row));
+        if taken {
+            // A list that is still coasting stops under it.
+            let at = self.rows_view().viewport_y();
+            self.rows_view().set_viewport_y(at);
+            self.carry = Some(y);
+            self.sync_window(true);
+        }
+        taken
+    }
+
+    /// Takes the song under a finger that goes sideways, if there is
+    /// something to do with it that way.
+    fn take_sideways(&mut self, swipe: gesture::Swipe, began: Option<(f32, f32)>) -> bool {
+        let right = match swipe {
+            gesture::Swipe::Right => true,
+            gesture::Swipe::Left => false,
+            _ => return false,
+        };
+        let Some((from, y)) = began.filter(|&(x, _)| !right || x >= BACK_EDGE) else {
+            return false;
+        };
+        let Some(row) = self.row_at(y) else {
+            return false;
+        };
+        if !matches!(self.app.page(), Page::List(_))
+            || !matches!(
+                self.app.sideways(row, right),
+                Sideways::UpNext | Sideways::Remove
+            )
+        {
+            return false;
+        }
+        // A list that is still coasting stops under it.
+        let at = self.rows_view().viewport_y();
+        self.rows_view().set_viewport_y(at);
+        self.swept = Some(Swept {
+            row,
+            track: self.track_at(row),
+            right,
+            from,
+            shift: 0.0,
+            armed: false,
+            held: true,
+        });
+        true
+    }
+
+    fn track_at(&self, row: usize) -> Option<TrackId> {
+        self.app.page().list()?.rows.get(row)?.track
+    }
+
+    /// The song goes with the finger, from where it was seen to be going
+    /// sideways. True if a finger has one.
+    fn sweep_to(&mut self, x: f32) -> bool {
+        let Some(swept) = self.swept.as_mut().filter(|swept| swept.held) else {
+            return false;
+        };
+        let side = if swept.right { 1.0 } else { -1.0 };
+        let gone = (x - swept.from) * side;
+        swept.armed = gone >= SWEEP_DISTANCE;
+        let shift = gone - gesture::SIDEWAYS_DISTANCE;
+        swept.shift = side * shift.clamp(0.0, SWEEP_MOST);
+        self.show_swept();
+        true
+    }
+
+    /// The finger lets go of it. True if it had one.
+    fn let_sweep_go(&mut self) -> bool {
+        let Some(swept) = self.swept.as_mut().filter(|swept| swept.held) else {
+            return false;
+        };
+        swept.held = false;
+        let swept = *swept;
+        self.swallow_touch = false;
+        if swept.armed && self.track_at(swept.row) == swept.track {
+            let queue = self.on_queue();
+            let effect = self.app.take_sideways(swept.row, swept.right);
+            if queue {
+                // Its row is another one's now.
+                self.end_sweep();
+            }
+            self.apply(effect);
+        }
+        true
+    }
+
+    fn end_sweep(&mut self) {
+        if self.swept.take().is_some() {
+            self.show_swept();
+        }
+    }
+
+    fn show_swept(&self) {
+        let view = self.view.global::<SweptRow>();
+        let swept = self.swept;
+        view.set_row(swept.map_or(-1, |swept| swept.row as i32));
+        view.set_shift(swept.map_or(0.0, |swept| swept.shift));
+        view.set_armed(swept.is_some_and(|swept| swept.armed));
+    }
+
+    /// One that was let go of goes back to its place; one that is held is
+    /// dropped if the list has become another one under the finger.
+    fn sync_sweep(&mut self, elapsed_ms: u32) {
+        let Some(swept) = self.swept else {
+            return;
+        };
+        if swept.held {
+            if self.track_at(swept.row) != swept.track {
+                self.swallow_touch = true;
+                self.end_sweep();
+            }
+            return;
+        }
+        let shift = swept.shift * (-(elapsed_ms as f32) / SWEEP_BACK_MS).exp();
+        if shift.abs() < 0.5 {
+            self.end_sweep();
+        } else {
+            self.swept = Some(Swept { shift, ..swept });
+            self.show_swept();
+        }
+    }
+
+    /// Has the song that is carried go where the finger is.
+    fn carry_song(&mut self) {
+        let (Some(y), Some((visible, _))) = (self.carry, self.list_extent()) else {
+            return;
+        };
+        let top = self.metrics.status_h + self.metrics.nav_h;
+        let y = (y - top).clamp(0.0, visible - 1.0);
+        let row = self.row_under(y - self.rows_view().viewport_y());
+        if row.is_some_and(|row| self.app.carry_to(row)) {
+            self.sync_window(true);
+        }
+    }
+
+    /// Near the upper or the lower end of the list the finger that carries a
+    /// song scrolls it, the faster the nearer. If the queue has become
+    /// another one meanwhile, there is nothing left to carry.
+    fn sync_carry(&mut self, elapsed_ms: u32) {
+        let (Some(y), Some((visible, max_scroll))) = (self.carry, self.list_extent()) else {
+            return;
+        };
+        if self.app.carried().is_none() {
+            self.carry = None;
+            self.swallow_touch = true;
+            return;
+        }
+        let top = self.metrics.status_h + self.metrics.nav_h;
+        let into = |past: f32| (past / CARRY_EDGE).clamp(0.0, 1.0);
+        let pull = into(y - (top + visible - CARRY_EDGE)) - into(top + CARRY_EDGE - y);
+        if pull != 0.0 {
+            let scroll = -self.rows_view().viewport_y() + pull * CARRY_SPEED * elapsed_ms as f32;
+            self.rows_view()
+                .set_viewport_y(-scroll.clamp(0.0, max_scroll));
+            self.carry_song();
+        }
+    }
+
+    /// The song that is carried goes back to where it was.
+    fn drop_song(&mut self) {
+        if self.carry.take().is_some() {
+            self.app.let_row_go(false);
+        }
     }
 
     /// Close enough to the bar for a finger that goes sideways from there to
@@ -2030,6 +2342,8 @@ impl Ui {
         if self.typing.take().is_some() {
             self.view.set_key_pressed(-1);
         }
+        self.drop_song();
+        self.end_sweep();
         self.let_go();
     }
 
@@ -2110,24 +2424,55 @@ impl Ui {
                 Swipe::Left | Swipe::Right => Some(None),
             };
         }
+        let on_mini = began.is_some_and(|(_, y)| self.on_mini_player(y));
         match swipe {
             // On Now Playing sideways is through the queue, the way the
             // finger pushes the track off: left for the next one, right for
             // the one before. Down is the way out of it.
             Swipe::Left if on_now_playing => Some(Some(Request::SwipeNext)),
             Swipe::Right if on_now_playing => Some(Some(Request::SwipePrevious)),
-            Swipe::Right => Some(Some(Request::Back)),
+            // The mini player is the same track, so the same goes for it.
+            // Its left end is no way back: most swipes to the right begin
+            // there (see [`BACK_EDGE`]), and here they are for the track.
+            Swipe::Left if on_mini => Some(Some(Request::SwipeNext)),
+            Swipe::Right if on_mini => Some(Some(Request::SwipePrevious)),
+            Swipe::Right => {
+                let on = began.filter(|&(x, _)| x >= BACK_EDGE);
+                let on = on.and_then(|(_, y)| self.row_at(y));
+                let song = on.map(|row| self.app.sideways(row, true));
+                Some(match song {
+                    // A song never goes back: that would be a surprise on
+                    // the one that has nothing to be put into.
+                    Some(Sideways::Nothing) => None,
+                    _ => Some(Request::Back),
+                })
+            }
             Swipe::Left => Some(None),
             Swipe::Down if on_now_playing => Some(Some(Request::Back)),
-            Swipe::Up if matches!(self.app.page(), Page::List(_)) => {
-                let mini_top = HEIGHT as f32 - self.metrics.mini_h;
-                let from_mini = self.app.player_state().track.is_some()
-                    && !self.has_bar()
-                    && began.is_some_and(|(_, y)| y >= mini_top);
-                from_mini.then_some(Some(Request::OpenNowPlaying))
-            }
+            Swipe::Up if on_mini => Some(Some(Request::OpenNowPlaying)),
             Swipe::Up | Swipe::Down => None,
         }
+    }
+
+    /// Now Playing, or the mini player, was pushed to where there is no track.
+    fn nudge(&mut self, left: bool) {
+        let on_bar = self.view.get_screen() == 0;
+        if self.transition.is_none() && self.pull.is_none() {
+            self.transition = Some(Transition {
+                motion: Motion::Nudge { left, on_bar },
+                from: self.frame().to_vec(),
+                start_ms: self.clock_ms.get(),
+            });
+            self.begins = true;
+        }
+    }
+
+    /// The mini player is on screen, and a finger at that height is on it.
+    fn on_mini_player(&self, y: f32) -> bool {
+        matches!(self.app.page(), Page::List(_))
+            && self.app.player_state().track.is_some()
+            && !self.has_bar()
+            && y >= HEIGHT as f32 - self.metrics.mini_h
     }
 
     /// Lets `elapsed_ms` pass: playback moves on, animations step, and the
@@ -2136,9 +2481,7 @@ impl Ui {
     pub fn advance(&mut self, elapsed_ms: u32) -> bool {
         self.clock_ms
             .set(self.clock_ms.get() + u64::from(elapsed_ms));
-        if self.app.tick(elapsed_ms) {
-            self.mark_playing_rows();
-        }
+        self.app.tick(elapsed_ms);
         let moved = self.app.moved();
         if moved == Effect::Popped {
             // What the finger was on is gone.
@@ -2164,6 +2507,8 @@ impl Ui {
         self.sync_live();
         self.sync_typing();
         self.sync_pressing();
+        self.sync_carry(elapsed_ms);
+        self.sync_sweep(elapsed_ms);
         if self.hold.is_some() {
             self.began = false;
             self.shelf.get_mut().step();
@@ -2228,6 +2573,22 @@ impl Ui {
                         t.motion == Motion::NextTrack,
                         progress,
                         fixed_rows,
+                    ),
+                    Motion::Nudge { left, on_bar } => {
+                        let top = match on_bar {
+                            true => HEIGHT - self.metrics.mini_h as usize,
+                            false => fixed_rows,
+                        };
+                        nudge(out, to, WIDTH, left, progress, top);
+                    }
+                    Motion::NextOnBar | Motion::PreviousOnBar => pan_foot(
+                        out,
+                        &t.from,
+                        to,
+                        WIDTH,
+                        t.motion == Motion::NextOnBar,
+                        progress,
+                        HEIGHT - self.metrics.mini_h as usize,
                     ),
                 }
                 true
@@ -2509,6 +2870,9 @@ impl Ui {
     }
 
     fn apply(&mut self, effect: Effect) {
+        if matches!(effect, Effect::Pushed | Effect::Popped) {
+            self.end_sweep();
+        }
         match effect {
             Effect::None => {}
             Effect::Changed => {
@@ -2519,6 +2883,10 @@ impl Ui {
                 self.sync_window(false);
             }
             Effect::Pushed | Effect::Popped => {
+                if self.carry.is_some() {
+                    self.drop_song();
+                    self.swallow_touch = true;
+                }
                 let from = self.frame().to_vec();
                 // It goes with the screen it was on.
                 self.hide_banner(false);
@@ -2581,20 +2949,28 @@ impl Ui {
                     (Page::List(_), None) => self.other_list(),
                     (Page::NowPlaying | Page::Keyboard(_), None) => came_from,
                 };
+                // The queue under a page that was open may be in another order.
+                let queue = self.on_queue();
+                let reordered = queue && self.shown_queue != self.app.queue_version();
+                if queue {
+                    self.shown_queue = self.app.queue_version();
+                }
                 self.sync_page(true);
                 self.sync_player();
                 self.sync_live();
                 // A new screen starts at the top; going back returns to where
                 // the list was, not merely to its focused row.
                 // A list of choices starts with the one that is taken in its
-                // middle.
+                // middle, and the queue with the song that is on at its top.
                 let taken = self.app.page().list().map_or(0, |list| list.focus);
                 let row_height = self.rows_view().row_height();
+                let queue_top = self.row_top(taken);
                 if let Some((visible, max_scroll)) = self.list_extent() {
                     let scroll = match back_to {
-                        Some((scroll, _)) => scroll,
-                        None if taken == 0 => 0.0,
-                        None => (taken as f32 + 0.5) * row_height - visible / 2.0,
+                        Some((scroll, _)) if !reordered => scroll,
+                        _ if taken == 0 => 0.0,
+                        _ if queue => queue_top,
+                        _ => (taken as f32 + 0.5) * row_height - visible / 2.0,
                     };
                     self.rows_view()
                         .set_viewport_y(-scroll.clamp(0.0, max_scroll));
@@ -2647,6 +3023,8 @@ impl Ui {
         let len = total.min(WINDOW_ROWS);
         let row_height = self.rows_view().row_height().max(1.0);
         let scroll = (-self.rows_view().viewport_y()).max(0.0);
+        // Headings are lower than the rows, so this may be a row or two too
+        // few, which the margin has room for.
         let first_visible = ((scroll / row_height) as usize).min(total.saturating_sub(1));
         let first = first_visible.saturating_sub(WINDOW_MARGIN).min(total - len);
         let window = &self.windows[self.place as usize];
@@ -2654,7 +3032,8 @@ impl Ui {
             return;
         }
 
-        let playing = self.app.player_state().track;
+        let state = self.app.player_state();
+        let carried = self.app.carried();
         let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
         let (shelf, pictures) = (&self.shelf, &self.pictures);
         let entry = |r: usize| {
@@ -2665,7 +3044,10 @@ impl Ui {
                 let picture = row.picture.as_ref()?;
                 Some(pictures.borrow_mut().get(picture))
             });
-            let playing = row.track.is_some() && row.track == playing;
+            let playing = match row.place() {
+                Some(at) => at == state.queue_index,
+                None => row.track.is_some() && row.track == state.track,
+            };
             let full = metrics.row_text_w[usize::from(has_art)][usize::from(row.chevron)];
             let cut = |text: &str, style, width| {
                 fitter.fit(text, style, width, |t, s| measure(view, t, s))
@@ -2679,12 +3061,16 @@ impl Ui {
                 metrics.switch_w + gap
             } else if row.mark.is_some() {
                 metrics.mark_w + gap
+            } else if row.handle {
+                metrics.handle_w + gap
             } else if row.badge {
                 metrics.badge_w + gap
             } else if row.value.is_empty() {
                 0.0
             } else {
-                let title_w = measure(view, &row.title, ROW_TITLE).ceil();
+                let heading = row.tone == Tone::Heading;
+                let style = if heading { ROW_HEADING } else { ROW_TITLE };
+                let title_w = measure(view, &row.title, style).ceil();
                 let room = (full - title_w - gap).max(full * 0.4);
                 value = cut(&row.value, ROW_VALUE, room);
                 measure(view, &value, ROW_VALUE).ceil().min(room) + gap
@@ -2694,6 +3080,8 @@ impl Ui {
             // focus bar; measured heavy either way, it fits both.
             let title_style = if row.tone == Tone::Text {
                 ROW_TEXT
+            } else if row.tone == Tone::Heading {
+                ROW_HEADING
             } else if playing {
                 ROW_TITLE_PLAYING
             } else {
@@ -2702,6 +3090,7 @@ impl Ui {
             let fit = |text: &str, style| cut(text, style, width);
             RowData {
                 index: r as i32,
+                raised: r as f32 * row_height - row_top(list, metrics.heading_h, r),
                 title: fit(&row.title, title_style),
                 subtitle: fit(&row.subtitle, ROW_SUBTITLE),
                 title_rtl: fit::reads_rtl(&row.title),
@@ -2721,10 +3110,13 @@ impl Ui {
                     Tone::Bad => 4,
                     Tone::Muted => 5,
                     Tone::Text => 6,
+                    Tone::Heading => 7,
                 },
                 badge: row.badge,
                 progress: row.progress.map_or(-1, i32::from),
                 toggle: toggle_code(row.switch),
+                handle: row.handle,
+                lifted: carried == Some(r),
                 mark: row.mark.map_or(0, |marked| 1 + i32::from(marked)),
                 trail,
             }
@@ -2805,6 +3197,8 @@ impl Ui {
         if let Some(list) = self.app.page().list() {
             self.rows_view().set_row_height(row_height(list));
             self.rows_view().set_row_count(list.rows.len() as i32);
+            let raised = list.rows.len() as f32 * row_height(list) - self.row_top(list.rows.len());
+            self.rows_view().set_raised(raised);
             let focus = if self.show_focus {
                 list.focus as i32
             } else {
@@ -2815,11 +3209,6 @@ impl Ui {
                 self.sync_window(true);
             }
         }
-    }
-
-    /// Marks the row of the track that is playing, after a track change.
-    fn mark_playing_rows(&mut self) {
-        self.sync_window(true);
     }
 
     /// Gives Now Playing its cover and its ground, and sees to it that the
@@ -2914,31 +3303,45 @@ impl Ui {
         let Some(np) = self.app.now_playing() else {
             self.view.set_has_track(false);
             self.view.set_playing(false);
-            self.shown_at = None;
             self.hold = None;
+            if self.shown_at.take().is_some() {
+                self.sync_window(true);
+            }
             return;
         };
         let state = &np.state;
         let at = state.track.map(|track| (track, state.queue_index));
         if at != self.shown_at {
-            // Another track. If a swipe on Now Playing asked for it, what is
-            // on the panel now (the old track's screen, not yet redrawn)
-            // slides off the way the finger went and this one follows it.
+            // Another track. If a swipe asked for it, what is on the panel
+            // now (the old track's screen, not yet redrawn) slides off the
+            // way the finger went and this one follows it: all of Now
+            // Playing, or on a list the mini player, unless the list itself
+            // is on its way.
             let now = self.clock_ms.get();
             let waiting = self.skip_slide.take().filter(|skip| now <= skip.until_ms);
-            if let Some(skip) = waiting
+            let moving = self.transition.as_ref().map(|t| t.motion);
+            let list_rests = self.pull.is_none() && moving.is_none_or(Motion::is_on_bar);
+            let motion = waiting.and_then(|skip| match (self.view.get_screen(), skip.next) {
+                (1, true) => Some(Motion::NextTrack),
+                (1, false) => Some(Motion::PreviousTrack),
+                (0, true) if list_rests => Some(Motion::NextOnBar),
+                (0, false) if list_rests => Some(Motion::PreviousOnBar),
+                _ => None,
+            });
+            if let Some(motion) = motion
                 && self.shown_at.is_some()
-                && self.view.get_screen() == 1
                 && self.app.screen_on()
             {
                 self.transition = Some(Transition {
-                    motion: skip.motion,
+                    motion,
                     from: self.frame().to_vec(),
                     start_ms: now,
                 });
                 self.begins = true;
             }
             self.shown_at = at;
+            // The list marks the one that plays.
+            self.sync_window(true);
         }
         self.view.set_has_track(true);
         self.view.set_playing(state.playing);
@@ -3123,7 +3526,14 @@ impl Ui {
         } else if self.app.page().list().is_some_and(|list| list.is_live()) {
             self.sync_page(true);
             if let Some((_, max_scroll)) = self.list_extent() {
-                let scroll = -self.rows_view().viewport_y();
+                let mut scroll = -self.rows_view().viewport_y();
+                let version = self.app.queue_version();
+                if self.on_queue() && std::mem::replace(&mut self.shown_queue, version) != version {
+                    // Another order: from the song that is on, as when it
+                    // was opened.
+                    let on = self.app.page().list().map_or(0, |list| list.focus);
+                    scroll = self.row_top(on);
+                }
                 self.rows_view()
                     .set_viewport_y(-scroll.clamp(0.0, max_scroll));
             }
@@ -3163,6 +3573,29 @@ impl Ui {
         self.fitter.measured()
     }
 
+    /// Where a row of the list on screen begins, from the top of the first.
+    fn row_top(&self, row: usize) -> f32 {
+        let list = self.app.page().list();
+        list.map_or(0.0, |list| row_top(list, self.metrics.heading_h, row))
+    }
+
+    /// The row of the list on screen that is `y` under the top of the first;
+    /// past the end, as if there were more.
+    fn row_under(&self, y: f32) -> Option<usize> {
+        let list = self.app.page().list()?;
+        let height = row_height(list);
+        let mut row = (y.max(0.0) / height) as usize;
+        while self.row_top(row + 1) <= y {
+            row += 1;
+        }
+        Some(row)
+    }
+
+    /// The queue is on screen.
+    fn on_queue(&self) -> bool {
+        self.app.page().list().is_some_and(ListPage::is_queue)
+    }
+
     /// A button lies over the end of the list, in the mini player's place.
     fn has_bar(&self) -> bool {
         !self.view.get_bar_text().is_empty()
@@ -3171,9 +3604,9 @@ impl Ui {
     /// Tells the app how far down its list can be seen.
     fn look_ahead(&mut self) {
         if let Some((visible, _)) = self.list_extent() {
-            let row_height = self.rows_view().row_height().max(1.0);
             let end = visible - self.rows_view().viewport_y();
-            self.app.saw((end / row_height).max(0.0) as usize);
+            let row = self.row_under(end.max(0.0));
+            self.app.saw(row.unwrap_or(0));
         }
     }
 
@@ -3192,7 +3625,7 @@ impl Ui {
         let mini = self.app.player_state().track.is_some() || self.has_bar();
         let below = if mini { m.mini_h } else { 0.0 };
         let visible = HEIGHT as f32 - m.status_h - above - below;
-        let content = list.rows.len() as f32 * self.rows_view().row_height();
+        let content = self.row_top(list.rows.len());
         Some((visible, (content - visible).max(0.0)))
     }
 
@@ -3207,9 +3640,8 @@ impl Ui {
         let Some((visible, max_scroll)) = self.list_extent() else {
             return;
         };
-        let row_height = self.rows_view().row_height();
-        let top = list.focus as f32 * row_height;
-        let bottom = top + row_height;
+        let top = self.row_top(list.focus);
+        let bottom = self.row_top(list.focus + 1);
         let mut scroll = -self.rows_view().viewport_y();
         if list.text {
             // Nothing is chosen there: the buttons move the text.
@@ -3233,6 +3665,17 @@ fn row_height(list: &ListPage) -> f32 {
     } else {
         ROW_HEIGHT
     }
+}
+
+/// Where a row of a list begins, from the top of the first. Its headings are
+/// lower than the rows are.
+fn row_top(list: &ListPage, heading_h: f32, row: usize) -> f32 {
+    let height = row_height(list);
+    // Only the queue has headings.
+    let over = if list.is_queue() { row } else { 0 };
+    let over = list.rows.iter().take(over);
+    let headings = over.filter(|row| row.tone == Tone::Heading).count();
+    row as f32 * height - headings as f32 * (height - heading_h)
 }
 
 /// Where the art lies on Now Playing: its left, its top on the panel and its

@@ -105,6 +105,7 @@ env          u8    output route (2 bits) · daypart (2 bits) · weekend · clock
 context_id   u8    mix slot, playlist number, …
 ```
 
+- **"Queue" is a song put into the queue by hand,** whatever that queue was started from. It counts as chosen, and says nothing about the mix it was put into.
 - **Seconds, not a fraction.** The skip rules need "under 2 s" and "under 30 s", and storing the duration beside the listened time keeps the record meaningful after a track leaves the library.
 - **"Replaced" is its own ending:** the user started something else. It is weaker evidence than pressing next.
 - **"Scrobbled" is its own ending,** used only for history imported from Last.fm and ListenBrainz. A scrobble exists because the track was heard; a skipped play would not have been scrobbled. So it counts towards activation and never towards valuation (§3.3).

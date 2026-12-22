@@ -125,7 +125,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-PB-1 | Play FLAC **bit-perfect** on the wired outputs at every rate the hardware accepts: no resampling, mixing or software volume. | P0 |
 | FR-PB-2 | Also play ALAC, WAV, AIFF, MP3, AAC and Vorbis. | P1 |
 | FR-PB-3 | Gapless playback between tracks of the same format. Click-free transitions on rate change. | P0 |
-| FR-PB-4 | Queue, shuffle, repeat. Resume the exact position after a reboot. | P0 |
+| FR-PB-4 | Queue, shuffle, repeat. Songs put in by hand (Up Next) play before the rest of what was started. Resume the exact position after a reboot. | P0 |
 | FR-PB-5 | Hardware volume through the DAC's own attenuator, with a max-volume limit and a remembered level per output. | P0 |
 | FR-PB-6 | Output selection (3.5 mm / 4.4 mm) as a setting, since no jack-detect signal is known. | P0 |
 | FR-PB-7 | Playback continues if the UI process crashes or restarts. Transport and volume keys keep working. | P0 |
@@ -159,7 +159,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-UI-3 | Pressed-state feedback on touch-down or key-down within one frame. | P0 |
 | FR-UI-4 | Drill-down lists with remembered scroll positions; a Now Playing row reachable from everywhere. | P0 |
 | FR-UI-5 | Finger-tracked scrolling with momentum and rubber-band overscroll. | P1 |
-| FR-UI-6 | Push/pop transitions with swipe-back; mini-player rising into a Now Playing sheet. On Now Playing, a swipe left skips to the next track and a swipe right to the previous one, the old track's screen sliding off the way the finger went. | P1 |
+| FR-UI-6 | Push/pop transitions with swipe-back, from the left edge; elsewhere a swipe right on a song puts it into Up Next; mini-player rising into a Now Playing sheet. On Now Playing, a swipe left skips to the next track and a swipe right to the previous one, the old track's screen sliding off the way the finger went; the same on the mini-player, which then slides alone. A swipe always goes to the neighbour; where there is none it gives a little and the music goes on. | P1 |
 | FR-UI-7 | Now Playing with large rounded art over a pre-blurred, darkened art background. | P1 |
 | FR-UI-8 | The typography and spacing scale in [Software §10.4](software-architecture.md#104-design-scale-dacos-scale-pixels); dark by default; one accent colour. | P0 |
 | FR-UI-9 | Compact row mode for button-only use; large-text mode. | P2 |

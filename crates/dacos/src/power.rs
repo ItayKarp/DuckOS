@@ -14,7 +14,8 @@ fn program(ending: Ending) -> Option<&'static str> {
     match ending {
         Ending::PowerOff => Some("poweroff"),
         Ending::Restart | Ending::Stock => Some("reboot"),
-        Ending::Change => None,
+        // The second does not come here: nothing ends (`itself.rs`).
+        Ending::Change | Ending::Again => None,
     }
 }
 

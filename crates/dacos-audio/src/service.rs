@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use dacos_ui_model::{Order, PlayMode};
+use dacos_ui_model::{GoesOn, Order, PlayMode, Rearranged};
 
 use crate::decode::Decoder;
 use crate::engine::{End, Output, Ready};
@@ -55,19 +55,24 @@ const LEVEL_REST: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
-    /// Replace the queue and play from `start`.
+    /// Replace the queue and play from `start`. The last `up` of it are Up
+    /// Next, kept from the queue before: they come after it.
     Play {
         queue: Vec<PathBuf>,
         start: usize,
+        up: usize,
     },
     /// Replace the queue with one from before, paused at `position_ms` of
-    /// the track at `start`. `order` is how it was shuffled. No file is
-    /// opened, and no sound device, until it is to play.
+    /// the track at `start`. `order` is the order it was played in, and
+    /// `next` and `extra` say what of it is Up Next (`Order::resume`). No
+    /// file is opened, and no sound device, until it is to play.
     Resume {
         queue: Vec<PathBuf>,
         start: usize,
         order: Vec<usize>,
         position_ms: u32,
+        next: usize,
+        extra: bool,
     },
     /// Pause, or carry on. After the end of the queue: play the track it
     /// rests on again.
@@ -76,6 +81,27 @@ pub enum Request {
     /// Back to the start of the track, or to the one before it. After the
     /// end of the queue: play the track it rests on again.
     Previous,
+    /// On to the track after this one (`true`), or back to the one before it
+    /// however far in this one is. Where there is none nothing happens: what
+    /// plays goes on.
+    Step(bool),
+    /// Play the track at `index` of the queue the `play`th `Play` brought,
+    /// from its start. The order of playing stays as it is. If another queue
+    /// has come by then, nothing.
+    GoTo {
+        play: u64,
+        index: usize,
+    },
+    /// Replace the queue with one changed from it, while the track that is on
+    /// plays on. `new` says where each was before. If the one that is on was
+    /// taken out, the one after it plays. It counts as a `Play`: places are
+    /// places in this queue from here on, the current track's too. At rest
+    /// after the end of the queue, it goes on to what is after the last
+    /// track now, paused.
+    Edit {
+        queue: Vec<PathBuf>,
+        new: Rearranged,
+    },
     /// Go to `position_ms` of the track at `index` of the queue the `play`th
     /// `Play` brought, and carry on, or stay paused, there. If another track
     /// is on by then, nothing: the place was chosen in this one.
@@ -128,6 +154,10 @@ pub struct Status {
     /// places in the queue.
     pub at: usize,
     pub order: Arc<[usize]>,
+    /// How many after it in the order are Up Next, and whether the one that
+    /// is on came from Up Next.
+    pub next: usize,
+    pub extra: bool,
     pub queue_len: usize,
     pub position_ms: u32,
     /// 0 until the track has been opened.
@@ -143,6 +173,8 @@ pub struct Status {
     pub plays: u64,
     /// How many `Seek` requests have been taken up, for the same reason.
     pub seeks: u64,
+    /// And how many `GoTo` requests.
+    pub jumps: u64,
 }
 
 struct Shared {
@@ -317,6 +349,7 @@ struct Worker {
     no_output: Option<String>,
     plays: u64,
     seeks: u64,
+    jumps: u64,
 }
 
 impl Worker {
@@ -358,6 +391,7 @@ impl Worker {
             no_output: None,
             plays: 0,
             seeks: 0,
+            jumps: 0,
         }
     }
 
@@ -395,6 +429,8 @@ impl Worker {
                 index: self.order.index(),
                 at: self.order.at(),
                 order: self.order.places().clone(),
+                next: self.order.up_next(),
+                extra: self.order.from_up_next(),
                 queue_len: self.queue.len(),
                 position_ms: self.position_ms(),
                 length_ms: self.length_ms,
@@ -404,6 +440,7 @@ impl Worker {
                 error: self.error.clone(),
                 plays: self.plays,
                 seeks: self.seeks,
+                jumps: self.jumps,
             };
         }
     }
@@ -684,6 +721,39 @@ impl Worker {
         }
     }
 
+    /// The queue is another one, made from this one.
+    fn edit(&mut self, queue: Vec<PathBuf>, new: &Rearranged) {
+        let (loaded, paused) = (self.loaded(), self.paused);
+        let rests = !loaded && !self.order.has_next();
+        self.queue = queue;
+        self.plays += 1;
+        // It may not be what comes next any more; if it is, it is opened
+        // again.
+        self.ahead = None;
+        let on = self.order.rearrange(new);
+        if let Some(GoesOn::Same(index)) = on {
+            if let Ok(mut shared) = self.shared.lock()
+                && let Some(current) = shared.current.as_mut()
+            {
+                (current.play, current.index) = (self.plays, index);
+            }
+            if rests && self.order.has_next() {
+                self.order.skip();
+                self.error = None;
+                self.broken = 0;
+                self.begin();
+                self.paused = true;
+            }
+        } else if loaded {
+            self.silence();
+            self.close(End::Replaced);
+            if on.is_some() {
+                self.begin();
+                self.paused = paused || matches!(on, Some(GoesOn::Before(_)));
+            }
+        }
+    }
+
     /// Silences what is playing.
     fn silence(&mut self) {
         self.flowing = false;
@@ -696,7 +766,12 @@ impl Worker {
     fn obey(&mut self, request: Request) -> bool {
         if !matches!(
             request,
-            Request::Mode(_) | Request::Volume(_) | Request::VolumeTo(_) | Request::Stay(_)
+            Request::Mode(_)
+                | Request::Volume(_)
+                | Request::VolumeTo(_)
+                | Request::Stay(_)
+                | Request::Step(_)
+                | Request::Edit { .. }
         ) {
             // Whatever happens next, the sound has not gone on unbroken.
             self.flowing = false;
@@ -709,7 +784,7 @@ impl Worker {
                 self.silence();
                 return false;
             }
-            Request::Play { queue, start } => {
+            Request::Play { queue, start, up } => {
                 self.silence();
                 // Before the count goes up: it belongs to the old queue.
                 self.close(End::Replaced);
@@ -717,7 +792,7 @@ impl Worker {
                 self.error = None;
                 self.plays += 1;
                 self.broken = 0;
-                self.order.begin(self.queue.len(), start);
+                self.order.begin(self.queue.len(), start, up);
                 if !self.queue.is_empty() {
                     self.begin();
                 }
@@ -727,6 +802,8 @@ impl Worker {
                 start,
                 order,
                 position_ms,
+                next,
+                extra,
             } => {
                 self.silence();
                 self.close(End::Replaced);
@@ -734,7 +811,8 @@ impl Worker {
                 self.error = None;
                 self.plays += 1;
                 self.broken = 0;
-                self.order.resume(self.queue.len(), start, &order);
+                self.order
+                    .resume(self.queue.len(), start, &order, next, extra);
                 if !self.queue.is_empty() {
                     self.begin();
                     self.paused = true;
@@ -782,6 +860,31 @@ impl Worker {
                     }
                 } else {
                     self.play_again();
+                }
+            }
+            Request::Step(next) => {
+                let there = match next {
+                    true => self.order.skip(),
+                    false => self.order.back(),
+                };
+                if there {
+                    self.silence();
+                    self.close(End::Skipped);
+                    self.error = None;
+                    self.broken = 0;
+                    self.begin();
+                }
+            }
+            Request::Edit { queue, new } => self.edit(queue, &new),
+            Request::GoTo { play, index } => {
+                self.jumps += 1;
+                if play == self.plays && self.order.go_to(index) {
+                    self.silence();
+                    // Before anything else is on: it is the old one's end.
+                    self.close(End::Replaced);
+                    self.error = None;
+                    self.broken = 0;
+                    self.begin();
                 }
             }
             Request::Seek {

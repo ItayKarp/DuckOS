@@ -15,6 +15,7 @@ mod cost;
 mod covers;
 mod fbdemo;
 mod fonttest;
+mod itself;
 mod keys;
 mod kinds;
 mod last;
@@ -212,6 +213,21 @@ fn main() -> ExitCode {
             }
         }
         #[cfg(target_os = "linux")]
+        Some("itself") => match itself::look() {
+            Ok((pages, held, wrong)) => {
+                println!("{held} of {pages} pages are in memory");
+                match wrong {
+                    None => println!("they are as on the card"),
+                    Some(page) => println!("wrong at {:#x}", page * itself::PAGE),
+                }
+                ExitCode::from(u8::from(wrong.is_some()))
+            }
+            Err(why) => {
+                eprintln!("dacos itself: {why}");
+                ExitCode::from(2)
+            }
+        },
+        #[cfg(target_os = "linux")]
         Some("update") => {
             let args = std::env::args().skip(2).collect::<Vec<_>>();
             let args = args.iter().map(String::as_str).collect::<Vec<_>>();
@@ -313,6 +329,10 @@ fn main() -> ExitCode {
                     let Some(ending) = report.ending else {
                         return ExitCode::SUCCESS;
                     };
+                    if ending == dacos_ui_model::Ending::Again {
+                        eprintln!("dacos run: {}", itself::start_again());
+                        return ExitCode::FAILURE;
+                    }
                     match power::end(ending, &run::data_folder(&options)) {
                         Ok(code) => ExitCode::from(code),
                         Err(why) => {
@@ -521,6 +541,10 @@ fn main() -> ExitCode {
             eprintln!(
                 "  {:<10}newer versions: look; get --data <folder>; try <https address>, to time a secure download",
                 "update"
+            );
+            eprintln!(
+                "  {:<10}compare this program in memory with the card",
+                "itself"
             );
             eprintln!(
                 "  {:<10}draw Hebrew, Latin and Cyrillic titles off-screen and print a checksum",

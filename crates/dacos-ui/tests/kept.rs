@@ -79,13 +79,13 @@ fn a_screen_gone_back_to_is_as_it_was_left() {
 
     // A swipe back leaves nothing behind that holds the finger: the next
     // tap is taken where it is.
-    ui.touch(Touch::Down, 60.0, 150.0);
+    ui.touch(Touch::Down, 20.0, 150.0);
     ui.advance(16);
     for step in 1..=8 {
-        ui.touch(Touch::Move, 60.0 + 15.0 * step as f32, 151.0);
+        ui.touch(Touch::Move, 20.0 + 15.0 * step as f32, 151.0);
         ui.advance(16);
     }
-    ui.touch(Touch::Up, 180.0, 151.0);
+    ui.touch(Touch::Up, 140.0, 151.0);
     settle(&mut ui);
     assert_eq!(title(&ui), "Today");
     ui.touch(Touch::Down, 110.0, 110.0);

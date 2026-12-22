@@ -27,7 +27,7 @@ use dacos_events::Event;
 use dacos_library::{LibIndex, ScanOptions, scan};
 use dacos_ui_model::battery::{Charge, Gauge};
 use dacos_ui_model::catalog::TrackId;
-use dacos_ui_model::{PlayMode, PlayedFrom, Player, PlayerState, Said, Taste};
+use dacos_ui_model::{Edit, Order, PlayMode, PlayedFrom, Player, PlayerState, Said, Taste};
 
 use crate::arrivals::{self, Library, NewSongs, Paths};
 use crate::last::{Keeper, Last};
@@ -68,15 +68,22 @@ pub struct RealPlayer {
     /// The `Play` request the state is waiting to see taken up.
     awaiting: Option<u64>,
     plays_sent: u64,
-    /// The last few queues sent, for naming the plays the audio thread
-    /// reports: the end of a track from the queue before arrives after the
-    /// next queue has been sent.
+    /// The queues sent, for naming the plays the audio thread reports: the
+    /// end of a track from the queue before arrives after the next queue has
+    /// been sent. One it has left, and told all of, is forgotten.
     rounds: VecDeque<Round>,
+    /// Which of them it was last seen to play.
+    round_seen: u64,
     log: Option<PlayLog>,
     /// Seconds local time is ahead of UTC: it follows the clock.
     ahead: Arc<AtomicI32>,
-    /// The order of playing the audio thread last told of: places in `sent`.
+    /// The order of playing the audio thread last told of, or will: places
+    /// in `sent`. Empty while it is not known.
     order: Arc<[usize]>,
+    /// How many of `order` after the one that is on are Up Next, and whether
+    /// that one came from there.
+    next: usize,
+    extra: bool,
     /// Where the mode is remembered.
     mode_file: Option<PathBuf>,
     /// Which of `sent` is on.
@@ -93,6 +100,10 @@ pub struct RealPlayer {
     seeks_sent: u64,
     /// A place gone to that the audio thread has not taken up yet.
     sought: Option<Sought>,
+    /// How many times a track of the queue was gone to.
+    jumps_sent: u64,
+    /// Counts the queues and the orders of playing them.
+    queue_version: u64,
 }
 
 /// A place in a song that was asked for.
@@ -137,20 +148,19 @@ struct Round {
     play: u64,
     /// (track, length in ms), in the order sent.
     tracks: Vec<(TrackId, u32)>,
-    /// The place in `tracks` the listener chose.
-    start: usize,
+    /// Which places in `tracks` were put in by hand.
+    added: Vec<usize>,
+    /// The place in `tracks` it started at, if that is still there.
+    start: Option<usize>,
     from: PlayedFrom,
-    /// The chosen track's play has been written. If it comes round again
-    /// (Previous, back to it) that time was not a choice.
-    start_logged: bool,
+    /// The places in `tracks` the listener chose, whose plays have not been
+    /// written yet. If one comes round again (Previous, back to it) that
+    /// time was not a choice.
+    chosen: Vec<usize>,
     /// The track it starts with was begun before DACOS was last turned off,
     /// and its play now has not been written yet.
     taken_up: bool,
 }
-
-/// Queues remembered for the log. Two would do: the one playing and the one
-/// it replaced.
-const ROUNDS_KEPT: usize = 4;
 
 impl RealPlayer {
     /// The order of playing is not the queue's.
@@ -172,9 +182,12 @@ impl RealPlayer {
             awaiting: None,
             plays_sent: 0,
             rounds: VecDeque::new(),
+            round_seen: 0,
             log: None,
             ahead: Arc::default(),
             order: Arc::default(),
+            next: 0,
+            extra: false,
             mode_file: None,
             at_sent: 0,
             from: PlayedFrom::default(),
@@ -185,6 +198,8 @@ impl RealPlayer {
             announcer: None,
             seeks_sent: 0,
             sought: None,
+            jumps_sent: 0,
+            queue_version: 0,
         }
     }
 
@@ -222,7 +237,6 @@ impl RealPlayer {
                 last.tracks.iter().map(|&t| (t, length_ms(t))).collect();
             let queue = last.tracks.iter().filter_map(|&t| self.path(t)).collect();
             self.sent = (0..tracks.len()).collect();
-            self.tracks = last.tracks.clone();
             self.queue = tracks;
             self.from = last.from;
             self.at_sent = last.at;
@@ -230,20 +244,23 @@ impl RealPlayer {
             self.state.track = Some(track);
             self.state.duration_ms = length;
             self.state.position_ms = last.position_ms.min(length);
-            self.order = last.order.clone();
-            let at = last.order.iter().position(|&place| place == last.at);
-            self.state.queue_index = if self.shuffled() {
-                at.unwrap_or(0)
+            let mut order = Order::new(1);
+            order.set_mode(last.mode);
+            order.resume(self.sent.len(), last.at, &last.order, last.next, last.extra);
+            if self.shuffled() && *order.places() != last.order {
+                // It is shuffled anew, over there.
+                self.not_known_yet(0);
             } else {
-                last.at
-            };
-            self.state.queue_len = self.queue.len();
-            self.sent_a_queue(last.at, true);
+                self.take_order(&order);
+            }
+            self.sent_a_queue(Some(last.at), Vec::new(), true, self.by_hand());
             self.service.send(Request::Resume {
                 queue,
                 start: last.at,
                 order: last.order.to_vec(),
                 position_ms: last.position_ms,
+                next: last.next,
+                extra: last.extra,
             });
         }
         self.kept = self.place();
@@ -251,22 +268,68 @@ impl RealPlayer {
         self
     }
 
-    /// Notes that the queue goes to the audio thread, for the log.
-    fn sent_a_queue(&mut self, start: usize, taken_up: bool) {
+    /// The order as it is known here, to work with as the audio thread does.
+    fn known_order(&self) -> Order {
+        Order::seen(
+            self.state.mode,
+            self.order.clone(),
+            self.state.queue_index,
+            self.next,
+            self.extra,
+        )
+    }
+
+    /// The order is this one from here on.
+    fn take_order(&mut self, order: &Order) {
+        self.order = order.places().clone();
+        (self.next, self.extra) = (order.up_next(), order.from_up_next());
+        self.state.queue_index = order.at();
+        self.state.queue_len = self.order.len();
+        self.state.up_next = self.next;
+    }
+
+    /// The order is not known before the audio thread has shuffled it; `up`
+    /// of what was sent are Up Next.
+    fn not_known_yet(&mut self, up: usize) {
+        self.order = Arc::default();
+        (self.next, self.extra) = (up, false);
+        self.state.queue_index = 0;
+        self.state.queue_len = self.sent.len();
+        self.state.up_next = up;
+    }
+
+    /// The places of those put in by hand, of the ones sent.
+    fn by_hand(&self) -> Vec<usize> {
+        let at = self.state.queue_index;
+        let from = if self.extra { at } else { at + 1 };
+        let up = self.order.get(from..=at + self.next);
+        up.unwrap_or_default().to_vec()
+    }
+
+    /// Notes that the queue goes to the audio thread, for the log. `chosen`
+    /// are the places the listener chose, of those sent, and `added` those
+    /// that were put in by hand.
+    fn sent_a_queue(
+        &mut self,
+        start: Option<usize>,
+        chosen: Vec<usize>,
+        taken_up: bool,
+        added: Vec<usize>,
+    ) {
+        let tracks: Vec<_> = self.sent.iter().map(|&at| self.queue[at]).collect();
+        self.tracks = tracks.iter().map(|&(track, _)| track).collect();
         self.plays_sent += 1;
         self.awaiting = Some(self.plays_sent);
+        self.queue_version += 1;
         self.rounds.push_back(Round {
             play: self.plays_sent,
-            tracks: self.sent.iter().map(|&at| self.queue[at]).collect(),
+            tracks,
+            added,
             start,
             from: self.from,
-            // It was chosen when it was begun, and that has been written.
-            start_logged: taken_up,
+            chosen,
             taken_up,
         });
-        while self.rounds.len() > ROUNDS_KEPT {
-            self.rounds.pop_front();
-        }
     }
 
     /// Where it is, to be kept.
@@ -281,11 +344,9 @@ impl RealPlayer {
             at: self.at_sent,
             // Not at the end of a song with nothing after it.
             position_ms: if ended { 0 } else { state.position_ms },
-            order: if self.shuffled() {
-                self.order.clone()
-            } else {
-                Arc::default()
-            },
+            order: self.order.clone(),
+            next: self.next,
+            extra: self.extra,
         }
     }
 
@@ -381,10 +442,10 @@ impl RealPlayer {
             let Some(&(track, known_length_ms)) = round.tracks.get(played.index) else {
                 continue;
             };
-            let chosen = played.index == round.start && !round.start_logged;
-            round.start_logged |= chosen;
+            let choice = round.chosen.iter().position(|&at| at == played.index);
+            let chosen = choice.map(|at| round.chosen.remove(at)).is_some();
             let mut played = played.clone();
-            if played.index == round.start && std::mem::take(&mut round.taken_up) {
+            if Some(played.index) == round.start && std::mem::take(&mut round.taken_up) {
                 // Skipped soon after DACOS was turned on is not a song given
                 // up early: the rest of it was heard before that.
                 if matches!(
@@ -400,6 +461,7 @@ impl RealPlayer {
                     track,
                     known_length_ms,
                     from: round.from,
+                    added: round.added.contains(&played.index),
                     user_started: chosen,
                     utc_offset_s: self.ahead.load(Ordering::Relaxed),
                 },
@@ -425,6 +487,7 @@ impl RealPlayer {
     fn refresh(&mut self) {
         let status = self.service.status();
         self.state.volume = status.volume_step;
+        self.round_seen = status.plays;
         if let Some(wanted) = self.awaiting {
             if status.plays < wanted {
                 // Still describes what was playing before. Keep the guess.
@@ -432,23 +495,27 @@ impl RealPlayer {
             }
             self.awaiting = None;
         }
-        if self.queue.is_empty() {
+        if self.queue.is_empty() || status.jumps < self.jumps_sent {
+            // Or it has not gone yet to the track it was sent to.
             return;
         }
-        let at = self
-            .sent
-            .get(status.index)
-            .copied()
-            .unwrap_or(self.state.queue_index);
+        let Some(&at) = self.sent.get(status.index) else {
+            return;
+        };
         let (track, length_ms) = self.queue[at];
         self.at_sent = status.index;
         self.state.track = Some(track);
-        self.order = status.order.clone();
-        (self.state.queue_index, self.state.queue_len) = if self.shuffled() {
-            (status.at, self.sent.len())
-        } else {
-            (at, self.queue.len())
-        };
+        if !Arc::ptr_eq(&self.order, &status.order) {
+            // The guess after a change to the queue is this one already.
+            if self.order != status.order {
+                self.queue_version += 1;
+            }
+            self.order = status.order.clone();
+        }
+        (self.next, self.extra) = (status.next, status.extra);
+        self.state.queue_index = status.at;
+        self.state.queue_len = self.order.len();
+        self.state.up_next = self.next;
         self.state.playing = status.playing;
         self.state.duration_ms = if status.length_ms > 0 {
             status.length_ms
@@ -479,19 +546,120 @@ impl Player for RealPlayer {
     }
 
     fn queued(&self, index: usize) -> Option<TrackId> {
-        let place = if self.shuffled() {
-            *self.sent.get(*self.order.get(index)?)?
-        } else {
-            index
-        };
-        self.queue.get(place).map(|&(track, _)| track)
+        let &at = self.sent.get(*self.order.get(index)?)?;
+        self.queue.get(at).map(|&(track, _)| track)
+    }
+
+    fn queue_version(&self) -> u64 {
+        self.queue_version
     }
 
     fn playing_from(&self) -> PlayedFrom {
         self.from
     }
 
-    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
+    fn play_at(&mut self, index: usize) {
+        let place = self.order.get(index).copied();
+        let Some((place, &at)) = place.and_then(|p| Some((p, self.sent.get(p)?))) else {
+            return;
+        };
+        let mut order = self.known_order();
+        order.go_to(place);
+        self.take_order(&order);
+        let (track, length_ms) = self.queue[at];
+        self.at_sent = place;
+        self.sought = None;
+        self.state.track = Some(track);
+        self.state.position_ms = 0;
+        self.state.duration_ms = length_ms;
+        self.state.playing = true;
+        if let Some(round) = self.rounds.back_mut() {
+            round.chosen.push(place);
+        }
+        self.jumps_sent += 1;
+        self.service.send(Request::GoTo {
+            play: self.plays_sent,
+            index: place,
+        });
+    }
+
+    fn edit_queue(&mut self, mut edit: Edit) {
+        // Only what has a file can be sent.
+        if let Edit::Add { tracks, .. } = &mut edit {
+            tracks.retain(|&(track, _)| self.path(track).is_some());
+            if tracks.is_empty() {
+                return;
+            }
+        }
+        // `None` too while there is nothing, or the order is not known.
+        let Some(new) = self.known_order().edited(self.sent.len(), &edit) else {
+            return;
+        };
+        // What was not sent before is not in the order, and goes.
+        let sent: Vec<_> = self.sent.iter().map(|&at| self.queue[at]).collect();
+        let queue = new.queue(&sent, &edit);
+        let paths = queue.iter().map(|&(track, _)| self.path(track));
+        let Some(paths) = paths.collect::<Option<Vec<_>>>() else {
+            return;
+        };
+
+        // What the audio thread will make of it, shown at once. The song
+        // that is on is still on, or, at rest after the end of the queue,
+        // gives way to what is after it now, which waits.
+        let state = &self.state;
+        let ended = !state.playing && state.position_ms >= state.duration_ms;
+        let rests = ended && !self.known_order().has_next();
+        self.sent = (0..queue.len()).collect();
+        self.queue = queue;
+        let mut order = Order::seen(
+            self.state.mode,
+            new.order.clone().into(),
+            new.at,
+            new.next,
+            new.extra,
+        );
+        let on = order.index();
+        if rests && order.has_next() {
+            order.skip();
+        }
+        self.take_order(&order);
+        self.at_sent = order.index();
+        if self.at_sent != on {
+            let (track, length_ms) = self.queue[self.at_sent];
+            self.sought = None;
+            self.state.track = Some(track);
+            self.state.position_ms = 0;
+            self.state.duration_ms = length_ms;
+        }
+
+        // What the log has still to be told of the queue before holds for
+        // this one: the song that is on goes on in it.
+        let last = self.rounds.back();
+        let start = last.and_then(|round| new.now(round.start?));
+        let chosen = last.map_or(Vec::new(), |round| {
+            let chosen = round.chosen.iter();
+            chosen.filter_map(|&place| new.now(place)).collect()
+        });
+        let taken_up = last.is_some_and(|round| round.taken_up) && start.is_some();
+        self.sent_a_queue(start, chosen, taken_up, self.by_hand());
+        self.service.send(Request::Edit { queue: paths, new });
+    }
+
+    fn play_queue(&mut self, mut tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
+        // Up Next is kept, behind them.
+        let started = tracks.len();
+        let up: Vec<usize> = if self.order.is_empty() {
+            // Shuffled a moment ago, and not known yet: it is the last of
+            // what was sent.
+            let sent = self.sent.len();
+            (sent - self.next.min(sent)..sent).collect()
+        } else {
+            let at = self.state.queue_index;
+            let up = self.order.get(at + 1..=at + self.next);
+            up.unwrap_or_default().to_vec()
+        };
+        tracks.extend(up.iter().map(|&place| self.queue[self.sent[place]]));
+
         // Only what has a file goes to the audio thread; the interface's
         // queue keeps every entry, so positions are translated.
         let mut paths = Vec::new();
@@ -502,37 +670,39 @@ impl Player for RealPlayer {
                 sent.push(at);
             }
         }
-        if paths.is_empty() {
+        let of_it = sent.iter().filter(|&&at| at < started).count();
+        if of_it == 0 {
             return;
         }
+        let up = sent.len() - of_it;
         self.sent = sent;
         // Start at the one asked for, or the first after it that has a file.
-        let start_sent = self
-            .sent
+        let start_sent = self.sent[..of_it]
             .iter()
             .position(|&at| at >= start)
-            .unwrap_or(self.sent.len().saturating_sub(1));
+            .unwrap_or(of_it - 1);
         self.queue = tracks;
         let at = self.sent[start_sent];
         self.state.track = Some(self.queue[at].0);
-        // Shuffled, what comes after it is not known until the audio thread
-        // has said.
-        self.order = Arc::default();
-        (self.state.queue_index, self.state.queue_len) = if self.shuffled() {
-            (0, self.sent.len())
+        if self.shuffled() {
+            self.not_known_yet(up);
         } else {
-            (at, self.queue.len())
-        };
+            let mut order = Order::new(1);
+            order.begin(self.sent.len(), start_sent, up);
+            self.take_order(&order);
+        }
+        self.sought = None;
         self.state.position_ms = 0;
         self.state.duration_ms = self.queue[at].1;
         self.state.playing = true;
         self.from = from;
         self.at_sent = start_sent;
-        self.tracks = self.sent.iter().map(|&at| self.queue[at].0).collect();
-        self.sent_a_queue(start_sent, false);
+        let by_hand = (of_it..self.sent.len()).collect();
+        self.sent_a_queue(Some(start_sent), vec![start_sent], false, by_hand);
         self.service.send(Request::Play {
             queue: paths,
             start: start_sent,
+            up,
         });
     }
 
@@ -550,6 +720,10 @@ impl Player for RealPlayer {
 
     fn previous(&mut self) {
         self.service.send(Request::Previous);
+    }
+
+    fn step(&mut self, next: bool) {
+        self.service.send(Request::Step(next));
     }
 
     fn seek_to(&mut self, position_ms: u32) {
@@ -584,6 +758,8 @@ impl Player for RealPlayer {
 
     fn set_mode(&mut self, mode: PlayMode) {
         self.state.mode = mode;
+        // Shuffled or not, the same places mean other songs.
+        self.queue_version += 1;
         self.service.send(Request::Mode(mode));
         if let Some(file) = &self.mode_file
             && let Err(why) = std::fs::write(file, mode.name())
@@ -599,6 +775,8 @@ impl Player for RealPlayer {
             announcer.say(told_of(&self.state));
         }
         self.log_played();
+        // Whatever ended in the queues before it had been told by then.
+        self.rounds.retain(|round| round.play >= self.round_seen);
         self.keep_place(elapsed_ms);
     }
 }
@@ -914,6 +1092,16 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
         println!("fonts    {why} (Hebrew titles will be blank)");
     }
 
+    // Started again by itself while nobody was there: nothing is to be seen
+    // or heard of that.
+    let unseen = crate::itself::times_again() > 0;
+    if unseen {
+        println!(
+            "start    again by itself, time {}",
+            crate::itself::times_again()
+        );
+    }
+
     // The logo is drawn on the panel, from a thread of its own, while the
     // library is read, the mixes built and the interface made here.
     let mut screen = crate::fbdemo::open_panel(&options.device)?;
@@ -922,14 +1110,16 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     let give_up = AtomicBool::new(false);
     let clock = Instant::now();
     let (ui, film) = std::thread::scope(|scope| {
-        let film = scope.spawn(|| {
-            crate::fbdemo::boot(
-                &mut screen,
-                &ready,
-                &give_up,
-                || clock.elapsed().as_secs_f64() * 1000.0,
-                std::thread::sleep,
-            )
+        let film = (!unseen).then(|| {
+            scope.spawn(|| {
+                crate::fbdemo::boot(
+                    &mut screen,
+                    &ready,
+                    &give_up,
+                    || clock.elapsed().as_secs_f64() * 1000.0,
+                    std::thread::sleep,
+                )
+            })
         });
         // However the start ends (well, with an error, or by panicking) the
         // film is told, or the scope would wait for it for ever.
@@ -971,6 +1161,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             let last = Last::read(&last_file);
             let volume = options
                 .volume
+                .or(last.as_ref().filter(|_| unseen).map(|last| last.volume))
                 .unwrap_or_else(|| first_volume(last.as_ref()));
             println!("volume   {volume}");
             let service = Service::spawn(
@@ -1017,6 +1208,12 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 .with_battery(Box::new(supplies()));
             if options.alone {
                 app = app.with_stock();
+                match crate::itself::watch(behind_the_music) {
+                    Ok(wrong) => {
+                        app = app.with_new_start(Box::new(move || wrong.load(Ordering::Relaxed)));
+                    }
+                    Err(why) => println!("itself   cannot be compared with the card: {why}"),
+                }
             }
             let timeout = data_folder(options).join("screen-off-after");
             app = app.with_screen_off_after(
@@ -1148,14 +1345,16 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             ready.store(true, Ordering::Relaxed);
         }
         drop(tell);
-        (ui, film.join())
+        (ui, film.map(|film| film.join()))
     });
     let mut ui = ui?;
     match film {
         // Home shows through the logo.
-        Ok(Ok(last)) => ui.appear_from(&last),
-        Ok(Err(why)) => println!("boot     {why}"),
-        Err(_) => println!("boot     the film stopped early"),
+        Some(Ok(Ok(last))) => ui.appear_from(&last),
+        Some(Ok(Err(why))) => println!("boot     {why}"),
+        Some(Err(_)) => println!("boot     the film stopped early"),
+        // The panel is awake and has no light yet; it goes back to sleep.
+        None => ui.command(dacos_ui_model::Command::ToggleScreen),
     }
     let (alone, data) = (options.alone, data_folder(options));
     let mut runs_well = || {
@@ -1562,9 +1761,9 @@ mod tests {
         let state = player.state();
         assert_eq!(
             (state.track, state.playing, state.queue_len),
-            (Some(30), true, 3)
+            (Some(30), true, 2)
         );
-        assert_eq!(state.queue_index, 2);
+        assert_eq!(state.queue_index, 1);
 
         // It does not change between ticks, and then it follows the audio.
         let frozen = player.state();
@@ -1592,6 +1791,237 @@ mod tests {
         until(&mut player, "the last track", |s| {
             s.track == Some(30) && s.playing
         });
+    }
+
+    #[test]
+    fn a_song_of_the_queue_is_gone_to_and_shows_at_once() {
+        use dacos_events::{Context, Kind};
+
+        let data = folder("run-queue");
+        let log_path = data.join("events.log");
+        // Track 99 has no file: it is not in the queue.
+        let tracks: Vec<_> = [0, 1, 99, 2, 3].iter().map(|&t| (t, 30_000)).collect();
+        let paths = (0..4).map(|t| (t, wav(&format!("queue-{t}.wav"), 30)));
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let mut player = RealPlayer::new(service, paths.collect())
+            .logging_to(PlayLog::open(&log_path).unwrap(), Arc::new(0.into()));
+        player.play_at(0);
+        assert_eq!(player.state().track, None, "there is no queue");
+        player.play_queue(tracks, 0, PlayedFrom::Mix(1));
+        until(&mut player, "the first song", |s| s.position_ms > 0);
+
+        // Shown at once, and it never goes back to the one before.
+        player.toggle();
+        until(&mut player, "the pause", |s| !s.playing);
+        player.play_at(3);
+        for _ in 0..40 {
+            let s = player.state();
+            assert_eq!((s.track, s.queue_index, s.playing), (Some(3), 3, true));
+            player.tick(5);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        player.play_at(2);
+        let s = until(&mut player, "the song before it", |s| s.position_ms > 0);
+        assert_eq!((s.track, s.queue_index), (Some(2), 2));
+
+        // Shuffled, it is a place in that order, which stays.
+        let version = player.queue_version();
+        player.set_mode(PlayMode::Shuffle);
+        until(&mut player, "the order", |s| {
+            s.queue_index == 0 && s.queue_len == 4
+        });
+        assert_ne!(player.queue_version(), version);
+        let version = player.queue_version();
+        let order: Vec<_> = (0..4).map(|at| player.queued(at)).collect();
+        player.play_at(3);
+        let s = until(&mut player, "the last of them", |s| s.position_ms > 0);
+        assert_eq!((s.track, s.queue_index), (order[3], 3));
+        let now: Vec<_> = (0..4).map(|at| player.queued(at)).collect();
+        assert_eq!((now, player.queue_version()), (order.clone(), version));
+        player.previous();
+        until(&mut player, "the one before it", |s| {
+            s.queue_index == 2 && s.position_ms > 0
+        });
+        drop(player);
+
+        // Each that was tapped was chosen, and what it cut short was not
+        // skipped: something else was chosen.
+        let events = playlog::read(&log_path).unwrap();
+        let seen: Vec<_> = events
+            .iter()
+            .map(|e| (Some(e.subject), e.kind, e.user_started))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (Some(0), Kind::Replaced, true),
+                (Some(3), Kind::Replaced, true),
+                (Some(2), Kind::Replaced, true),
+                (order[3], Kind::Skipped, true),
+                (order[2], Kind::Stopped, false),
+            ]
+        );
+        assert!(events.iter().all(|e| e.context == Context::Mix));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_queue_is_changed_by_hand_and_shows_at_once() {
+        use dacos_events::{Context, Kind};
+
+        let data = folder("run-edit");
+        let (file, log_path) = (data.join("last"), data.join("events.log"));
+        // Track 99 has no file: it is not in the queue.
+        let paths: HashMap<_, _> = (0..6)
+            .map(|t| (t, wav(&format!("edit-{t}.wav"), 30)))
+            .collect();
+        let player = |last: Option<Last>| {
+            let service = Service::spawn(
+                || Ok(Box::new(Quiet) as Box<dyn Output>),
+                Volume::new(20, 40),
+            );
+            RealPlayer::new(service, paths.clone())
+                .logging_to(PlayLog::open(&log_path).unwrap(), Arc::new(0.into()))
+                .remembering_place(file.clone(), last, |_| 30_000)
+        };
+        let queued = |p: &RealPlayer| (0..9).filter_map(|at| p.queued(at)).collect::<Vec<_>>();
+        let add = |at, track| Edit::Add {
+            at,
+            tracks: vec![(track, 30_000)],
+        };
+        let mut first = player(None);
+        first.edit_queue(add(0, 5));
+        assert_eq!(first.state().track, None, "there is no queue");
+        let tracks = [0, 99, 1, 2].iter().map(|&t| (t, 30_000)).collect();
+        first.play_queue(tracks, 0, PlayedFrom::Mix(1));
+        until(&mut first, "the first song", |s| s.position_ms > 0);
+        assert_eq!(queued(&first), [0, 1, 2]);
+        first.play_at(1);
+        until(&mut first, "the second", |s| s.position_ms > 100);
+
+        // Each is there at once, and what the audio thread then says is the
+        // same: the page is not made afresh for it.
+        let to = |from, to, up| Edit::Move { from, to, up };
+        let steps = [
+            (add(2, 5), vec![0, 1, 5, 2], 1),
+            (Edit::Remove(0), vec![1, 5, 2], 1),
+            (to(2, 1, true), vec![1, 2, 5], 2),
+            (add(3, 4), vec![1, 2, 5, 4], 3),
+            (to(1, 3, false), vec![1, 5, 4, 2], 2),
+        ];
+        for (edit, wanted, up) in steps {
+            first.edit_queue(edit);
+            let version = first.queue_version();
+            assert_eq!(queued(&first), wanted);
+            let on = wanted.iter().position(|&t| t == 1).unwrap();
+            for _ in 0..20 {
+                let s = first.state();
+                assert_eq!((s.track, s.queue_index), (Some(1), on));
+                assert_eq!((s.queue_len, s.playing), (wanted.len(), true));
+                assert_eq!(s.up_next, up);
+                assert!(s.position_ms > 0, "it does not begin again");
+                first.tick(5);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!((queued(&first), first.queue_version()), (wanted, version));
+        }
+        first.next();
+        until(&mut first, "the one put in", |s| {
+            s.track == Some(5) && s.position_ms > 0
+        });
+
+        // Shuffled, too: Up Next stays as it is, and so does the list.
+        first.set_mode(PlayMode::Shuffle);
+        until(&mut first, "the order", |s| {
+            s.queue_index == 0 && s.queue_len == 4
+        });
+        let mut order = queued(&first);
+        assert_eq!(order[..2], [5, 4]);
+        order.swap(2, 3);
+        first.edit_queue(to(3, 2, false));
+        assert_eq!(queued(&first), order);
+        first.edit_queue(add(1, 3));
+        order.insert(1, 3);
+        assert_eq!(queued(&first), order);
+        first.next();
+        until(&mut first, "it", |s| {
+            s.track == Some(3) && s.position_ms > 0
+        });
+        // The song of Up Next that was heard is gone.
+        assert_eq!(queued(&first), order[1..]);
+        first.set_mode(PlayMode::InOrder);
+        let list = [3, 4, 1, 2];
+        for _ in 0..1_000 {
+            if queued(&first) == list {
+                break;
+            }
+            first.tick(5);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(queued(&first), list);
+        drop(first);
+
+        // The queue is kept as it was made, and what was put in still is.
+        let last = Last::read(&file).unwrap();
+        assert_eq!((last.at, last.next, last.extra), (2, 1, true));
+        assert_eq!(*last.tracks, [1, 5, 3, 4, 2]);
+        assert_eq!(*last.order, [2, 3, 0, 4]);
+        let mut second = player(Some(last));
+        assert_eq!(queued(&second), list);
+        assert_eq!(second.state().up_next, 1);
+        second.next();
+        until(&mut second, "the one after it", |s| {
+            s.track == Some(4) && s.position_ms > 0
+        });
+        second.next();
+        until(&mut second, "what was started", |s| {
+            s.track == Some(1) && s.position_ms > 0
+        });
+
+        // Another album: Up Next comes after the song that was chosen.
+        second.edit_queue(add(1, 5));
+        assert_eq!(queued(&second), [1, 5, 2]);
+        let album = [0, 3].map(|t| (t, 30_000)).to_vec();
+        second.play_queue(album, 0, PlayedFrom::Album);
+        assert_eq!(
+            (queued(&second), second.state().up_next),
+            (vec![0, 5, 3], 1)
+        );
+        until(&mut second, "the album", |s| {
+            s.track == Some(0) && s.position_ms > 0
+        });
+        second.next();
+        until(&mut second, "Up Next", |s| {
+            s.track == Some(5) && s.position_ms > 0
+        });
+        assert_eq!(queued(&second), [0, 5, 3]);
+        drop(second);
+
+        let events = playlog::read(&log_path).unwrap();
+        let seen: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind != Kind::Stopped)
+            .map(|e| (e.subject, e.kind, e.context, e.user_started))
+            .collect();
+        assert_eq!(
+            seen[..3],
+            [
+                (0, Kind::Replaced, Context::Mix, true),
+                (1, Kind::Skipped, Context::Mix, true),
+                (5, Kind::Skipped, Context::Queue, false),
+            ]
+        );
+        let context = |track| {
+            let last = events.iter().rev().find(|e| e.subject == track);
+            last.unwrap().context
+        };
+        assert_eq!(context(4), Context::Queue, "also after a restart");
+        assert_eq!(context(5), Context::Queue, "and in the album");
+        assert_eq!((context(1), context(0)), (Context::Mix, Context::Album));
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     fn folder(name: &str) -> PathBuf {
@@ -1661,7 +2091,7 @@ mod tests {
         let data = folder("run-mode");
         std::fs::create_dir_all(&data).unwrap();
         let file = data.join("play-mode");
-        // Track 99 has no file and is in the list all the same.
+        // Track 99 has no file: it is not in the queue.
         let tracks: Vec<_> = [0, 1, 99, 2, 3, 4].iter().map(|&t| (t, 30_000)).collect();
         let player = || {
             let paths = (0..5).map(|t| (t, wav(&format!("mode-{t}.wav"), 30)));
@@ -1678,7 +2108,7 @@ mod tests {
         first.set_mode(PlayMode::Loop);
         first.next();
         until(&mut first, "the first song", |s| {
-            s.track == Some(0) && s.queue_index == 0 && s.queue_len == 6
+            s.track == Some(0) && s.queue_index == 0 && s.queue_len == 5
         });
         first.set_mode(PlayMode::Shuffle);
         drop(first);
@@ -1842,7 +2272,7 @@ mod tests {
         // Skipped: on to 10 again, which was the chosen track the first time.
         player.next();
         until(&mut player, "the last track", |s| {
-            s.track == Some(10) && s.queue_index == 3 && s.position_ms > 0
+            s.track == Some(10) && s.queue_index == 2 && s.position_ms > 0
         });
         // An album is chosen in its place...
         player.play_queue(vec![(30, 90_000)], 0, PlayedFrom::Album);

@@ -99,6 +99,22 @@ pub fn button_for(code: u16) -> Option<Button> {
 pub trait KeySource {
     /// Every edge that has arrived since the last call, oldest first.
     fn edges(&mut self) -> Vec<Edge>;
+
+    /// How often the wire of the Power button has changed since the player
+    /// was turned on, if that is known. It counts what the kernel took for no
+    /// press as well.
+    fn power_signals(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// That number in the kernel's table of interrupts.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn power_signals_in(interrupts: &str) -> Option<u64> {
+    let line = interrupts
+        .lines()
+        .find(|line| line.split_whitespace().last() == Some("KEY_POWER"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(target_os = "linux")]
@@ -114,7 +130,7 @@ mod device {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use super::{Edge, KeySource, is_remote};
+    use super::{Edge, KeySource, is_remote, power_signals_in};
 
     /// How often the headphones' devices are looked for when nobody says.
     const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -122,6 +138,9 @@ mod device {
     /// The input devices that carry the six buttons.
     const DEVICES: [&str; 2] = ["md-gpio-keys", "jz adc keyboard"];
     const EV_KEY: u16 = 1;
+    /// The kernel had no more room for what was not read, and let it go.
+    const EV_SYN: u16 = 0;
+    const SYN_DROPPED: u16 = 3;
 
     /// `EVIOCGRAB`, which is `_IOW('E', 0x90, int)`. The direction bits of an
     /// ioctl number are laid out differently on MIPS.
@@ -264,6 +283,9 @@ mod device {
                         // `read_unaligned` copes with the byte buffer.
                         let event: libc::input_event =
                             unsafe { std::ptr::read_unaligned(record.as_ptr().cast()) };
+                        if (event.type_, event.code) == (EV_SYN, SYN_DROPPED) {
+                            println!("  buttons: presses were lost");
+                        }
                         if event.type_ == EV_KEY && event.value != 2 {
                             edges.push(Edge {
                                 code: event.code,
@@ -278,6 +300,10 @@ mod device {
             }
             edges.sort_by(|a, b| a.at_ms.total_cmp(&b.at_ms));
             edges
+        }
+
+        fn power_signals(&mut self) -> Option<u64> {
+            power_signals_in(&std::fs::read_to_string("/proc/interrupts").ok()?)
         }
     }
 
@@ -308,6 +334,16 @@ mod tests {
         // The headset remote's fast-forward, and a touch.
         assert_eq!(button_for(208), None);
         assert_eq!(button_for(330), None);
+    }
+
+    #[test]
+    fn the_signals_of_power_are_found_among_the_interrupts() {
+        // As on the player, 2026-12-22.
+        let table = "           CPU0       \n \
+             97:         58      GPIO  31  KEY_POWER\n \
+             98:          0      GPIO  28  KEY_PREVIOUSSONG\n";
+        assert_eq!(power_signals_in(table), Some(58));
+        assert_eq!(power_signals_in("           CPU0       \n"), None);
     }
 
     #[test]

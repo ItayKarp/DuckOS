@@ -28,6 +28,8 @@ CHANGE=11
 SOON=${DACOS_SOON:-15}
 # How long the system is given to go down.
 DOWN=${DACOS_DOWN:-60}
+# Told 3, the system forgets what it has read of files that are not in use.
+MEMORY=${DACOS_MEMORY:-/proc/sys/vm/drop_caches}
 
 # Asked for in the power menu: the stock player, this one time.
 if [ -e "$D/stock-once" ]; then
@@ -107,6 +109,9 @@ while [ $left -gt 0 ]; do
 	left=$((left - 1))
 	[ -f "$D/run.log" ] && mv -f "$D/run.log" "$D/run-before.log"
 	[ -f "$D/trial" ] && { echo tried >> "$D/trial"; sync; }
+	# The system may still have a page of the program that it read wrong, and
+	# would give the next one the same (docs/hardware.md, 2026-12-22).
+	[ -w "$MEMORY" ] && echo 3 > "$MEMORY"
 	began=$(seconds)
 	"$D/dacos" run --alone --music "$CARD" > "$D/run.log" 2>&1
 	code=$?

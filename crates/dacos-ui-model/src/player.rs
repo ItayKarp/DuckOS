@@ -1,7 +1,7 @@
 //! Playback state as the interface sees it.
 
 use crate::catalog::TrackId;
-use crate::order::{Order, PlayMode};
+use crate::order::{Edit, GoesOn, Order, PlayMode};
 use crate::taste::Said;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -15,6 +15,9 @@ pub struct PlayerState {
     /// How far down the order of playing it is, and how long that is.
     pub queue_index: usize,
     pub queue_len: usize,
+    /// How many after it were put in by hand, and are played before the
+    /// rest of what was started (Up Next).
+    pub up_next: usize,
     pub mode: PlayMode,
 }
 
@@ -40,13 +43,26 @@ pub trait Player {
     fn queued(&self, _index: usize) -> Option<TrackId> {
         None
     }
+    /// Another number whenever [`queued`](Player::queued) may answer
+    /// otherwise than before: another queue, or another order of it.
+    fn queue_version(&self) -> u64 {
+        0
+    }
     /// Where the queue was started from.
     fn playing_from(&self) -> PlayedFrom {
         PlayedFrom::default()
     }
     /// Replaces the queue and starts playing at `start`, which is the track
-    /// the listener chose.
+    /// the listener chose. Up Next is kept, and played after it.
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom);
+    /// Plays the track at `index` in the order of playing, from its start.
+    /// The queue and its order stay as they are.
+    fn play_at(&mut self, index: usize);
+    /// Adds tracks to Up Next, takes one out or moves one, while the one
+    /// that is on plays on. [`queued`](Player::queued) answers for the new
+    /// queue at once. At rest after the end of the queue, it goes on to what
+    /// is after its last track now, and waits there.
+    fn edit_queue(&mut self, edit: Edit);
     /// Pauses or carries on. At rest after the end of the queue, plays the
     /// last track again.
     fn toggle(&mut self);
@@ -54,6 +70,9 @@ pub trait Player {
     /// Back to the start of the track, or to the one before. At rest after
     /// the end of the queue, plays the last track again.
     fn previous(&mut self);
+    /// On to the track after this one, or back to the one before it, however
+    /// far in this one is. Where there is none, what plays goes on.
+    fn step(&mut self, next: bool);
     /// Goes to a place in the track that is on. It plays on from there, or
     /// stays paused there. At rest after the end of the queue, the last
     /// track waits there. [`state`](Player::state) gives that place at once.
@@ -81,6 +100,9 @@ pub struct FakePlayer {
     /// (track, duration in ms)
     queue: Vec<(TrackId, u32)>,
     order: Order,
+    from: PlayedFrom,
+    /// Counts the queues and the orders of them.
+    version: u64,
     position_ms: u32,
     playing: bool,
     staying: bool,
@@ -92,6 +114,8 @@ impl Default for FakePlayer {
         FakePlayer {
             queue: Vec::new(),
             order: Order::new(1),
+            from: PlayedFrom::default(),
+            version: 0,
             position_ms: 0,
             playing: false,
             staying: false,
@@ -114,12 +138,24 @@ impl FakePlayer {
     /// At rest after the end of the queue.
     fn ended(&self) -> bool {
         let last = self.queue.get(self.order.index());
-        !self.playing && last.is_some_and(|&(_, length)| self.position_ms >= length)
+        !self.playing
+            && !self.order.places().is_empty()
+            && last.is_some_and(|&(_, length)| self.position_ms >= length)
     }
 
     fn play_again(&mut self) {
         self.position_ms = 0;
         self.playing = true;
+    }
+
+    /// Does something to the order, and notes whether it is another one.
+    fn reorder<T>(&mut self, change: impl FnOnce(&mut Order) -> T) -> T {
+        let before = self.order.places().clone();
+        let done = change(&mut self.order);
+        if !std::sync::Arc::ptr_eq(&before, self.order.places()) {
+            self.version += 1;
+        }
+        done
     }
 }
 
@@ -133,7 +169,8 @@ impl Player for FakePlayer {
             playing: self.playing,
             volume: self.volume,
             queue_index: self.order.at(),
-            queue_len: self.queue.len(),
+            queue_len: self.order.places().len(),
+            up_next: self.order.up_next(),
             mode: self.order.mode(),
         }
     }
@@ -143,8 +180,44 @@ impl Player for FakePlayer {
         self.queue.get(place).map(|&(track, _)| track)
     }
 
-    fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, _from: PlayedFrom) {
-        self.order.begin(tracks.len(), start);
+    fn queue_version(&self) -> u64 {
+        self.version
+    }
+
+    fn playing_from(&self) -> PlayedFrom {
+        self.from
+    }
+
+    fn play_at(&mut self, index: usize) {
+        let place = self.order.places().get(index).copied();
+        if place.is_some_and(|place| self.reorder(|order| order.go_to(place))) {
+            self.play_again();
+        }
+    }
+
+    fn edit_queue(&mut self, edit: Edit) {
+        let Some(new) = self.order.edited(self.queue.len(), &edit) else {
+            return;
+        };
+        let rests = self.ended() && !self.order.has_next();
+        self.queue = new.queue(&self.queue, &edit);
+        let on = self.reorder(|order| order.rearrange(&new));
+        if !matches!(on, Some(GoesOn::Same(_))) {
+            self.position_ms = 0;
+            self.playing &= matches!(on, Some(GoesOn::Next(_)));
+        } else if rests && self.order.has_next() {
+            self.order.skip();
+            self.position_ms = 0;
+        }
+    }
+
+    fn play_queue(&mut self, mut tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
+        self.from = from;
+        let (at, up) = (self.order.at(), self.order.up_next());
+        let places = self.order.places().clone();
+        let kept = places.get(at + 1..=at + up).unwrap_or_default();
+        tracks.extend(kept.iter().filter_map(|&place| self.queue.get(place)));
+        self.reorder(|order| order.begin(tracks.len(), start, kept.len()));
         self.queue = tracks;
         self.position_ms = 0;
         self.playing = !self.queue.is_empty();
@@ -159,12 +232,12 @@ impl Player for FakePlayer {
     }
 
     fn next(&mut self) {
-        if self.order.skip() {
+        if self.reorder(Order::skip) {
             self.position_ms = 0;
         } else {
             // End of the queue: stop on the last track.
             self.playing = false;
-            self.position_ms = self.queue.last().map_or(0, |&(_, d)| d);
+            self.position_ms = self.queue.get(self.order.index()).map_or(0, |&(_, d)| d);
         }
     }
 
@@ -173,9 +246,17 @@ impl Player for FakePlayer {
             self.play_again();
         } else {
             if self.position_ms <= RESTART_AFTER_MS {
-                self.order.back();
+                self.reorder(Order::back);
             }
             self.position_ms = 0;
+        }
+    }
+
+    fn step(&mut self, next: bool) {
+        let ended = self.ended();
+        if self.reorder(if next { Order::skip } else { Order::back }) {
+            self.position_ms = 0;
+            self.playing |= ended;
         }
     }
 
@@ -198,7 +279,7 @@ impl Player for FakePlayer {
     }
 
     fn set_mode(&mut self, mode: PlayMode) {
-        self.order.set_mode(mode);
+        self.reorder(|order| order.set_mode(mode));
     }
 
     fn tick(&mut self, elapsed_ms: u32) {
@@ -303,6 +384,105 @@ mod tests {
     }
 
     #[test]
+    fn a_track_of_the_queue_is_played_where_it_stands_in_the_order() {
+        let mut p = player();
+        p.toggle();
+        p.play_at(2);
+        let s = p.state();
+        assert_eq!((s.track, s.queue_index, s.playing), (Some(3), 2, true));
+        p.play_at(9);
+        assert_eq!(p.state().track, Some(3), "there is no such place");
+
+        // Shuffled, the order stays; only a new one is another version.
+        let before = p.queue_version();
+        p.set_mode(PlayMode::Shuffle);
+        assert_ne!(p.queue_version(), before);
+        let version = p.queue_version();
+        let order: Vec<_> = (0..3).map(|at| p.queued(at)).collect();
+        p.play_at(2);
+        assert_eq!(p.state().track, order[2]);
+        assert_eq!((0..3).map(|at| p.queued(at)).collect::<Vec<_>>(), order);
+        assert_eq!(p.queue_version(), version);
+        p.next();
+        assert_ne!(p.queue_version(), version, "mixed afresh");
+    }
+
+    #[test]
+    fn the_queue_changes_under_the_track_that_is_on() {
+        let mut p = player();
+        p.next();
+        p.tick(4_000);
+        let queued = |p: &FakePlayer| (0..9).filter_map(|at| p.queued(at)).collect::<Vec<_>>();
+        let tracks = vec![(9, 9_000)];
+        p.edit_queue(Edit::Add { at: 2, tracks });
+        assert_eq!(queued(&p), [1, 2, 9, 3]);
+        p.edit_queue(Edit::Move {
+            from: 0,
+            to: 3,
+            up: false,
+        });
+        assert_eq!(queued(&p), [2, 9, 3, 1]);
+        p.edit_queue(Edit::Remove(2));
+        assert_eq!(queued(&p), [2, 9, 1]);
+        let s = p.state();
+        assert_eq!((s.track, s.position_ms), (Some(2), 4_000), "it plays on");
+        assert_eq!(
+            (s.queue_index, s.queue_len, s.up_next, s.playing),
+            (0, 3, 1, true)
+        );
+        p.next();
+        assert_eq!(p.state().duration_ms, 9_000);
+
+        // At rest at its end, it goes on to what is added there, and waits.
+        // The song of Up Next that was heard is no longer in the queue.
+        p.tick(60_000);
+        assert_eq!(queued(&p), [2, 1]);
+        let s = p.state();
+        assert!(!s.playing);
+        let tracks = vec![(4, 4_000)];
+        p.edit_queue(Edit::Add {
+            at: s.queue_index + 1,
+            tracks,
+        });
+        let s = p.state();
+        assert_eq!((s.track, s.position_ms, s.playing), (Some(4), 0, false));
+
+        // The track that is on is not taken out.
+        p.play_at(1);
+        p.edit_queue(Edit::Remove(1));
+        let s = p.state();
+        assert_eq!((s.track, s.playing), (Some(1), true));
+        assert_eq!(queued(&p), [2, 1]);
+    }
+
+    #[test]
+    fn up_next_is_played_first_and_kept_for_the_next_queue() {
+        let mut p = player();
+        let add = |at| Edit::Add {
+            at,
+            tracks: vec![(8, 8_000), (9, 9_000)],
+        };
+        p.edit_queue(add(1));
+        p.edit_queue(Edit::Add {
+            at: 3,
+            tracks: vec![(7, 7_000)],
+        });
+        let queued = |p: &FakePlayer| (0..9).filter_map(|at| p.queued(at)).collect::<Vec<_>>();
+        assert_eq!(queued(&p), [1, 8, 9, 7, 2, 3]);
+        assert_eq!(p.state().up_next, 3);
+        p.next();
+        let s = p.state();
+        assert_eq!((s.track, s.up_next), (Some(8), 2));
+        // Another album: what is left of Up Next comes after the song chosen.
+        p.play_queue(vec![(5, 5_000), (6, 6_000)], 1, PlayedFrom::Album);
+        assert_eq!(queued(&p), [5, 6, 9, 7]);
+        let s = p.state();
+        assert_eq!((s.track, s.queue_index, s.up_next), (Some(6), 1, 2));
+        p.edit_queue(Edit::Clear);
+        assert_eq!(queued(&p), [5, 6]);
+    }
+
+    #[test]
     fn paused_time_does_not_advance() {
         let mut p = player();
         p.toggle();
@@ -328,6 +508,33 @@ mod tests {
             Some(1),
             "already at the start of the queue"
         );
+    }
+
+    #[test]
+    fn a_step_is_always_to_a_neighbour_or_nothing() {
+        let mut p = player();
+        p.tick(1_000);
+        p.step(false);
+        let first = p.state();
+        assert_eq!((first.track, first.position_ms), (Some(1), 1_000));
+        p.step(true);
+        p.tick(5_000);
+        p.step(false);
+        assert_eq!((p.state().track, p.state().position_ms), (Some(1), 0));
+        while p.state().queue_index + 1 < p.state().queue_len {
+            p.step(true);
+        }
+        p.tick(1_000);
+        let last = p.state();
+        p.step(true);
+        assert_eq!(p.state(), last, "it plays on");
+        // At rest after its end too.
+        p.next();
+        assert!(!p.state().playing);
+        p.step(false);
+        let before = p.state();
+        assert_eq!(before.queue_index + 1, last.queue_index);
+        assert!(before.playing && before.position_ms == 0);
     }
 
     #[test]

@@ -12,6 +12,8 @@ import "fonts/InterVariable.ttf";
 export struct RowData {
     // Which row of the whole list this is.
     index: int,
+    // How much higher it is than that many rows would put it.
+    raised: length,
     title: string,
     subtitle: string,
     // The line reads right to left (Hebrew, Arabic) and is set against the
@@ -29,7 +31,7 @@ export struct RowData {
     value: string,
     // 0 plain, 1 something to do, 2 something that cannot be undone,
     // 3 the second line is good news, 4 it is bad news, 5 nothing to choose,
-    // 6 a line of a text.
+    // 6 a line of a text, 7 the name of the rows under it.
     tone: int,
     // A red mark at the right end: something new is behind the row.
     badge: bool,
@@ -39,6 +41,9 @@ export struct RowData {
     toggle: int,
     // 0 not to be marked, 1 it can be, 2 it is.
     mark: int,
+    // It has a handle to be moved by, and is being moved.
+    handle: bool,
+    lifted: bool,
     // How much of the row's right end the value or the switch takes, so
     // that the title stops short of it.
     trail: length,
@@ -66,6 +71,14 @@ export struct Glyph {
     x: length,
     width: length,
     faint: bool,
+}
+
+// The row that a finger takes sideways, on the list on screen: which, how
+// far from its place, and whether letting go of it does something.
+export global SweptRow {
+    in property <int> row: -1;
+    in property <length> shift;
+    in property <bool> armed;
 }
 
 export global Theme {
@@ -187,6 +200,10 @@ export global Theme {
     out property <length> badge-w: 20px;
     // The ring of a row that can be marked.
     out property <length> mark-w: 22px;
+    // The handle of a row that can be moved.
+    out property <length> handle-w: 18px;
+    // The name of the rows under it, in a list.
+    out property <length> heading-h: 34px;
     // A code to be scanned: its card, below the status bar.
     out property <length> code: 184px;
     out property <length> code-small: 124px;
@@ -354,6 +371,17 @@ component ModeIcon inherits Path {
         : root.mode == 3 ? "M 3 11 L 3 9 Q 3 5.5 6.5 5.5 L 20.5 5.5 M 17.7 2.6 L 20.7 5.5 L 17.7 8.4 M 21 13 L 21 15 Q 21 18.5 17.5 18.5 L 3.5 18.5 M 6.3 15.6 L 3.3 18.5 L 6.3 21.4 M 10.4 10.6 L 12.5 9.4 L 12.5 15"
         : "M 4 6 L 20 6 M 4 12 L 20 12 M 4 18 L 14 18";
     stroke: ink;
+    stroke-width: 2px;
+}
+
+// The queue: songs, each with its dot. The play mode's icon has none.
+component QueueIcon inherits Path {
+    width: 18px;
+    height: 14px;
+    viewbox-width: 18;
+    viewbox-height: 14;
+    commands: "M 1 2 L 3 2 M 6.5 2 L 17 2 M 1 7 L 3 7 M 6.5 7 L 17 7 M 1 12 L 3 12 M 6.5 12 L 17 12";
+    stroke: Theme.label;
     stroke-width: 2px;
 }
 
@@ -783,14 +811,14 @@ component ListRow inherits Rectangle {
     property <length> text-x: Theme.row-text-x(data.has-art);
     property <length> text-w: Theme.row-text-w(data.has-art, data.chevron) - data.trail;
     property <bool> two-line: data.subtitle != "";
-    property <color> ink: self.focused ? Theme.on-accent : data.playing || data.tone == 1 ? Theme.accent : data.tone == 2 ? Theme.danger : data.tone == 5 ? Theme.label-3 : Theme.label;
+    property <color> ink: self.focused ? Theme.on-accent : data.playing || data.tone == 1 ? Theme.accent : data.tone == 2 ? Theme.danger : data.tone == 5 ? Theme.label-3 : data.tone == 7 ? Theme.label-2 : Theme.label;
     property <color> ink-2: self.focused ? Theme.on-accent-2 : data.tone == 3 ? Theme.accent : data.tone == 4 ? Theme.danger : Theme.label-2;
     // Where the row's right end is, inside its margin or its chevron.
     property <length> right-end: self.width - (data.chevron ? 27px : Theme.margin);
 
     // The focus bar, and the feedback to a finger: drawn on touch-down, not
     // on release.
-    if (root.focused || touch.pressed) && data.tone != 6: Rectangle {
+    if (root.focused || (touch.pressed && data.tone != 7) || data.lifted) && data.tone != 6: Rectangle {
         x: 4px;
         y: 1px;
         width: parent.width - 8px;
@@ -819,8 +847,8 @@ component ListRow inherits Rectangle {
         vertical-alignment: center;
         text: data.title;
         horizontal-alignment: data.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: data.tone == 6 ? 15px : 17px;
-        font-weight: data.playing && !root.focused ? 600 : 400;
+        font-size: data.tone == 6 ? 15px : data.tone == 7 ? 13px : 17px;
+        font-weight: data.tone == 7 || (data.playing && !root.focused) ? 600 : 400;
         color: data.tone == 6 ? Theme.label : root.ink;
         overflow: elide;
     }
@@ -854,7 +882,8 @@ component ListRow inherits Rectangle {
         vertical-alignment: center;
         text: data.value;
         font-size: 13px;
-        color: root.focused ? Theme.on-accent-2 : Theme.label-2;
+        // What a heading says there is to be tapped.
+        color: root.focused ? Theme.on-accent-2 : data.tone != 7 ? Theme.label-2 : touch.pressed ? Theme.accent.darker(0.4) : Theme.accent;
     }
 
     if data.toggle > 0: Rectangle {
@@ -896,6 +925,18 @@ component ListRow inherits Rectangle {
         }
     }
 
+    if data.handle: Path {
+        x: root.right-end - self.width;
+        y: (parent.height - self.height) / 2;
+        width: Theme.handle-w;
+        height: 12px;
+        viewbox-width: 18;
+        viewbox-height: 12;
+        commands: "M 1 1 L 17 1 M 1 6 L 17 6 M 1 11 L 17 11";
+        stroke: root.focused ? Theme.on-accent-2 : data.lifted ? Theme.label : Theme.label-3;
+        stroke-width: 2px;
+    }
+
     if data.badge: Rectangle {
         x: root.right-end - self.width;
         y: (parent.height - self.height) / 2;
@@ -932,10 +973,13 @@ component ListRow inherits Rectangle {
         y: parent.height - 1px;
         width: parent.width - root.text-x;
         height: 1px;
-        background: root.focused || touch.pressed || data.tone == 6 || data.progress >= 0 ? transparent : Theme.separator;
+        background: root.focused || touch.pressed || data.lifted || data.tone >= 6 || data.progress >= 0 ? transparent : Theme.separator;
     }
 
     touch := TouchArea {
+        // A heading does something only at its end, where it says so.
+        x: data.tone == 7 ? parent.width - self.width : 0px;
+        width: data.tone == 7 ? data.trail + 2 * Theme.margin : parent.width;
         clicked => {
             root.tapped();
         }
@@ -1089,20 +1133,44 @@ component RowList inherits Flickable {
     in property <int> row-count;
     in property <int> focus-index: -1;
     in property <length> row-height: 44px;
+    in property <length> raised;
     callback row-tapped(int);
 
     content-width: self.width;
-    content-height: max(self.height, root.row-count * root.row-height);
+    content-height: max(self.height, root.row-count * root.row-height - root.raised);
 
     for row in root.rows: ListRow {
-        x: 0px;
-        y: row.index * root.row-height;
+        x: row.index == SweptRow.row ? SweptRow.shift : 0px;
+        y: row.index * root.row-height - row.raised;
         width: root.width;
-        height: root.row-height;
+        height: row.tone == 7 ? Theme.heading-h : root.row-height;
         data: row;
         focused: row.index == root.focus-index;
         tapped => {
             root.row-tapped(row.index);
+        }
+        // What comes to light beside a row that is taken sideways: what
+        // will be done with it.
+        if row.index == SweptRow.row && SweptRow.shift != 0px: Rectangle {
+            property <bool> right: SweptRow.shift > 0px;
+            x: self.right ? -self.width : parent.width;
+            y: 0px;
+            width: abs(SweptRow.shift / 1px) * 1px;
+            height: parent.height - 1px;
+            clip: true;
+            background: !SweptRow.armed ? #3a3a3c : self.right ? Theme.accent : Theme.danger;
+            Path {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 20px;
+                height: 16px;
+                viewbox-width: 20;
+                viewbox-height: 16;
+                // Lines with a plus, or a cross.
+                commands: parent.right ? "M 1 2 L 19 2 M 1 8 L 9 8 M 1 14 L 9 14 M 15 7 L 15 15 M 11 11 L 19 11" : "M 4 2 L 16 14 M 16 2 L 4 14";
+                stroke: SweptRow.armed && parent.right ? Theme.on-accent : #ffffff;
+                stroke-width: 2px;
+            }
         }
     }
 }
@@ -1116,6 +1184,7 @@ component ListScreen inherits Rectangle {
     in property <int> row-count;
     in property <int> focus-index: -1;
     in property <length> row-height: 44px;
+    in property <length> raised;
     in-out property <length> viewport-y <=> flick.content-y;
     in property <length> bottom-inset;
     callback row-tapped(int);
@@ -1187,6 +1256,7 @@ component ListScreen inherits Rectangle {
         row-count: root.row-count;
         focus-index: root.focus-index;
         row-height: root.row-height;
+        raised: root.raised;
         row-tapped(i) => {
             root.row-tapped(i);
         }
@@ -1271,6 +1341,7 @@ component NowPlayingScreen inherits Rectangle {
     callback previous();
     callback next-mode();
     callback like();
+    callback open-queue();
 
     in property <image> glow;
     // What of it is under the play mode's block, without that glass.
@@ -1312,6 +1383,16 @@ component NowPlayingScreen inherits Rectangle {
             font-weight: 600;
             color: Theme.label-2;
             overflow: elide;
+        }
+
+        Rectangle {
+            x: parent.width - self.width;
+            width: 44px;
+            background: queue-area.pressed ? #ffffff22 : transparent;
+            QueueIcon {
+                x: parent.width - Theme.margin - self.width;
+                y: (parent.height - self.height) / 2;
+            }
         }
     }
 
@@ -1533,6 +1614,17 @@ component NowPlayingScreen inherits Rectangle {
         height: Theme.status-h + 46px;
         clicked => {
             root.back();
+        }
+    }
+
+    // The way to the queue: the other half, just as large.
+    queue-area := TouchArea {
+        x: parent.width - self.width;
+        y: back-area.y;
+        width: back-area.width;
+        height: back-area.height;
+        clicked => {
+            root.open-queue();
         }
     }
 
@@ -2419,6 +2511,7 @@ export component AppWindow inherits Window {
     in property <int> list-a-row-count;
     in property <int> list-a-focus: -1;
     in property <length> list-a-row-height: 44px;
+    in property <length> list-a-raised;
     in-out property <length> list-a-viewport-y;
 
     in property <string> list-b-title;
@@ -2429,6 +2522,7 @@ export component AppWindow inherits Window {
     in property <int> list-b-row-count;
     in property <int> list-b-focus: -1;
     in property <length> list-b-row-height: 44px;
+    in property <length> list-b-raised;
     in-out property <length> list-b-viewport-y;
 
     // The panel
@@ -2509,6 +2603,7 @@ export component AppWindow inherits Window {
     callback previous();
     callback next-mode();
     callback like();
+    callback open-queue();
     in property <bool> liked;
 
     ListScreen {
@@ -2525,6 +2620,7 @@ export component AppWindow inherits Window {
         row-count: root.list-a-row-count;
         focus-index: root.list-a-focus;
         row-height: root.list-a-row-height;
+        raised: root.list-a-raised;
         viewport-y <=> root.list-a-viewport-y;
         bottom-inset: root.has-track || root.bar-text != "" ? Theme.mini-h : 0px;
         row-tapped(i) => {
@@ -2549,6 +2645,7 @@ export component AppWindow inherits Window {
         row-count: root.list-b-row-count;
         focus-index: root.list-b-focus;
         row-height: root.list-b-row-height;
+        raised: root.list-b-raised;
         viewport-y <=> root.list-b-viewport-y;
         bottom-inset: root.has-track || root.bar-text != "" ? Theme.mini-h : 0px;
         row-tapped(i) => {
@@ -2646,6 +2743,9 @@ export component AppWindow inherits Window {
         liked: root.liked;
         like => {
             root.like();
+        }
+        open-queue => {
+            root.open-queue();
         }
         title-run: root.now-title-run;
         title-shift: root.screen == 1 ? root.title-shift : 0px;

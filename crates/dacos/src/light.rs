@@ -15,31 +15,32 @@
 
 use std::path::{Path, PathBuf};
 
+use dacos_ui_model::light_for;
+
 /// Awake, and powered down, as the kernel numbers them (`linux/fb.h`).
 const AWAKE: &str = "0";
 const ASLEEP: &str = "4";
 /// For a light found at nothing: there is no other way to know its level.
 const USUAL: u32 = 60;
 
-/// The light's strengths in use: full, and the least that a page can still
-/// be read by (a guess, until it has been seen on the player). No level of
-/// the brightness bar is darker than that, or there would be no seeing the
-/// way back.
+/// The light's strengths in use: full, and the least, which only the song on
+/// a dark screen goes down to. A screen in use has more, or it is taken for
+/// one that did not come on (`dacos_ui_model::light_for`).
 const FULL: u32 = 101;
 const LEAST: u32 = 5;
 
-/// The strength for a level of the brightness bar, 0 to 100. The eye tells
+/// The strength for a light of 0 to 100. The eye tells
 /// dim lights apart far better than bright ones, so the strength goes up
-/// with the square of the level: the middle of the bar looks like the middle.
+/// with the square of the level: the middle looks like the middle.
 pub fn strength_of(level: u8) -> u32 {
     let level = u32::from(level.min(100));
     LEAST + ((FULL - LEAST) * level * level + 5_000) / 10_000
 }
 
-/// The level whose strength is nearest to `strength`.
-pub fn level_of(strength: u32) -> u8 {
+/// Where the brightness bar is for the light nearest to `strength`.
+pub fn bar_of(strength: u32) -> u8 {
     (0..=100)
-        .min_by_key(|&level| strength_of(level).abs_diff(strength))
+        .min_by_key(|&bar| strength_of(light_for(bar)).abs_diff(strength))
         .unwrap_or(0)
 }
 
@@ -228,15 +229,18 @@ mod tests {
     fn the_bar_goes_from_readable_to_full_and_back_again() {
         assert_eq!((strength_of(0), strength_of(100)), (LEAST, FULL));
         assert_eq!(strength_of(50), 29, "not half: the middle to the eye");
-        for level in 0..100u8 {
-            assert!(strength_of(level) <= strength_of(level + 1));
+        // What the bar gives: never as little as the song may have.
+        let in_use = |bar: u8| strength_of(light_for(bar));
+        assert_eq!((in_use(0), in_use(50), in_use(100)), (12, 34, FULL));
+        for bar in 0..100u8 {
+            assert!(strength_of(bar) <= strength_of(bar + 1));
+            assert!(in_use(bar) <= in_use(bar + 1));
             // As near as the light's own steps allow.
-            let back = level_of(strength_of(level));
-            assert_eq!(strength_of(back), strength_of(level));
+            assert_eq!(in_use(bar_of(in_use(bar))), in_use(bar));
         }
         // The stock player's own setting, and a light that is out.
-        assert_eq!(level_of(35), 56);
-        assert_eq!(level_of(0), 0);
+        assert_eq!(in_use(bar_of(35)), 35);
+        assert_eq!(bar_of(0), 0);
     }
 
     #[test]

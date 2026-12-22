@@ -433,7 +433,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(film) = boot.as_mut() {
             if film.advance(elapsed_ms) || warm_up > 0 {
                 warm_up = warm_up.saturating_sub(1);
-                to_window(&mut pixels, film.frame(), ui.app().brightness());
+                to_window(&mut pixels, film.frame(), ui.app().light());
                 window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;
             } else {
                 window.update();
@@ -505,7 +505,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                 app if ui.shows_song() => app.song_light(),
                 app if app.dimmed() => app.dimmed_light(),
                 _ if let Some(light) = ui.waking_light() => light,
-                app => app.brightness(),
+                app => app.light(),
             };
             to_window(&mut pixels, ui.frame(), brightness);
             window.update_with_buffer(&pixels, WIDTH, HEIGHT)?;

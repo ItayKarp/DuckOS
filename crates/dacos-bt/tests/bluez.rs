@@ -1008,6 +1008,7 @@ fn silent(how: Silent) -> (Arc<Mutex<Model>>, BluezBluetooth, Service, Heard) {
     service.send(Request::Play {
         queue: vec![a_song()],
         start: 0,
+        up: 0,
     });
     (model, radio, service, heard)
 }
@@ -1115,6 +1116,7 @@ fn a_song_goes_on_when_another_device_is_chosen() {
     service.send(Request::Play {
         queue: vec![a_song()],
         start: 0,
+        up: 0,
     });
     let goes_to = |who: &str| {
         let heard = heard.lock().unwrap();

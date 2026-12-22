@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dacos_audio::{End, Output, Request, Samples, Service, Status, Volume};
+use dacos_ui_model::{Edit, Order, PlayMode};
 
 fn wav(name: &str, seconds: f64) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dacos-service-{}", std::process::id()));
@@ -112,6 +113,7 @@ fn a_queue_plays_through_and_stops_at_its_end() {
     service.send(Request::Play {
         queue: queue.clone(),
         start: 0,
+        up: 0,
     });
     let mut played = Vec::new();
     wait(&service, "the queue to finish", |_| {
@@ -162,7 +164,11 @@ fn pause_next_previous_and_volume() {
     let queue = vec![wav("s1.wav", 30.0), wav("s2.wav", 30.0)];
     // 1,152 samples a block at 8 kHz is 144 ms of sound, accepted in 5 ms.
     let (service, seen) = service(5, Volume::new(19, 20));
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     wait(&service, "it to start", |s| s.playing && s.position_ms > 0);
 
     service.send(Request::Toggle);
@@ -225,6 +231,7 @@ fn every_play_is_reported_with_how_it_ended() {
     service.send(Request::Play {
         queue: queue.clone(),
         start: 0,
+        up: 0,
     });
     wait(&service, "it to get going", |s| s.position_ms > 3_500);
 
@@ -261,6 +268,7 @@ fn every_play_is_reported_with_how_it_ended() {
     service.send(Request::Play {
         queue: vec![queue[0].clone()],
         start: 0,
+        up: 0,
     });
     wait(&service, "the new queue", |s| {
         s.plays == 2 && s.playing && s.position_ms > 0
@@ -295,6 +303,7 @@ fn unplayable_files_are_passed_over_and_reported() {
     service.send(Request::Play {
         queue: vec![junk, good],
         start: 0,
+        up: 0,
     });
     let mut played = Vec::new();
     wait(&service, "both to be dealt with", |_| {
@@ -352,6 +361,7 @@ fn sound_that_will_not_start_fails_one_track_and_not_the_queue() {
     service.send(Request::Play {
         queue: queue.clone(),
         start: 1,
+        up: 0,
     });
     let status = wait(&service, "the error", |s| s.error.is_some());
     assert!(!status.loaded);
@@ -410,7 +420,11 @@ fn sound_that_stops_being_taken_stops_playing_there() {
     let queue: Vec<PathBuf> = (0..3)
         .map(|n| wav(&format!("breaks-{n}.wav"), 0.5))
         .collect();
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     let status = wait(&service, "the error", |s| s.error.is_some());
     assert!(!status.loaded, "nothing goes on playing");
     assert_eq!(status.index, 0, "and the next track is not started");
@@ -435,7 +449,11 @@ fn files_that_cannot_be_read_are_passed_over_only_so_far() {
     }
     queue.push(wav("after-much-junk.wav", 0.1));
     let (service, seen) = service(0, Volume::new(5, 10));
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     wait(&service, "the error", |s| s.error.is_some());
     std::thread::sleep(Duration::from_millis(50));
     let played = service.take_played();
@@ -464,6 +482,7 @@ fn a_card_that_would_not_open_is_tried_again_at_the_next_play() {
     service.send(Request::Play {
         queue: vec![track.clone(), track.clone()],
         start: 0,
+        up: 0,
     });
     wait(&service, "the error", |s| s.error.is_some());
     std::thread::sleep(Duration::from_millis(50));
@@ -477,6 +496,7 @@ fn a_card_that_would_not_open_is_tried_again_at_the_next_play() {
     service.send(Request::Play {
         queue: vec![track],
         start: 0,
+        up: 0,
     });
     let mut played = Vec::new();
     wait(&service, "the track to play", |_| {
@@ -496,6 +516,7 @@ fn a_card_that_cannot_be_opened_is_an_error_not_a_hang() {
     service.send(Request::Play {
         queue: vec![wav("no-card.wav", 0.1)],
         start: 0,
+        up: 0,
     });
     let status = wait(&service, "the error", |s| s.error.is_some());
     assert!(!status.loaded);
@@ -508,6 +529,7 @@ fn volume_steps_that_wait_are_taken_together_and_in_order() {
     service.send(Request::Play {
         queue: vec![wav("v1.wav", 30.0)],
         start: 0,
+        up: 0,
     });
     wait(&service, "it to start", |s| s.playing && s.position_ms > 0);
     for _ in 0..30 {
@@ -567,6 +589,7 @@ fn a_held_volume_key_leaves_the_playing_thread_its_time() {
     service.send(Request::Play {
         queue: vec![wav("held.wav", 600.0)],
         start: 0,
+        up: 0,
     });
     wait(&service, "it to start", |s| s.position_ms > 0);
     let before = seen.lock().unwrap().levels.len();
@@ -609,6 +632,7 @@ fn the_last_track_can_be_played_again_once_it_has_ended() {
             service.send(Request::Play {
                 queue: queue.clone(),
                 start: last,
+                up: 0,
             });
             for times in 1..=3 {
                 wait(&service, "the end", |s| {
@@ -642,7 +666,6 @@ fn the_last_track_can_be_played_again_once_it_has_ended() {
 
 #[test]
 fn loop_shuffle_and_loop_one_go_on_at_the_end() {
-    use dacos_ui_model::PlayMode;
     let queue = vec![wav("m1.wav", 0.2), wav("m2.wav", 0.2), wav("m3.wav", 0.2)];
     for mode in [PlayMode::Loop, PlayMode::Shuffle, PlayMode::LoopOne] {
         let (service, seen) = service(1, Volume::new(10, 20));
@@ -650,6 +673,7 @@ fn loop_shuffle_and_loop_one_go_on_at_the_end() {
         service.send(Request::Play {
             queue: queue.clone(),
             start: 1,
+            up: 0,
         });
         let mut played = Vec::new();
         wait(&service, "seven plays", |_| {
@@ -700,6 +724,7 @@ fn a_loop_of_files_that_cannot_be_played_ends() {
         service.send(Request::Play {
             queue: queue.clone(),
             start: 0,
+            up: 0,
         });
         wait(&service, "it to give up", |s| {
             s.plays == 1 && !s.loaded && s.error.is_some()
@@ -763,7 +788,11 @@ fn starting(service: &Service, seen: &Arc<Mutex<Seen>>) {
     let queue: Vec<PathBuf> = (0..8)
         .map(|n| wav(&format!("slow-{n}.wav"), 30.0))
         .collect();
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     let asked = Instant::now();
     while seen.lock().unwrap().starts == 0 {
         assert!(asked.elapsed() < Duration::from_secs(5), "never started");
@@ -826,6 +855,48 @@ fn skips_that_wait_are_one_jump() {
 }
 
 #[test]
+fn a_step_goes_to_a_neighbour_from_anywhere_or_does_nothing() {
+    let queue = vec![wav("step1.wav", 30.0), wav("step2.wav", 30.0)];
+    let (service, _seen) = service(5, Volume::new(5, 10));
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
+    wait(&service, "it to get going", |s| s.position_ms > 0);
+    service.send(Request::Step(true));
+    // Well into it, a step back is still to the one before.
+    let far = wait(&service, "the second", |s| {
+        s.index == 1 && s.position_ms > 3_500
+    });
+    // There is none after it: it plays on.
+    service.send(Request::Step(true));
+    let on = wait(&service, "it to play on", |s| {
+        s.position_ms > far.position_ms + 1_000
+    });
+    assert!(on.playing && on.index == 1);
+    service.send(Request::Step(false));
+    wait(&service, "the first", |s| {
+        s.index == 0 && s.playing && s.position_ms > 0
+    });
+    let ends: Vec<_> = service
+        .take_played()
+        .into_iter()
+        .map(|p| (p.index, p.end))
+        .collect();
+    assert_eq!(ends, [(0, End::Skipped), (1, End::Skipped)]);
+
+    // At rest after the end of the queue it goes back too, and plays.
+    service.send(Request::Next);
+    service.send(Request::Next);
+    wait(&service, "the end", |s| !s.loaded && s.index == 1);
+    service.send(Request::Step(false));
+    wait(&service, "the first again", |s| {
+        s.index == 0 && s.playing && s.position_ms > 0
+    });
+}
+
+#[test]
 fn an_output_that_does_not_answer_is_left_behind_and_the_play_still_counts() {
     /// Plays a little, and then takes a block and never returns, as far as
     /// the test is concerned.
@@ -868,6 +939,7 @@ fn an_output_that_does_not_answer_is_left_behind_and_the_play_still_counts() {
     service.send(Request::Play {
         queue: vec![song.clone()],
         start: 0,
+        up: 0,
     });
     let mut heard = 0;
     wait(&service, "it to stick", |s| {
@@ -900,6 +972,8 @@ fn a_queue_from_before_waits_where_it_was_and_goes_on_from_there() {
         start: 1,
         order: Vec::new(),
         position_ms: 7_000,
+        next: 0,
+        extra: false,
     });
     let status = wait(&service, "it to be taken up", |s| s.plays == 1);
     assert!(status.loaded && !status.playing);
@@ -926,6 +1000,8 @@ fn a_queue_from_before_waits_where_it_was_and_goes_on_from_there() {
         start: 0,
         order: Vec::new(),
         position_ms: 60_000,
+        next: 0,
+        extra: false,
     });
     service.send(Request::Toggle);
     let status = wait(&service, "it to play", |s| s.plays == 2 && s.length_ms > 0);
@@ -1072,7 +1148,11 @@ fn place(first: i16) -> u32 {
 fn a_place_in_a_song_is_gone_to_and_the_song_goes_on_from_there() {
     let (service, given) = listening();
     let queue = vec![wav("place-1.wav", 60.0), wav("place-2.wav", 60.0)];
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     wait(&service, "it to play", |s| s.position_ms > 300);
 
     // Forwards and back, and to its very beginning. What is heard there is
@@ -1080,7 +1160,9 @@ fn a_place_in_a_song_is_gone_to_and_the_song_goes_on_from_there() {
     for (count, to) in [(1, 40_000), (2, 12_345), (3, 0)] {
         service.send(seek(0, to));
         let status = wait(&service, "the place", |s| {
-            s.seeks == count && given.lock().unwrap().first.is_some()
+            // The place is told a moment before the sound begins there.
+            let given = given.lock().unwrap();
+            s.seeks == count && given.starts > count as u32 && given.first.is_some()
         });
         let there = status.position_ms;
         assert!(
@@ -1118,7 +1200,11 @@ fn a_place_in_a_song_is_gone_to_and_the_song_goes_on_from_there() {
 fn a_paused_song_waits_at_the_place_it_was_sent_to() {
     let (service, given) = listening();
     let queue = vec![wav("still-1.wav", 30.0), wav("still-2.wav", 1.0)];
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     wait(&service, "it to play", |s| s.position_ms > 300);
     service.send(Request::Toggle);
     wait(&service, "the pause", |s| !s.playing);
@@ -1163,6 +1249,7 @@ fn a_place_in_a_song_that_is_no_longer_on_is_nothing() {
     service.send(Request::Play {
         queue: queue.clone(),
         start: 0,
+        up: 0,
     });
     service.send(Request::Next);
     service.send(seek(0, 20_000));
@@ -1170,7 +1257,11 @@ fn a_place_in_a_song_that_is_no_longer_on_is_nothing() {
     assert_eq!(status.index, 1);
     assert!(status.position_ms < 5_000, "{status:?}");
     // Nor in another queue.
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     service.send(seek(0, 20_000));
     let status = wait(&service, "the request", |s| s.seeks == 2);
     assert!(status.position_ms < 5_000, "{status:?}");
@@ -1180,7 +1271,11 @@ fn a_place_in_a_song_that_is_no_longer_on_is_nothing() {
 fn a_song_is_not_left_at_its_end_while_a_place_in_it_is_chosen() {
     let (service, given) = listening();
     let queue = vec![wav("stay-1.wav", 1.0), wav("stay-2.wav", 30.0)];
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     service.send(Request::Stay(true));
     let at_end = |s: &Status| s.position_ms == 1_000;
     wait(&service, "its end", at_end);
@@ -1207,4 +1302,170 @@ fn a_song_is_not_left_at_its_end_while_a_place_in_it_is_chosen() {
     drop(given);
     let played = service.take_played();
     assert_eq!((played.len(), &played[0].end), (1, &End::Finished));
+}
+
+#[test]
+fn a_track_of_the_queue_is_gone_to_and_the_order_stays() {
+    let queue: Vec<_> = (0..4).map(|n| wav(&format!("go{n}.wav"), 60.0)).collect();
+    let (service, _) = service(2, Volume::new(10, 20));
+    let to = |play, index| Request::GoTo { play, index };
+    service.send(to(0, 1));
+    let status = wait(&service, "the request", |s| s.jumps == 1);
+    assert!(!status.loaded, "there is no queue");
+
+    service.send(Request::Play {
+        queue: queue.clone(),
+        start: 0,
+        up: 0,
+    });
+    wait(&service, "the first", |s| s.position_ms > 0);
+    // Also from a pause: whoever chooses a song wants to hear it.
+    service.send(Request::Toggle);
+    service.send(to(1, 2));
+    let status = wait(&service, "the third", |s| s.jumps == 2 && s.position_ms > 0);
+    assert_eq!((status.index, status.at, status.playing), (2, 2, true));
+
+    // Shuffled, the place is still the queue's, and the order stays.
+    service.send(Request::Mode(PlayMode::Shuffle));
+    let order = wait(&service, "the order", |s| s.order[0] == 2 && s.at == 0).order;
+    service.send(to(1, order[3]));
+    let status = wait(&service, "the last", |s| s.jumps == 3);
+    assert_eq!((status.index, status.at), (order[3], 3));
+    assert_eq!(status.order, order);
+    wait(&service, "it to play", |s| s.position_ms > 0);
+
+    // For another queue, or no place in this one, it is nothing.
+    service.send(to(2, 0));
+    service.send(to(1, 9));
+    let status = wait(&service, "the requests", |s| s.jumps == 5);
+    assert_eq!(status.index, order[3]);
+
+    // What it cut short was left for something else, not skipped.
+    let played = service.take_played();
+    let ends: Vec<_> = played.iter().map(|p| (p.index, p.end.clone())).collect();
+    assert_eq!(ends, [(0, End::Replaced), (2, End::Replaced)]);
+}
+
+/// The request for an edit of a queue that is played in order, as `order`
+/// says it is; which then says how it is after it.
+fn edit(queue: &mut Vec<PathBuf>, order: &mut Order, edit: Edit, new: &[PathBuf]) -> Request {
+    let made = order.edited(queue.len(), &edit).unwrap();
+    order.rearrange(&made);
+    let mut new = new.iter().cloned();
+    let paths = made.before.iter();
+    *queue = paths
+        .map(|before| before.map_or_else(|| new.next().unwrap(), |at| queue[at].clone()))
+        .collect();
+    Request::Edit {
+        queue: queue.clone(),
+        new: made,
+    }
+}
+
+/// A queue of `len` played in order from `start`, as the order of it.
+fn in_order(len: usize, start: usize) -> Order {
+    Order::seen(PlayMode::InOrder, (0..len).collect(), start, 0, false)
+}
+
+#[test]
+fn the_queue_is_changed_while_the_song_that_is_on_plays_on() {
+    let mut queue: Vec<_> = (0..3).map(|n| wav(&format!("ed{n}.wav"), 60.0)).collect();
+    let extra = wav("ed-extra.wav", 60.0);
+    let (service, seen) = service(2, Volume::new(10, 20));
+    service.send(Request::Play {
+        queue: queue.clone(),
+        start: 1,
+        up: 0,
+    });
+    let mut order = in_order(3, 1);
+    let before = wait(&service, "it to play", |s| s.position_ms > 300);
+
+    let tracks = vec![(9, 60_000)];
+    let add = Edit::Add { at: 2, tracks };
+    service.send(edit(
+        &mut queue,
+        &mut order,
+        add,
+        std::slice::from_ref(&extra),
+    ));
+    let first = Edit::Move {
+        from: 3,
+        to: 0,
+        up: false,
+    };
+    service.send(edit(&mut queue, &mut order, first, &[]));
+    service.send(edit(&mut queue, &mut order, Edit::Remove(1), &[]));
+    let status = wait(&service, "the changes", |s| s.plays == 4);
+    assert_eq!((status.index, status.queue_len), (1, 3));
+    assert_eq!((&*status.order, status.next), (&[0, 1, 2][..], 1));
+    assert!(queue[2].ends_with("ed-extra.wav") && queue[0].ends_with("ed2.wav"));
+    assert!(
+        status.position_ms >= before.position_ms,
+        "it did not begin again"
+    );
+    assert!(status.playing);
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            (seen.starts, seen.pauses),
+            (1, 0),
+            "nothing was heard of it"
+        );
+    }
+    assert!(service.take_played().is_empty(), "nor was it left");
+
+    // Its play is told of in the queue as it is now. Up Next stays next.
+    service.send(Request::Previous);
+    let status = wait(&service, "the one before it", |s| {
+        s.index == 0 && s.position_ms > 0
+    });
+    assert_eq!((&*status.order, status.next), (&[0, 2, 1][..], 1));
+    let played = service.take_played();
+    assert_eq!(played.len(), 1);
+    assert_eq!((played[0].play, played[0].index), (4, 1));
+    assert!(played[0].path.ends_with("ed1.wav"));
+
+    // The song of Up Next is played once, and then it is gone.
+    service.send(Request::Next);
+    let status = wait(&service, "Up Next", |s| s.index == 2 && s.position_ms > 0);
+    assert!(status.extra);
+    service.send(Request::Next);
+    let status = wait(&service, "the rest", |s| s.index == 1 && s.position_ms > 0);
+    assert_eq!(
+        (&*status.order, status.next, status.extra),
+        (&[0, 1][..], 0, false)
+    );
+}
+
+#[test]
+fn a_song_added_after_the_end_waits_to_be_played() {
+    let mut queue = vec![wav("end0.wav", 0.1)];
+    let (service, _) = service(0, Volume::new(10, 20));
+    service.send(Request::Play {
+        queue: queue.clone(),
+        start: 0,
+        up: 0,
+    });
+    wait(&service, "the end", |s| s.plays == 1 && !s.loaded);
+    let new = [wav("end1.wav", 0.2)];
+    let tracks = vec![(9, 200)];
+    let mut order = in_order(1, 0);
+    let add = Edit::Add { at: 1, tracks };
+    service.send(edit(&mut queue, &mut order, add, &new));
+    let status = wait(&service, "the new one", |s| s.plays == 2);
+    assert_eq!(
+        (status.index, status.loaded, status.playing),
+        (1, true, false)
+    );
+    service.send(Request::Toggle);
+    let mut played = Vec::new();
+    wait(&service, "it to be played", |_| {
+        played.extend(service.take_played());
+        played.len() == 2
+    });
+    assert_eq!((played[1].play, played[1].index), (2, 1));
+    assert_eq!(
+        (played[1].played_ms, played[1].end.clone()),
+        (200, End::Finished)
+    );
 }

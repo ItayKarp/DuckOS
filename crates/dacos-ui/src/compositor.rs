@@ -79,7 +79,6 @@ pub fn pan(
 ) {
     debug_assert!(out.len() == from.len() && out.len() == to.len());
     let progress = progress.clamp(0.0, 1.0);
-    let shift = (((progress * width as f32) + 0.5) as usize).min(width);
     let fixed = (fixed_rows * width).min(out.len());
 
     let weight = ((progress * 32.0) + 0.5) as u32;
@@ -90,10 +89,91 @@ pub fn pan(
     {
         *out = mix(from, to, weight);
     }
-    let rows = out[fixed..]
+    pan_rows(
+        &mut out[fixed..],
+        &from[fixed..],
+        &to[fixed..],
+        width,
+        leftward,
+        progress,
+    );
+}
+
+/// The same for the foot of the screen alone, from row `top` down: the mini
+/// player of one track giving way to its neighbour's. Above it the screen is
+/// `to`, which goes on as it is, scrolling and all.
+pub fn pan_foot(
+    out: &mut [u16],
+    from: &[u16],
+    to: &[u16],
+    width: usize,
+    leftward: bool,
+    progress: f32,
+    top: usize,
+) {
+    debug_assert!(out.len() == from.len() && out.len() == to.len());
+    let still = (top * width).min(out.len());
+    out[..still].copy_from_slice(&to[..still]);
+    pan_rows(
+        &mut out[still..],
+        &from[still..],
+        &to[still..],
+        width,
+        leftward,
+        progress,
+    );
+}
+
+/// Writes one frame of a screen that was pushed where there is nothing: it
+/// gives a little and comes back.
+///
+/// * `leftward`: which way it was pushed.
+/// * `progress` runs from 0.0 to 1.0; at both it is in its place.
+/// * Rows above `top` stay.
+///
+/// What it uncovers at the side goes on in the colour of its edge.
+pub fn nudge(
+    out: &mut [u16],
+    screen: &[u16],
+    width: usize,
+    leftward: bool,
+    progress: f32,
+    top: usize,
+) {
+    debug_assert!(out.len() == screen.len());
+    let give = (progress.clamp(0.0, 1.0) * std::f32::consts::PI).sin();
+    let shift = ((give * NUDGE as f32 + 0.5) as usize).min(width);
+    let rows = out.chunks_exact_mut(width).zip(screen.chunks_exact(width));
+    for (y, (out, screen)) in rows.enumerate() {
+        if y < top || shift == 0 {
+            out.copy_from_slice(screen);
+        } else if leftward {
+            out[..width - shift].copy_from_slice(&screen[shift..]);
+            out[width - shift..].fill(screen[width - 1]);
+        } else {
+            out[shift..].copy_from_slice(&screen[..width - shift]);
+            out[..shift].fill(screen[0]);
+        }
+    }
+}
+
+/// How far a screen gives that has nowhere to go, in pixels.
+const NUDGE: usize = 24;
+
+/// Rows of `from` going off to one side, and those of `to` coming after them.
+fn pan_rows(
+    out: &mut [u16],
+    from: &[u16],
+    to: &[u16],
+    width: usize,
+    leftward: bool,
+    progress: f32,
+) {
+    let shift = (((progress.clamp(0.0, 1.0) * width as f32) + 0.5) as usize).min(width);
+    let rows = out
         .chunks_exact_mut(width)
-        .zip(from[fixed..].chunks_exact(width))
-        .zip(to[fixed..].chunks_exact(width));
+        .zip(from.chunks_exact(width))
+        .zip(to.chunks_exact(width));
     for ((out, from), to) in rows {
         let stays = width - shift;
         if leftward {
@@ -431,6 +511,46 @@ mod tests {
             let (out, from, to) = (&out[row.clone()], &from[row.clone()], &to[row]);
             assert_eq!(out[2..], from[..6], "the old screen, gone 2 to the right");
             assert_eq!(out[..2], to[6..], "the new one's right edge behind it");
+        }
+    }
+
+    #[test]
+    fn a_pan_of_the_foot_leaves_what_is_over_it_alone() {
+        let (from, to) = buffers();
+        let mut out = vec![0u16; W * H];
+        let foot = (H - 1) * W;
+        for leftward in [true, false] {
+            pan_foot(&mut out, &from, &to, W, leftward, 0.25, H - 1);
+            assert_eq!(out[..foot], to[..foot], "as it is now");
+            let (out, from, to) = (&out[foot..], &from[foot..], &to[foot..]);
+            if leftward {
+                assert_eq!((&out[..6], &out[6..]), (&from[2..], &to[..2]));
+            } else {
+                assert_eq!((&out[2..], &out[..2]), (&from[..6], &to[6..]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_nudged_screen_gives_and_comes_back() {
+        const WIDE: usize = 60;
+        let screen: Vec<u16> = (0..2 * WIDE as u16).collect();
+        let mut out = vec![0u16; screen.len()];
+        for leftward in [true, false] {
+            for end in [0.0, 1.0] {
+                nudge(&mut out, &screen, WIDE, leftward, end, 1);
+                assert_eq!(out, screen);
+            }
+            nudge(&mut out, &screen, WIDE, leftward, 0.5, 1);
+            assert_eq!(out[..WIDE], screen[..WIDE], "above it nothing moves");
+            let (out, screen) = (&out[WIDE..], &screen[WIDE..]);
+            if leftward {
+                assert_eq!(out[..WIDE - NUDGE], screen[NUDGE..]);
+                assert!(out[WIDE - NUDGE..].iter().all(|&p| p == screen[WIDE - 1]));
+            } else {
+                assert_eq!(out[NUDGE..], screen[..WIDE - NUDGE]);
+                assert!(out[..NUDGE].iter().all(|&p| p == screen[0]));
+            }
         }
     }
 

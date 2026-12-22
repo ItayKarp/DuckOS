@@ -143,7 +143,11 @@ fn tracks_of_one_kind_follow_each_other_with_nothing_between() {
         wav("three.wav", 8_000, 0.1),
     ];
     let (service, heard) = service(false);
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     let played = played(&service, 3);
     assert_eq!(
         ends(&played),
@@ -167,7 +171,11 @@ fn a_track_of_another_rate_starts_the_output_again() {
         wav("fast-too.wav", 16_000, 0.1),
     ];
     let (service, heard) = service(false);
-    service.send(Request::Play { queue, start: 0 });
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
     played(&service, 3);
     let heard = heard.lock().unwrap();
     assert_eq!(
@@ -192,6 +200,7 @@ fn the_next_track_is_opened_before_the_one_on_ends() {
     service.send(Request::Play {
         queue: vec![first, second.clone()],
         start: 0,
+        up: 0,
     });
     let start = Instant::now();
     while service.status().position_ms == 0 {
@@ -220,6 +229,7 @@ fn a_skip_or_a_new_queue_is_not_played_from_what_was_opened_ahead() {
     service.send(Request::Play {
         queue: queue.clone(),
         start: 0,
+        up: 0,
     });
     std::thread::sleep(Duration::from_millis(100));
     // Next takes the track opened ahead; it starts the output again, as
@@ -231,6 +241,7 @@ fn a_skip_or_a_new_queue_is_not_played_from_what_was_opened_ahead() {
     service.send(Request::Play {
         queue: vec![queue[2].clone(), queue[0].clone()],
         start: 1,
+        up: 0,
     });
     let played = played(&service, 3);
     assert_eq!(
@@ -257,6 +268,7 @@ fn one_track_looped_goes_round_with_no_break() {
     service.send(Request::Play {
         queue: vec![wav("round.wav", 8_000, 0.1)],
         start: 0,
+        up: 0,
     });
     let played = played(&service, 3);
     service.send(Request::Toggle);

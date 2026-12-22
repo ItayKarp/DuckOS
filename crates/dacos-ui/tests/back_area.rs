@@ -62,14 +62,17 @@ fn the_back_mark_on_now_playing_is_easy_to_hit() {
         assert!(on_now_playing(&ui), "the mini player opens it again");
     }
 
-    // Outside it, nothing: the right of the top, the art, the title.
-    for (x, y) in [
-        (200.0, 10.0),
-        (130.0, 35.0),
-        (60.0, 80.0),
-        (120.0, 150.0),
-        (60.0, 215.0),
-    ] {
+    // The right half is the queue's, just as large.
+    for (x, y) in [(200.0, 10.0), (130.0, 35.0), (219.0, 37.0), (125.0, 66.0)] {
+        tap(&mut ui, x, y);
+        let queue = ui.app().page().list().is_some_and(|l| l.is_queue());
+        assert!(queue, "a tap at {x},{y} opens the queue");
+        tap(&mut ui, 100.0, 300.0);
+        assert!(on_now_playing(&ui));
+    }
+
+    // Outside them, nothing: the art, the title.
+    for (x, y) in [(60.0, 80.0), (180.0, 80.0), (120.0, 150.0), (60.0, 215.0)] {
         tap(&mut ui, x, y);
         assert!(on_now_playing(&ui), "a tap at {x},{y} does nothing");
     }

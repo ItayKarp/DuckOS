@@ -42,6 +42,9 @@ const KEY_POLL_OFF: Duration = Duration::from_millis(20);
 
 /// The brightness is kept once it has been left alone this long.
 const KEEP_AFTER_MS: f64 = 1_000.0;
+/// How much of the screen's foot has its swipes logged: the mini player and
+/// a little over it.
+const FOOT: f32 = 70.0;
 
 /// One pass through the interface: when (ms from its start) and what is pressed.
 const TOUR: &[(u32, Button, Press)] = &[
@@ -415,13 +418,22 @@ pub fn tour(
     })
 }
 
+/// The time of day in a log, from the wall clock in ms: `22:57:30.412`.
+fn time_of_day(wall_ms: f64, ahead_s: i32) -> String {
+    let day = (wall_ms as i64 + i64::from(ahead_s) * 1000).rem_euclid(86_400_000);
+    let (s, ms) = (day / 1000, day % 1000);
+    format!("{}:{:02}:{:02}.{ms:03}", s / 3600, s / 60 % 60, s % 60)
+}
+
 /// The interface driven by real keys for up to `seconds`, drawing to `screen`.
 ///
 /// `now_ms` is a steady clock for pacing; `wall_ms` is the wall clock, the
 /// one key edges are stamped with. Holding both volume keys ends it early.
 ///
 /// Without `seconds` it goes on until the listener turns the player off, and
-/// nothing of what they press is logged.
+/// of what they press only Power is logged, with the time: the screen was
+/// seen to go off by itself, and it could not be told whether the button or
+/// DACOS did it (2026-12-22).
 /// Every edge is passed to `log` as text, but for what is done on the
 /// keyboard: where a finger went there is what it typed, and that is a
 /// password.
@@ -457,13 +469,20 @@ pub fn live(
     let mut lit = true;
     // The screen is on, or off with the song on it: as last logged.
     let mut shown = (true, false);
+    // What switched the screen last.
+    let mut cause = "DACOS";
+    // The last picture was black all over, which none should be.
+    let mut black = false;
+    // Since when Power is held.
+    let mut power_down: Option<f64> = None;
     let mut brightness = ui.app().brightness();
     // Since when it is at a level that has not been kept.
     let mut unkept: Option<f64> = None;
     // How bright the light is: less than that just before the screen goes off.
-    let mut light = brightness;
+    let mut light = ui.app().light();
     // The finger went down on the keyboard.
     let mut typed = false;
+    let mut at_foot = None;
     let typing = |ui: &Ui| matches!(ui.app().page(), dacos_ui_model::Page::Keyboard(_));
     loop {
         let tick_start = now_ms();
@@ -510,6 +529,27 @@ pub fn live(
                 Button::VolumeDown => volume_down = edge.down,
                 _ => {}
             }
+            if button == Button::Power {
+                if edge.down {
+                    power_down = Some(edge.at_ms);
+                } else {
+                    let ahead = ui.app().clock().map_or(0, |clock| clock.offset_s);
+                    let held = match power_down.take() {
+                        Some(down) => format!("held {:.0} ms", edge.at_ms - down),
+                        None => "not seen going down".to_string(),
+                    };
+                    let signals = match keys.power_signals() {
+                        Some(count) => format!("; {count} signals so far"),
+                        None => String::new(),
+                    };
+                    log(&format!(
+                        "{} Power let go, {held}, noticed after {:.0} ms{signals}",
+                        time_of_day(edge.at_ms, ahead),
+                        wall_ms() - edge.at_ms,
+                    ));
+                }
+            }
+            let was_on = ui.app().screen_on();
             let press = if edge.down {
                 presses += 1;
                 detector.down(button, tick_start as u64, ui.app().context())
@@ -520,12 +560,45 @@ pub fn live(
                 ui.button(button, press);
                 answering.get_or_insert(edge.at_ms);
             }
+            if ui.app().screen_on() != was_on {
+                cause = "a button";
+            }
         }
         if volume_up && volume_down && seconds.is_some() {
             log("both volume keys held: ending");
             break;
         }
         for contact in touches.contacts() {
+            // Where the mini player is, and a little over it: which swipes
+            // there are not taken as meant can only be told from this. Not
+            // on the keyboard, whose keys are nobody's business.
+            match contact.kind {
+                dacos_ui::Touch::Down => {
+                    let foot = seconds.is_none()
+                        && contact.y >= dacos_ui::HEIGHT as f32 - FOOT
+                        && !typing(ui);
+                    at_foot = foot.then(|| (contact, ui.app().player_state().queue_index));
+                }
+                dacos_ui::Touch::Move => {}
+                dacos_ui::Touch::Up => {
+                    if let Some((from, song)) = at_foot.take()
+                        && (contact.x - from.x).abs().max((contact.y - from.y).abs()) > 10.0
+                    {
+                        let ahead = ui.app().clock().map_or(0, |clock| clock.offset_s);
+                        log(&format!(
+                            "{} a finger from {:.0},{:.0} to {:.0},{:.0} in {:.0} ms, at song {} of {}",
+                            time_of_day(contact.at_ms, ahead),
+                            from.x,
+                            from.y,
+                            contact.x,
+                            contact.y,
+                            contact.at_ms - from.at_ms,
+                            song + 1,
+                            ui.app().player_state().queue_len,
+                        ));
+                    }
+                }
+            }
             if contact.kind == dacos_ui::Touch::Move {
                 if let Some(before) = moved_at.replace(contact.at_ms) {
                     note(&mut moves, contact.at_ms - before);
@@ -546,7 +619,11 @@ pub fn live(
                 presses += 1;
                 answering.get_or_insert(contact.at_ms);
             }
+            let was_on = ui.app().screen_on();
             ui.touch(contact.kind, contact.x, contact.y);
+            if ui.app().screen_on() != was_on {
+                cause = "a touch";
+            }
         }
         for (button, press) in detector.poll(tick_start as u64) {
             ui.button(button, press);
@@ -571,13 +648,18 @@ pub fn live(
         // Off but for the song, the panel goes on showing that. It is not
         // put out while the song is still to be drawn, nor lit before.
         let song = !on && (ui.shows_song() || (lit && ui.app().staying_song().is_some()));
+        let mut say = None;
         if (on, song) != shown {
             shown = (on, song);
-            log(match shown {
+            let what = match shown {
                 (true, _) => "screen on",
                 (_, true) => "the song on a dark screen",
                 _ => "screen off",
-            });
+            };
+            let ahead = ui.app().clock().map_or(0, |clock| clock.offset_s);
+            let time = time_of_day(wall_ms(), ahead);
+            say = Some(format!("{time} {what}: {cause}"));
+            cause = "DACOS";
         }
         if (on || song) != lit {
             lit = on || song;
@@ -590,22 +672,40 @@ pub fn live(
             let next = if song {
                 ui.app().song_light()
             } else {
-                brightness
+                ui.app().light()
             };
             if !on && light != next {
                 light = next;
                 let _ = screen.brightness(light);
             }
         }
+        // Only now: the log is on the card, which may take its time.
+        if let Some(line) = say {
+            log(&line);
+        }
         // While it is off time still passes (the music, the volume), but
         // there is nothing to show a picture on.
         let changed = (ui.advance(step.max(1)) || must_draw) && lit;
+        if on && !ui.app().screen_on() {
+            cause = "left alone";
+        }
+        // It goes off by itself just now, and has been drawn black: that is
+        // not to be seen, as the light is still on.
+        let goes_off = !ui.app().screen_on() && ui.app().staying_song().is_none();
+        let changed = changed && !goes_off;
         began = changed && ui.motion_began();
         let rendered = now_ms();
         let spent = cost::so_far().since(before);
         ticks += 1;
         if changed {
             must_draw = false;
+            let is_black = ui.frame().iter().all(|&pixel| pixel == 0);
+            if is_black && !black {
+                let ahead = ui.app().clock().map_or(0, |clock| clock.offset_s);
+                let time = time_of_day(wall_ms(), ahead);
+                log(&format!("{time} a black picture on a lit screen"));
+            }
+            black = is_black;
             let (copied, flipped) = screen.present(ui.frame())?;
             if let Some((track, bare)) = ui.dark_song() {
                 // The only picture for minutes: it has to arrive.
@@ -677,7 +777,7 @@ pub fn live(
         } else if let Some(light) = ui.waking_light() {
             light
         } else {
-            brightness
+            ui.app().light()
         };
         if due != light {
             light = due;
@@ -741,6 +841,7 @@ mod panel {
     use std::time::{Duration, Instant};
 
     use dacos_ui::{HEIGHT, WIDTH};
+    use dacos_ui_model::light_for;
 
     use super::Screen;
     use crate::light::{self, Light};
@@ -976,9 +1077,9 @@ mod panel {
             let kept = kept.and_then(|text| text.trim().parse::<u8>().ok());
             self.brightness_file = Some(file);
             let Some(level) = kept.filter(|&level| level <= 100) else {
-                return light::level_of(self.light.wanted());
+                return light::bar_of(self.light.wanted());
             };
-            if let Err(why) = self.light.set(light::strength_of(level)) {
+            if let Err(why) = self.light.set(light::strength_of(light_for(level))) {
                 println!("the brightness: {why}");
             }
             level
@@ -1663,6 +1764,59 @@ mod tests {
     }
 
     #[test]
+    fn the_log_says_when_power_was_pressed_and_why_the_screen_went_off() {
+        use crate::keys::KEY_POWER;
+        let library = demo::library();
+        let app = App::new(catalog(&library, None, NOW, 0), Box::new(FakePlayer::new()))
+            .with_screen_off_after(Some(15), Box::new(|_| ()));
+        let mut ui = Ui::new(app).unwrap();
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let press = |at: f64| [(at, KEY_POWER, true), (at + 60.0, KEY_POWER, false)];
+        // On, off two seconds later, and on and off within one look.
+        let mut presses = [press(20_000.0), press(22_000.0)].concat();
+        presses.extend([(25_000.0, KEY_POWER, true), (25_000.0, KEY_POWER, false)].repeat(2));
+        let mut keys = Script(presses, clock.clone());
+        let mut lines = Vec::new();
+        // Local time is not known here, so that it is UTC: 22:57 and on.
+        let wall = 82_620_000.0;
+        let sleeper = clock.clone();
+        live(
+            &mut ui,
+            &mut Switched::default(),
+            &mut keys,
+            &mut crate::touch::NoTouch,
+            Some(27),
+            || clock.get(),
+            || clock.get(),
+            |d| sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0),
+            |line| lines.push(line.to_string()),
+            "test",
+        )
+        .unwrap();
+        lines.retain(|line| line.contains("screen o") || line.contains("Power let go"));
+        let said: Vec<&str> = lines
+            .iter()
+            .map(|line| line.split_once(' ').unwrap().1)
+            .map(|line| line.split(", noticed").next().unwrap())
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "screen off: left alone",
+                "Power let go, held 60 ms",
+                "screen on: a button",
+                "Power let go, held 60 ms",
+                "screen off: a button",
+                "Power let go, held 0 ms",
+                "Power let go, held 0 ms",
+            ]
+        );
+        assert!(lines[1].starts_with("0:00:20.060 "), "{lines:?}");
+        assert_eq!(time_of_day(wall + 30_412.0, 0), "22:57:30.412");
+        assert_eq!(time_of_day(wall + 30_412.0, 7_200), "0:57:30.412");
+    }
+
+    #[test]
     fn left_alone_the_screen_dims_and_goes_off_and_comes_back_as_bright() {
         use crate::keys::KEY_POWER;
         let library = demo::library();
@@ -1673,8 +1827,8 @@ mod tests {
         let (screen, report) = by_keys(&mut ui, keys, 22);
         assert_eq!(
             screen.0,
-            ["picture", "set", "picture", "off", "set", "on", "picture"],
-            "dimmed, off, the old brightness for when it is on again"
+            ["picture", "set", "off", "set", "on", "picture"],
+            "dimmed, off with no black picture before, the old brightness for when it is on again"
         );
         assert_eq!(report.ending, None);
     }
@@ -1746,7 +1900,7 @@ mod tests {
             "test",
         )
         .unwrap();
-        let dimmed = screen.0.iter().position(|s| s == "light 25").unwrap();
+        let dimmed = screen.0.iter().position(|s| s == "light 27").unwrap();
         let after: Vec<&str> = screen.0[dimmed..].iter().map(String::as_str).collect();
         let dark = after.iter().position(|&s| s == "light 0").unwrap();
         assert_eq!(after[dark - 1], "picture", "the song, then the light");
@@ -1756,8 +1910,8 @@ mod tests {
             [
                 "light 0", // and nothing for 25 seconds
                 "picture", // the next song
-                "picture", // black, paused
-                "off", "light 75", // as it is to come on again
+                // Paused, it goes off, and no black picture is sent before.
+                "off", "light 77", // as it is to come on again
                 "on", "light 0", "picture", // the music goes on
             ]
         );
@@ -1770,7 +1924,7 @@ mod tests {
         assert!(levels.len() > 10, "{levels:?}");
         assert!(levels[0] < 15, "{levels:?}");
         assert!(levels.windows(2).all(|w| w[0] < w[1] && w[1] - w[0] < 15));
-        assert_eq!(levels.last(), Some(&75));
+        assert_eq!(levels.last(), Some(&77));
         assert!(after[woken..].iter().filter(|&&s| s == "picture").count() > 10);
         assert!(!after[woken..].iter().any(|&s| s == "on" || s == "off"));
     }
@@ -1825,13 +1979,10 @@ mod tests {
                 .iter()
                 .filter_map(|s| s.strip_prefix("light ")?.parse().ok())
                 .collect();
-            if set == 0 {
-                assert_eq!(levels, [], "it is as low already");
-                return;
-            }
             assert_eq!(levels[0], 0, "{levels:?}");
             assert!(levels.is_sorted(), "{levels:?}");
-            assert_eq!(levels.last(), Some(&set), "{levels:?}");
+            let lit = dacos_ui_model::light_for(set);
+            assert_eq!(levels.last(), Some(&lit), "{levels:?}");
         }
     }
 
@@ -1976,7 +2127,7 @@ mod tests {
             .filter_map(|s| s.strip_prefix("light ")?.parse().ok())
             .collect();
         assert!(down.len() > 5 && down.windows(2).all(|w| w[0] > w[1]));
-        assert_eq!(down.last(), Some(&30));
+        assert_eq!(down.last(), Some(&dacos_ui_model::light_for(30)));
         assert_eq!((ui.app().song_light(), ui.app().brightness()), (60, 30));
     }
 
@@ -1989,6 +2140,67 @@ mod tests {
             self.0.retain(|c| c.at_ms > now);
             due
         }
+    }
+
+    /// Running for good, the log has the swipes at the foot of the screen, and
+    /// no other touch.
+    #[test]
+    fn the_log_has_the_swipes_at_the_foot_of_the_screen() {
+        use crate::touch::Contact;
+        use dacos_ui::Touch;
+
+        /// It fails after a while, which ends a run that has no end.
+        struct Failing(std::rc::Rc<Cell<f64>>);
+        impl Screen for Failing {
+            fn present(&mut self, _: &[u16]) -> Result<(Duration, Duration), String> {
+                match self.0.get() > 5_000.0 {
+                    true => Err("enough".into()),
+                    false => Ok((Duration::ZERO, Duration::ZERO)),
+                }
+            }
+            fn describe(&self) -> String {
+                "fails".into()
+            }
+        }
+
+        let app = App::new(dacos_ui_model::catalog::demo(), Box::new(FakePlayer::new()));
+        let mut ui = Ui::new(app).unwrap();
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let touch = |at_ms: f64, from: (f32, f32), to: (f32, f32)| {
+            let (down, along, up) = (Touch::Down, Touch::Move, Touch::Up);
+            [(0.0, down, from), (50.0, along, to), (90.0, up, to)].map(|(after, kind, (x, y))| {
+                Contact {
+                    kind,
+                    x,
+                    y,
+                    at_ms: at_ms + after,
+                }
+            })
+        };
+        let ways = [
+            touch(200.0, (120.0, 100.0), (120.0, 40.0)),
+            touch(600.0, (180.0, 290.0), (182.0, 291.0)),
+            touch(1_000.0, (180.0, 290.0), (90.0, 281.0)),
+            touch(6_000.0, (120.0, 200.0), (120.0, 40.0)),
+        ];
+        let mut touches = Taps(ways.concat(), clock.clone());
+        let mut said = Vec::new();
+        let ended = live(
+            &mut ui,
+            &mut Failing(clock.clone()),
+            &mut Script(Vec::new(), clock.clone()),
+            &mut touches,
+            None,
+            || clock.get(),
+            || clock.get(),
+            |d| clock.set(clock.get() + d.as_secs_f64() * 1000.0),
+            |line| said.push(line.to_string()),
+            "test",
+        );
+        assert_eq!(ended.err().as_deref(), Some("enough"));
+        said.retain(|line| line.contains("finger"));
+        let line = "0:00:01.090 a finger from 180,290 to 90,281 in 90 ms, at song 1 of 0";
+        assert_eq!(said, [line]);
     }
 
     #[test]

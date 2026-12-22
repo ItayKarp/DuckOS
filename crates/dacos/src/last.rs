@@ -29,9 +29,14 @@ pub struct Last {
     /// Which of `tracks` was on.
     pub at: usize,
     pub position_ms: u32,
-    /// Shuffled: places in `tracks`, in the order they are played. Empty if
-    /// not, or not known.
+    /// Places in `tracks`, in the order they are played. Empty if it is not
+    /// known, or the order of `tracks` (as DACOS wrote it before there was
+    /// Up Next).
     pub order: Arc<[usize]>,
+    /// How many of `order` after the one that was on are Up Next, and
+    /// whether that one came from there.
+    pub next: usize,
+    pub extra: bool,
 }
 
 fn numbers<T: ToString>(of: &[T]) -> String {
@@ -47,13 +52,15 @@ impl Last {
             PlayedFrom::Mix(slot) => format!("mix {slot}"),
         };
         format!(
-            "{HEAD}\nvolume {}\nmode {}\nfrom {from}\nat {}\nposition {}\ntracks {}\norder {}\n{FOOT}\n",
+            "{HEAD}\nvolume {}\nmode {}\nfrom {from}\nat {}\nposition {}\ntracks {}\norder {}\nup {} {}\n{FOOT}\n",
             self.volume,
             self.mode.name(),
             self.at,
             self.position_ms,
             numbers(&self.tracks),
             numbers(&self.order),
+            self.next,
+            u8::from(self.extra),
         )
     }
 
@@ -86,6 +93,11 @@ impl Last {
                 "order" => {
                     let places = value.split_whitespace().map(|at| at.parse().ok());
                     last.order = places.collect::<Option<Vec<_>>>()?.into();
+                }
+                "up" => {
+                    let (next, extra) = value.split_once(' ')?;
+                    last.next = next.parse().ok()?;
+                    last.extra = extra == "1";
                 }
                 // A later DACOS may say more.
                 _ => {}
@@ -129,14 +141,23 @@ impl Last {
         }
         let at = kept.iter().position(|&place| place >= self.at).unwrap_or(0);
         let same = kept.get(at) == Some(&self.at);
-        let order = self.order.iter();
+        let still = |places: &[usize]| -> Vec<usize> {
+            let places = places.iter();
+            places
+                .filter_map(|place| kept.binary_search(place).ok())
+                .collect()
+        };
+        // Up Next stays behind the one that is on.
+        let on = self.order.iter().position(|&place| place == self.at);
+        let up = on.and_then(|on| self.order.get(on + 1..=on + self.next));
+        let up = up.filter(|_| same).unwrap_or_default();
         Last {
             tracks: kept.iter().map(|&place| self.tracks[place]).collect(),
             at,
             position_ms: if same { self.position_ms } else { 0 },
-            order: order
-                .filter_map(|place| kept.binary_search(place).ok())
-                .collect(),
+            order: still(&self.order).into(),
+            next: still(up).len(),
+            extra: self.extra && same,
             ..self.clone()
         }
     }
@@ -212,6 +233,8 @@ mod tests {
             at: 2,
             position_ms: 83_000,
             order: [2, 0, 3, 1].into(),
+            next: 1,
+            extra: false,
         }
     }
 
@@ -229,6 +252,23 @@ mod tests {
         }
         let empty = Last::default();
         assert_eq!(Last::parse(&empty.to_text()), Some(empty));
+
+        let from_up_next = Last {
+            next: 0,
+            extra: true,
+            ..record()
+        };
+        assert_eq!(Last::parse(&from_up_next.to_text()), Some(from_up_next));
+
+        // One from before there was Up Next.
+        let old = record().to_text().replace("up 1 0\n", "added 1 3\n");
+        assert_eq!(
+            Last::parse(&old),
+            Some(Last {
+                next: 0,
+                ..record()
+            })
+        );
 
         // Cut off anywhere, or spoilt: none, and no panic.
         let text = record().to_text();
@@ -284,6 +324,8 @@ mod tests {
         assert_eq!(*without.tracks, [50, 70, 80]);
         assert_eq!((without.at, without.position_ms), (1, 83_000));
         assert_eq!(*without.order, [1, 0, 2]);
+        assert_eq!(without.next, 1);
+        assert_eq!(last.of_those(|id| id != 50).next, 0, "it was Up Next");
         // The one that was on.
         let without = last.of_those(|id| id != 70);
         assert_eq!(*without.tracks, [50, 60, 80]);

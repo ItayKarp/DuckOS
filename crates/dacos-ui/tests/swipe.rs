@@ -228,8 +228,9 @@ fn swipes_go_back_open_now_playing_and_skip_tracks() {
     );
     assert_eq!(ui.app().depth(), playing_depth);
 
-    // Further into the track, swipe right starts it again, as the previous
-    // key does.
+    // Further into a track a swipe right is still to the one before, where
+    // the previous key would start it again.
+    swipe(&mut ui, (200.0, 120.0), (100.0, 120.0));
     ui.advance(5_000);
     assert!(ui.app().player_state().position_ms > 3_000);
     ui.touch(Touch::Down, 40.0, 120.0);
@@ -237,16 +238,36 @@ fn swipes_go_back_open_now_playing_and_skip_tracks() {
     let old = ui.frame().to_vec();
     ui.touch(Touch::Move, 85.0, 122.0);
     assert_eq!(ui.app().player_state().track, track);
-    assert!(
-        ui.app().player_state().position_ms < 3_000,
-        "the track began again"
-    );
-    // It is the same track, so nothing slides: the art has not moved.
     ui.advance(16);
-    let art = 60 * WIDTH..180 * WIDTH;
-    assert_eq!(ui.frame()[art.clone()], old[art], "no slide for a restart");
+    assert!(has_moved(ui.frame(), &old, carried(16), false));
     ui.touch(Touch::Up, 85.0, 122.0);
     settle(&mut ui);
+
+    // Before the first of the queue there is none: the screen gives a little
+    // and comes back, and the track plays on.
+    swipe(&mut ui, (40.0, 120.0), (100.0, 120.0));
+    swipe(&mut ui, (40.0, 120.0), (100.0, 120.0));
+    assert_eq!(ui.app().player_state().queue_index, 0);
+    ui.advance(5_000);
+    let first = ui.app().player_state();
+    ui.touch(Touch::Down, 40.0, 120.0);
+    ui.advance(16);
+    let old = ui.frame().to_vec();
+    ui.touch(Touch::Move, 85.0, 122.0);
+    ui.advance(16);
+    ui.advance(48);
+    assert_eq!(ui.doing(), "nowhere to slide to");
+    let art = 60 * WIDTH..180 * WIDTH;
+    assert_ne!(ui.frame()[art.clone()], old[art.clone()], "it gives");
+    ui.touch(Touch::Up, 85.0, 122.0);
+    settle(&mut ui);
+    assert_eq!(ui.frame()[art.clone()], old[art], "and is back");
+    let now = ui.app().player_state();
+    assert_eq!(now.track, first.track);
+    assert!(now.playing && now.position_ms > first.position_ms);
+    swipe(&mut ui, (200.0, 120.0), (100.0, 120.0));
+    swipe(&mut ui, (200.0, 120.0), (100.0, 120.0));
+    assert_eq!(ui.app().player_state().track, track);
 
     // A swipe across the keys under the art is a swipe, not a press of the
     // key it began on: from the pause key to the left is the next track,

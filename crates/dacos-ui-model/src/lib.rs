@@ -50,9 +50,10 @@ pub use covers::{Cover, Covers};
 pub use input::{Button, Command, Context, Press, PressDetector};
 pub use keyboard::{Key, Keyboard, Layer, Wanted};
 pub use nav::{
-    App, Code, Effect, Ending, ListPage, Message, Page, Row, SCREEN_OFF_AFTER, Switch, Tone,
+    App, Code, Effect, Ending, ListPage, Message, Page, Row, SCREEN_OFF_AFTER, Sideways, Switch,
+    Tone, light_for,
 };
-pub use order::{Order, PlayMode};
+pub use order::{Edit, GoesOn, Order, PlayMode, Rearranged};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};
 pub use taste::{Said, Taste};
 pub use updates::{FakeUpdates, Updates};

@@ -1,4 +1,4 @@
-//! A swipe on Now Playing with a player that answers late.
+//! A swipe that skips, with a player that answers late.
 //!
 //! The simulator's player changes track the moment it is asked. The real
 //! one is another thread: the interface asks, and learns of the new track a
@@ -9,7 +9,10 @@
 //! One test function, because Slint's platform can be installed once per
 //! process.
 
-use dacos_ui::{SKIP_SLIDE_WAIT_MS, TRANSITION_MS, Touch, Ui, WIDTH, ease_out_cubic};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use dacos_ui::{HEIGHT, SKIP_SLIDE_WAIT_MS, TRANSITION_MS, Touch, Ui, WIDTH, ease_out_cubic};
 use dacos_ui_model::catalog::TrackId;
 use dacos_ui_model::{
     App, Button, FakePlayer, Page, PlayedFrom, Player, PlayerState, Press, catalog,
@@ -24,6 +27,8 @@ struct Late {
     player: FakePlayer,
     /// What has been asked for, with the time still to wait: true is next.
     waiting: Vec<(u32, bool)>,
+    /// It does nothing with a swipe.
+    deaf: Rc<Cell<bool>>,
 }
 
 impl Player for Late {
@@ -33,6 +38,12 @@ impl Player for Late {
     fn play_queue(&mut self, tracks: Vec<(TrackId, u32)>, start: usize, from: PlayedFrom) {
         self.player.play_queue(tracks, start, from);
     }
+    fn play_at(&mut self, index: usize) {
+        self.player.play_at(index);
+    }
+    fn edit_queue(&mut self, edit: dacos_ui_model::Edit) {
+        self.player.edit_queue(edit);
+    }
     fn toggle(&mut self) {
         self.player.toggle();
     }
@@ -41,6 +52,11 @@ impl Player for Late {
     }
     fn previous(&mut self) {
         self.waiting.push((LATE_MS, false));
+    }
+    fn step(&mut self, next: bool) {
+        if !self.deaf.get() {
+            self.waiting.push((LATE_MS, next));
+        }
     }
     fn seek_to(&mut self, position_ms: u32) {
         self.player.seek_to(position_ms);
@@ -119,9 +135,11 @@ fn art(frame: &[u16]) -> &[u16] {
 
 #[test]
 fn the_slide_waits_for_a_player_that_answers_late() {
+    let deaf = Rc::new(Cell::new(false));
     let player = Late {
         player: FakePlayer::new(),
         waiting: Vec::new(),
+        deaf: deaf.clone(),
     };
     let mut ui = Ui::new(App::new(catalog::demo(), Box::new(player))).unwrap();
     ui.advance(16);
@@ -197,15 +215,14 @@ fn the_slide_waits_for_a_player_that_answers_late() {
     lift(&mut ui);
     settle(&mut ui);
 
-    // A swipe right further in starts the track again and changes no track,
-    // so nothing slides. Nor does that swipe lie in wait: when the next key
+    // A swipe that changes no track after all slides nothing. Nor does that
+    // swipe lie in wait: when the next key
     // is tapped a moment later the track changes in place, as a key's does.
-    ui.advance(4_000);
+    deaf.set(true);
     swipe_and_hold(&mut ui, (40.0, 120.0), (90.0, 122.0));
     lift(&mut ui);
     ui.advance(96);
     assert_eq!(ui.app().player_state().queue_index, 2);
-    assert!(ui.app().player_state().position_ms < 1_000, "begun again");
     ui.button(Button::Next, Press::Short);
     let old = ui.frame().to_vec();
     ui.advance(96);
@@ -222,14 +239,13 @@ fn the_slide_waits_for_a_player_that_answers_late() {
     settle(&mut ui);
 
     // And a swipe whose track comes too late to be its own does not slide:
-    // here the swipe restarts the track (nothing changes), and the track
-    // after it is asked for behind the interface's back once the wait is
+    // here nothing comes of the swipe, and the track ends once the wait is
     // over.
-    ui.advance(4_000);
     swipe_and_hold(&mut ui, (40.0, 120.0), (90.0, 122.0));
     lift(&mut ui);
     ui.advance(SKIP_SLIDE_WAIT_MS as u32 + 16);
-    assert_eq!(ui.app().player_state().queue_index, 3, "begun again");
+    assert_eq!(ui.app().player_state().queue_index, 3);
+    deaf.set(false);
     let length = ui.app().player_state().duration_ms;
     let at = ui.app().player_state().position_ms;
     // Play to the end of the track: the next one comes by itself.
@@ -243,4 +259,28 @@ fn the_slide_waits_for_a_player_that_answers_late() {
         !has_moved(ui.frame(), &old, carried(16), true),
         "and in place"
     );
+    settle(&mut ui);
+
+    // From a list, by the mini player: it waits for the player as well, and
+    // then it alone slides.
+    ui.button(Button::Play, Press::Long);
+    settle(&mut ui);
+    assert!(matches!(ui.app().page(), Page::List(_)));
+    swipe_and_hold(&mut ui, (200.0, 291.0), (150.0, 291.0));
+    ui.advance(64);
+    assert_eq!(ui.app().player_state().queue_index, 4, "not yet");
+    assert_eq!(ui.doing(), "on a list");
+    let old = ui.frame().to_vec();
+    ui.advance(16);
+    assert_eq!(ui.app().player_state().queue_index, 5);
+    ui.advance(16);
+    let bar = (HEIGHT - 54) * WIDTH;
+    let (now, old) = (&ui.frame()[bar..], &old[bar..]);
+    let by = carried(16);
+    let rows = now.as_chunks::<WIDTH>().0.iter();
+    for (now, old) in rows.zip(old.as_chunks::<WIDTH>().0) {
+        assert_eq!(now[..WIDTH - by], old[by..], "off to the left");
+    }
+    lift(&mut ui);
+    settle(&mut ui);
 }

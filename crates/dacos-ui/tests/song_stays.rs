@@ -222,7 +222,7 @@ fn slides_the_light(ui: &mut Ui, kept: &RefCell<Vec<u8>>) {
     ui.touch(Touch::Up, 230.0, 20.0);
     let mut light = 40;
     while let Some(now) = ui.waking_light() {
-        assert!((light..=75).contains(&now));
+        assert!((light..=ui.app().light()).contains(&now));
         light = now;
         ui.advance(15);
     }
@@ -238,11 +238,11 @@ fn slides_the_light(ui: &mut Ui, kept: &RefCell<Vec<u8>>) {
     ui.button(Button::Power, Press::Short);
     let mut light = 100;
     while let Some(now) = ui.waking_light() {
-        assert!((75..=light).contains(&now));
+        assert!((ui.app().light()..=light).contains(&now));
         light = now;
         ui.advance(15);
     }
-    assert!(light <= 76);
+    assert!(light <= ui.app().light() + 1);
     // On a lit screen the edge is not the song's.
     ui.touch(Touch::Down, 230.0, 200.0);
     ui.touch(Touch::Move, 230.0, 180.0);

@@ -199,8 +199,9 @@ fn like_and_hide_by_touch() {
     let Page::List(menu) = ui.app().page() else {
         panic!("the song's page is a list");
     };
-    assert_eq!(menu.rows[1].title, "Show This Song");
-    tap(&mut ui, row(1));
+    // Under Play Next, Add to Queue and Like.
+    assert_eq!(menu.rows[3].title, "Show This Song");
+    tap(&mut ui, row(3));
     assert_eq!(page_title(&ui), "Glass Season");
     let Page::List(album) = ui.app().page() else {
         panic!("an album is a list");

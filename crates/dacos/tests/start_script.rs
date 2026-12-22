@@ -87,6 +87,26 @@ fn dacos_that_does_not_work_leaves_the_player_to_the_stock_system() {
 }
 
 #[test]
+fn nothing_read_before_is_used_for_the_next_start() {
+    // What it is told is there before each start, and used up by DACOS.
+    let card = Card::new(
+        "memory",
+        "cat \"$DACOS_MEMORY\" >> \"$DACOS_MEMORY.seen\"; : > \"$DACOS_MEMORY\"; exit 1",
+    );
+    let memory = card.file("memory");
+    std::fs::write(&memory, "").unwrap();
+    let status = Command::new("sh")
+        .arg(card.file("start.sh"))
+        .env("DACOS_SOON", "0")
+        .env("DACOS_MEMORY", &memory)
+        .status()
+        .unwrap();
+    assert_eq!((status.code(), card.ran()), (Some(1), 2));
+    let seen = std::fs::read_to_string(card.file("memory.seen")).unwrap();
+    assert_eq!(seen, "3\n3\n");
+}
+
+#[test]
 fn turned_off_by_the_listener_nothing_is_started_again() {
     let card = Card::new("off", "exit 10");
     card.on(0);
