@@ -1,6 +1,6 @@
 # Starting by itself from the memory card
 
-**A plan, written 2026-12-20. Step A is done, on the Mac, and step B was run once. Nothing on the player has been changed.** It is [roadmap stage 3](PRD.md#8-release-plan): DACOS starts when the player is turned on, from the card, and the stock system stays whole behind it.
+**A plan, written 2026-12-20. Where it stands (2026-12-21): steps A and C are done, step B was run four times and lacks the wired output. The flash (step D) waits for the owner's yes. Nothing on the player's flash has been changed for this.** It is [roadmap stage 3](PRD.md#8-release-plan): DACOS starts when the player is turned on, from the card, and the stock system stays whole behind it.
 
 ## 1. What was found
 
@@ -27,7 +27,7 @@ The change is written the way the first one was ([first-flash-plan.md](first-fla
 
 They are [`os/card/hook.sh`](../os/card/hook.sh), and go into `/usr/bin/hiby_player.sh` after its first line. The rest of that file stays as it is. They wait up to 2 s for the card, mount it if nobody has, run `.dacos/start.sh` from it, and go on to the stock player unless that says it has taken care of everything.
 
-Tried on the Mac with stand-ins for the card (test `without_a_card_or_with_a_bad_one_it_is_a_stock_player`): no card; a card without DACOS; DACOS that took care of it; DACOS that gives up; a spoilt `start.sh`; a card that nobody had mounted, both ways; a card that cannot be read. Only the two where DACOS took care of it do not go on to the stock player. At the most it waits 2 to 3 s. Not tried under the player's own shell (BusyBox).
+Tried on the Mac with stand-ins for the card (test `without_a_card_or_with_a_bad_one_it_is_a_stock_player`): no card; a card without DACOS; DACOS that took care of it; DACOS that gives up; a spoilt `start.sh`; a card that nobody had mounted, both ways; a card that cannot be read. Only the two where DACOS took care of it do not go on to the stock player. At the most it waits 2 to 3 s. **Under the player's own shell too (BusyBox 1.31.1, 2026-12-21):** the lines as they are in the built image, with stand-ins for the card in the player's memory, did the same in all of these cases: 20 to 30 ms with a card that is mounted, 2.2 s with one that is not. The mounting itself was a stand-in there; it was tried by hand before (§6.2).
 
 ## 4. What `start.sh` on the card does
 
@@ -71,7 +71,7 @@ Not there afterwards either, and found in the stock player: the card as a drive 
 |---|---|---|---|
 | A | §5, on the Mac. **Done 2026-12-20.** | No | Every test passes |
 | B | **Rehearsal.** Over ADB, soon after turning on, the stock player is ended, not frozen, and `start.sh` is run as the hook would run it. Restarting brings the stock player back. | No | Screen, keys, touch, sound, Bluetooth, Wi-Fi, charging and turning off all work without the stock player, for an hour of music. **Run four times 2026-12-20; the last 2 h 14 min in one go (§6.1 to §6.4)**. Left: the wired output heard by the owner, and charging seen once more after a day of being on |
-| C | The patched 1.1 is built, and compared: one file differs | No | It does |
+| C | The patched 1.1 is built, and compared: one file differs. **Done 2026-12-20, checked again 2026-12-21 (§6.5)** | No | It does |
 | D | **The flash.** Battery above 80%, the card's contents on the Mac, the maker's 1.1 ready | **Yes: `rootfs`, once** | The owner says yes to this step by name |
 | E | Some days of daily use | No | The owner says so |
 
@@ -120,6 +120,17 @@ DACOS 0.4.1 with the song that goes on when another Bluetooth device is chosen. 
 - 5.3% of 4,366 frames came late. Over half of them are the song on the dark screen being drawn anew, which nobody waits for.
 - **Not known:** whether the wired output was heard. The log has music on it only in the fault above.
 - The player was on again at 21:29, with the stock player. Whether the cable did that or the Power button, only the owner can say.
+
+### 6.5 Before the flash (2026-12-21)
+
+Checked on the Mac and on the player. On the player this only read, but for the stand-ins of §3, which were in its memory and are gone again:
+
+- **The package** (`data/firmware/patched-1.1-card/v1.upt`, MD5 `e3a06bd4995efc845e18b37b5548fc4b`): every chunk is good. Of its 3,973 entries, `usr/bin/hiby_player.sh` is the only one that differs from the system built for the first flash, which has ADB. That file on the player is the one the lines were put into (`bb80d0f8…`). The kernel is the maker's.
+- **The way back:** the maker's 1.1 on the Mac has the MD5 the maker gives, and the seven partitions of the backup have the SHA-256 written down then. The backup is still on this Mac only.
+- **`start.sh`** on the card is the one in the repository. Its tests and those of the change-over pass (10).
+- **The `v1.upt` on the card now is the one of the first flash, without these lines.** It has to be replaced, together with `v1_md5.txt`, or the update would change nothing.
+
+What step D is, in order: the owner's yes; the battery above 80%; the two files on the card replaced and compared by MD5; on the player, with the stock player ("Start TempoTec"), Settings → System → Firmware update → Via SD-card → OK. The first flash failed once part-way and finished on the updater's own second run ([first-flash-plan.md §9](first-flash-plan.md#9-what-happened-2026-12-18)), so a failure on the screen is to be waited out, not switched off. If the player does not start afterwards: Power + Volume Up with the maker's 1.1 on the card.
 
 ## 7. Open questions, for step B
 
