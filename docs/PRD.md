@@ -192,6 +192,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-MIX-9 | Each mix keeps its slot and name day to day. | P1 |
 | FR-MIX-10 | "Why this track?" explanation from the stored reason code. | P1 |
 | FR-MIX-11 | Extra playlists: On Repeat, Rewind, Deep Cuts, Track Radio. | P2 |
+| FR-MIX-12 | A mix of new music: songs added in the last 30 days and hardly played, whatever kind they are. | P1 |
 
 ### 5.7 Mac companion (`dacos-sync`)
 

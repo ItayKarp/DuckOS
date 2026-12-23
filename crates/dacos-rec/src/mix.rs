@@ -12,7 +12,7 @@
 
 use crate::library::{ArtistId, Library, TrackId};
 use crate::rng::{self, Rng};
-use crate::scores::Scores;
+use crate::scores::{Scores, TrackScore};
 use crate::similarity::Similarity;
 
 const SALT_SEEDS: u64 = 0x5eed;
@@ -57,7 +57,7 @@ pub struct MixParams {
     pub min_size: usize,
     /// Drop tracks with valuation below this …
     pub gate_q: f32,
-    /// … once they have had this many exposures.
+    /// … once they have been played or flicked past this many times.
     pub gate_exposures: u16,
     /// Not eligible this soon after the last play.
     pub rest_days: f32,
@@ -165,6 +165,8 @@ pub enum Reason {
     Unheard,
     /// "Fits this mix"
     Fits,
+    /// "New · added 21 Dec", in the mix of new music.
+    Added { added: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,8 +216,14 @@ struct Assigned {
 
 const NO_CLUSTER: u8 = u8::MAX;
 
-/// A track with fewer exposures than this is "unheard".
+/// A track with fewer exposures than this, none of them a play that was
+/// heard, is "unheard". One skip does not tell what a song is like; one play
+/// that was heard does, and calling that song new would not be true.
 const UNHEARD_BELOW: u16 = 2;
+
+fn is_unheard(t: &TrackScore) -> bool {
+    t.exposures < UNHEARD_BELOW && t.act <= 0.0
+}
 
 /// Builds one mix per cluster. No track appears in two mixes.
 ///
@@ -422,7 +430,8 @@ fn build_one<S: Similarity>(
                 return false;
             }
             let t = &scores.tracks[ix];
-            let gated = t.exposures >= params.gate_exposures && scores.q(lib, ix) < params.gate_q;
+            let tries = t.exposures.saturating_add(t.skims);
+            let gated = tries >= params.gate_exposures && scores.q(lib, ix) < params.gate_q;
             let resting = scores
                 .days_since_play(ix)
                 .is_some_and(|d| d < params.rest_days);
@@ -438,7 +447,7 @@ fn build_one<S: Similarity>(
         |a: &(u32, f32, u32), b: &(u32, f32, u32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
     let (mut shortlist, mut unheard): (Vec<_>, Vec<_>) = shortlist
         .into_iter()
-        .partition(|&(ix, _, _)| scores.tracks[ix as usize].exposures >= UNHEARD_BELOW);
+        .partition(|&(ix, _, _)| !is_unheard(&scores.tracks[ix as usize]));
     shortlist.sort_by(by_taste);
     shortlist.truncate(params.shortlist);
     unheard.sort_by(by_taste);
@@ -452,7 +461,7 @@ fn build_one<S: Similarity>(
     let mut heard: Vec<f32> = shortlist
         .iter()
         .map(|&(ix, _, _)| &scores.tracks[ix as usize])
-        .filter(|t| t.exposures >= UNHEARD_BELOW && t.act > 0.0)
+        .filter(|t| t.act > 0.0)
         .map(|t| t.act)
         .collect();
     heard.sort_by(f32::total_cmp);
@@ -470,7 +479,7 @@ fn build_one<S: Similarity>(
             Rng::new(rng::seed(day, slot, id, SALT_THOMPSON)).beta(f64::from(a), f64::from(b))
                 as f32
         };
-        let (pool, mut score) = if t.exposures < UNHEARD_BELOW {
+        let (pool, mut score) = if is_unheard(t) {
             (Pool::Unheard, taste * sampled_q())
         } else if t.exposures >= params.rediscover_min_exposures
             && q >= params.rediscover_min_q
@@ -581,6 +590,8 @@ fn build_one<S: Similarity>(
             let ix = cand.ix as usize;
             let artist_ix = lib.artist_of(ix);
             let reason = match cand.pool {
+                // Heard once is known, but not "on repeat".
+                Pool::Familiar if scores.tracks[ix].exposures < 2 => Reason::Fits,
                 Pool::Familiar => Reason::Familiar,
                 Pool::Rediscover => Reason::Rediscover {
                     last_played: scores.tracks[ix].last_play,

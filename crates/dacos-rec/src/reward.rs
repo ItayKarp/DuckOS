@@ -32,6 +32,10 @@ pub struct Reward {
     /// for scrobbles: a scrobble exists only because the track was heard, so
     /// it cannot count as evidence that the track is not skipped.
     pub judged: bool,
+    /// Skipped while flicking through songs: at once, or in a run of quick
+    /// skips. The song was passed on the way to another and not heard, so it
+    /// is as fresh as it was before.
+    pub skimmed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +189,7 @@ impl Classifier {
         if e.imported {
             scale *= p.imported_multiplier;
         }
+        let mut skimmed = false;
         let outcome = match base(e, p) {
             Base::Complete => Outcome::Positive(scale),
             Base::Partial => Outcome::Positive(p.partial_weight * scale),
@@ -193,9 +198,11 @@ impl Classifier {
                 let mut c = 1.0f32;
                 if e.listened_s < p.flick_secs {
                     c = c.min(p.flick_weight);
+                    skimmed = true;
                 }
                 if self.in_streak(i) {
                     c = c.min(p.streak_weight);
+                    skimmed = true;
                 }
                 if e.kind == Kind::Replaced {
                     c = c.min(p.replaced_weight);
@@ -214,6 +221,7 @@ impl Classifier {
             outcome,
             intentional,
             judged: e.kind != Kind::Scrobbled,
+            skimmed,
         }
     }
 
@@ -380,6 +388,19 @@ mod tests {
         assert_eq!(got[0].outcome, Outcome::Negative(1.0));
         assert_eq!(got[1].outcome, Outcome::Negative(1.0));
         assert_eq!(got[2].outcome, Outcome::Positive(1.0));
+    }
+
+    #[test]
+    fn songs_flicked_past_are_told_from_songs_turned_down() {
+        assert!(one(play(0, 1, 240, Kind::Skipped)).skimmed, "at once");
+        assert!(!one(play(0, 10, 240, Kind::Skipped)).skimmed);
+        assert!(!one(play(0, 240, 240, Kind::Finished)).skimmed);
+        assert!(!one(play(0, 1, 240, Kind::Stopped)).skimmed, "not a skip");
+        let p = RewardParams::default();
+        let run: Vec<Event> = (0..3)
+            .map(|i| play(i * 12, 10, 240, Kind::Skipped))
+            .collect();
+        assert!(classify_all(&run, &p).iter().all(|r| r.skimmed));
     }
 
     #[test]

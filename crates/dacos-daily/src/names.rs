@@ -23,7 +23,13 @@ const SECOND_RATIO: f32 = 0.5;
 /// one genre shown whole reads better than two cut short.
 const MAX_TITLE_CHARS: usize = 18;
 
+/// The mix of what was added lately ([`dacos_rec::NEW_MUSIC_SLOT`]).
+pub const NEW_MUSIC: &str = "New Music";
+
 pub fn fallback(slot: u8, cold: bool) -> String {
+    if slot == dacos_rec::NEW_MUSIC_SLOT {
+        return NEW_MUSIC.to_string();
+    }
     let kind = if cold { "Library" } else { "Daily" };
     format!("{kind} Mix {}", u32::from(slot) + 1)
 }

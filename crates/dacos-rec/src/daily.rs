@@ -1,6 +1,7 @@
 //! The daily job: scores in, clusters and mixes out.
 
 use crate::cluster::{self, ClusterParams, ClusterState, Slot, Unit};
+use crate::fresh::{self, FreshParams};
 use crate::library::{AlbumId, Library, TrackId};
 use crate::mix::{self, ClusterInput, Mix, MixParams};
 use crate::scores::Scores;
@@ -10,6 +11,7 @@ use crate::similarity::Similarity;
 pub struct DailyParams {
     pub cluster: ClusterParams,
     pub mix: MixParams,
+    pub fresh: FreshParams,
     /// Below this many positive plays the mixes are "Library Mixes": built from
     /// the whole collection instead of from listening history.
     pub cold_start_plays: u32,
@@ -20,6 +22,7 @@ impl Default for DailyParams {
         DailyParams {
             cluster: ClusterParams::default(),
             mix: MixParams::default(),
+            fresh: FreshParams::default(),
             cold_start_plays: 30,
         }
     }
@@ -29,7 +32,7 @@ impl Default for DailyParams {
 pub struct Daily {
     /// To be stored and passed back tomorrow.
     pub state: ClusterState,
-    /// One mix per slot, ordered by slot.
+    /// One mix per slot, ordered by slot; New Music, if there is any, last.
     pub mixes: Vec<Mix>,
     /// A full clustering ran today (as opposed to the daily re-assignment).
     pub reclustered: bool,
@@ -159,7 +162,16 @@ pub fn build_daily<S: Similarity>(
             albums,
         })
         .collect();
-    let mixes = mix::build_mixes(lib, scores, sim, &inputs, recent, day, &params.mix);
+    let mut mixes = mix::build_mixes(lib, scores, sim, &inputs, recent, day, &params.mix);
+    mixes.extend(fresh::build(
+        lib,
+        scores,
+        &mixes,
+        recent,
+        day,
+        &params.fresh,
+        &params.mix,
+    ));
 
     Daily {
         state,

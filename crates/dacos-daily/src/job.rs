@@ -175,6 +175,7 @@ pub fn build(
                             Reason::UnheardSimilar { seed } => Why::SimilarTo { seed },
                             Reason::Unheard => Why::New,
                             Reason::Fits => Why::Fits,
+                            Reason::Added { added } => Why::Added { added },
                         },
                     })
                     .collect(),

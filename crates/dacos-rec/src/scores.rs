@@ -75,9 +75,14 @@ pub struct TrackScore {
     /// Decayed negative evidence.
     pub neg: f32,
     /// Start time of the latest play that was heard or rejected; 0 if never.
+    /// Flicking past a song does not count.
     pub last_play: u32,
-    /// Number of plays that were heard or rejected (not neutral ones).
+    /// Number of plays that were heard or rejected (not neutral ones, and not
+    /// the ones flicked past).
     pub exposures: u16,
+    /// Number of times it was flicked past. Counts against the song a little,
+    /// and does not make it one that was heard.
+    pub skims: u16,
     pub liked: bool,
     /// Hidden through a feedback record (the library's own flag is separate).
     pub hidden: bool,
@@ -346,6 +351,10 @@ fn apply(
         }
         Outcome::Negative(c) => t.neg += c * evidence_decay,
     }
+    if reward.skimmed {
+        t.skims = t.skims.saturating_add(1);
+        return;
+    }
     t.exposures = t.exposures.saturating_add(1);
     if !e.clock_untrusted {
         t.last_play = t.last_play.max(e.time);
@@ -565,5 +574,16 @@ mod tests {
         let s = scores(vec![full(1, 9), skip(1, 2), full(1, 5)]);
         assert_eq!(s.tracks[0].last_play, NOW - 2 * D);
         assert!((s.days_since_play(0).unwrap() - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_song_flicked_past_is_as_fresh_as_before_and_a_little_less_liked() {
+        let mut flick = skip(1, 0);
+        flick.listened_s = 1;
+        let s = scores(vec![full(1, 9), flick]);
+        assert_eq!(s.tracks[0].last_play, NOW - 9 * D, "heard nine days ago");
+        assert_eq!((s.tracks[0].exposures, s.tracks[0].skims), (1, 1));
+        let without = scores(vec![full(1, 9)]);
+        assert!(s.q(&lib(), 0) < without.q(&lib(), 0));
     }
 }

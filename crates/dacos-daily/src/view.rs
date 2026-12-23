@@ -16,13 +16,15 @@ use crate::date::{DAY, MONTHS, civil_from_days};
 use crate::today::{Today, Why};
 
 /// One colour per mix slot.
-const SLOT_TINTS: [Tint; 6] = [
+const SLOT_TINTS: [Tint; 7] = [
     [0xd9, 0x8a, 0x2b],
     [0xc2, 0x4f, 0x86],
     [0x3c, 0x7d, 0xc4],
     [0x3f, 0xa3, 0x8f],
     [0x8a, 0x63, 0xd2],
     [0xc9, 0x5a, 0x3d],
+    // New Music
+    [0x8f, 0x9a, 0x33],
 ];
 
 pub fn slot_tint(slot: u8) -> Tint {
@@ -94,6 +96,11 @@ pub fn reason_text(
         },
         Why::New => "New to you".to_string(),
         Why::Fits => "Fits this mix".to_string(),
+        Why::Added { added } => {
+            let local = (i64::from(added) + i64::from(utc_offset_s)).div_euclid(i64::from(DAY));
+            let (_, month, day) = civil_from_days(local);
+            format!("New · added {day} {}", MONTHS[month as usize - 1])
+        }
     }
 }
 

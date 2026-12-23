@@ -56,6 +56,7 @@
 pub mod cluster;
 pub mod coplay;
 pub mod daily;
+pub mod fresh;
 pub mod library;
 pub mod mix;
 pub mod reward;
@@ -66,6 +67,7 @@ pub mod similarity;
 pub use cluster::{ClusterParams, ClusterState, Slot};
 pub use coplay::{CoPlay, CoPlayParams};
 pub use daily::{Daily, DailyParams, build_daily};
+pub use fresh::{FreshParams, NEW_MUSIC_SLOT};
 pub use library::{Album, AlbumId, ArtistId, GenreId, Library, Track, TrackId};
 pub use mix::{Mix, MixParams, Pick, Pool, Reason};
 pub use reward::{Outcome, Reward, RewardParams};

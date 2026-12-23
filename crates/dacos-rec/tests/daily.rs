@@ -10,7 +10,7 @@ use dacos_events::{Context, Event, Kind, Reader, Writer};
 use dacos_rec::rng::Rng;
 use dacos_rec::{
     BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, Daily, DailyParams, Library,
-    MetadataSimilarity, Mix, Pool, Reason, ScoreParams, Scores, Track, build_daily,
+    MetadataSimilarity, Mix, NEW_MUSIC_SLOT, Pool, Reason, ScoreParams, Scores, Track, build_daily,
 };
 
 const NOW: u32 = 1_800_000_000;
@@ -399,6 +399,74 @@ fn tracks_played_in_the_last_day_rest() {
     let daily = run(&lib, events, None, TODAY);
     let tracks = all_tracks(&daily.mixes);
     assert!(tracks.iter().all(|t| !just_played.contains(t)));
+}
+
+/// On the owner's player (2026-12-20) an evening of flicking through 142
+/// songs, 44 of them heard, left two mixes of five songs for the next day.
+#[test]
+fn flicking_through_the_library_does_not_empty_the_next_days_mixes() {
+    let lib = library();
+    let events = history(7, 2);
+    let now = TODAY * DAY + DAY / 2;
+    let sizes =
+        |daily: &Daily| -> Vec<usize> { daily.mixes.iter().map(|m| m.picks.len()).collect() };
+    let before = run(&lib, events.clone(), None, TODAY);
+
+    let mut flicked = events;
+    let songs = lib.tracks().iter().filter(|t| genre_of(t.id) < 3);
+    for (n, track) in songs.enumerate() {
+        let mut e = Event::play(track.id, now - 7200 + n as u32, 1, 240, Kind::Skipped);
+        e.context = Context::ShuffleAll;
+        flicked.push(e);
+    }
+    let after = run(&lib, flicked, None, TODAY);
+    assert_eq!(sizes(&after), sizes(&before));
+}
+
+#[test]
+fn a_song_heard_once_is_not_called_new() {
+    let lib = library();
+    let mut events = history(7, 2);
+    let first = run(&lib, events.clone(), None, TODAY);
+    let new = |m: &Mix| -> Vec<u32> {
+        let unheard = m.picks.iter().filter(|p| p.pool == Pool::Unheard);
+        unheard.map(|p| p.track).collect()
+    };
+    let heard: Vec<u32> = first.mixes.iter().flat_map(new).collect();
+    assert!(!heard.is_empty());
+    for &id in &heard {
+        let time = TODAY * DAY - 5 * DAY;
+        events.push(Event::play(id, time, 240, 240, Kind::Finished));
+    }
+    let after = run(&lib, events, None, TODAY);
+    let mut again = 0;
+    for pick in after.mixes.iter().flat_map(|m| &m.picks) {
+        if heard.contains(&pick.track) {
+            again += 1;
+            assert_ne!(pick.pool, Pool::Unheard);
+            assert_ne!(pick.reason, Reason::Familiar, "once is not on repeat");
+        }
+    }
+    assert!(again > 0, "the test needs some of them to come back");
+}
+
+/// Flicked past again and again is a no in the end.
+#[test]
+fn a_song_that_is_always_flicked_past_leaves_the_mixes() {
+    let lib = library();
+    let events = history(7, 2);
+    let first = run(&lib, events.clone(), None, TODAY);
+    let new = |p: &&dacos_rec::Pick| p.pool == Pool::Unheard;
+    let song = first.mixes[0].picks.iter().find(new).unwrap().track;
+    let mut flicked = events;
+    for n in 0..200u32 {
+        let time = TODAY * DAY - 40 * DAY + n * 4 * 3600;
+        let mut e = Event::play(song, time, 1, 240, Kind::Skipped);
+        e.context = Context::Album;
+        flicked.push(e);
+    }
+    let after = run(&lib, flicked, None, TODAY);
+    assert!(!all_tracks(&after.mixes).contains(&song));
 }
 
 #[test]
@@ -1042,4 +1110,103 @@ fn a_mix_too_short_to_be_one_is_not_offered_unless_there_is_nothing_else() {
     let tracks = all_tracks(&daily.mixes);
     assert!(tracks.len() >= 10, "{tracks:?}");
     assert!(tracks.iter().all(|&t| t <= 2_000));
+}
+
+/// The library with `per_album.len()` albums added three days ago, each by an
+/// artist of its own and of a kind nothing else is.
+fn library_with_new(per_album: &[u32]) -> Library {
+    let mut tracks = library().tracks().to_vec();
+    let mut id = tracks.len() as u32;
+    for (n, &songs) in per_album.iter().enumerate() {
+        for _ in 0..songs {
+            id += 1;
+            tracks.push(Track {
+                id,
+                artist: 1000 + n as u32,
+                album: 1000 + n as u32,
+                genres: [90 + n as u16, 0, 0],
+                year: 0,
+                duration_s: 200,
+                added: NOW - 3 * DAY,
+                hidden: false,
+            });
+        }
+    }
+    Library::new(tracks)
+}
+
+fn new_music(daily: &Daily) -> Option<&Mix> {
+    daily.mixes.iter().find(|m| m.slot == NEW_MUSIC_SLOT)
+}
+
+#[test]
+fn what_was_added_lately_has_a_mix_whatever_kind_it_is() {
+    let old = run(&library(), history(7, 2), None, TODAY);
+    assert!(new_music(&old).is_none(), "nothing is new");
+
+    let lib = library_with_new(&[26, 30, 2]);
+    let daily = run(&lib, history(7, 2), None, TODAY);
+    let mix = new_music(&daily).expect("a mix of new music");
+    assert_eq!(mix.picks.len(), 22, "ten and ten and two");
+    assert_eq!(daily.mixes.last(), Some(mix), "after the others");
+    let artists: Vec<u32> = mix
+        .picks
+        .iter()
+        .map(|p| lib.tracks()[lib.track_ix(p.track).unwrap()].artist)
+        .collect();
+    assert!(artists.iter().all(|&a| a >= 1000));
+    assert!(
+        artists.windows(2).all(|w| w[0] != w[1]),
+        "the artists take turns: {artists:?}"
+    );
+    let added = NOW - 3 * DAY;
+    assert!(
+        mix.picks
+            .iter()
+            .all(|p| p.reason == Reason::Added { added } && p.pool == Pool::Unheard)
+    );
+    let all = all_tracks(&daily.mixes);
+    let distinct: HashSet<u32> = all.iter().copied().collect();
+    assert_eq!(all.len(), distinct.len(), "no song is in two mixes");
+    // The other mixes are what they were.
+    assert_eq!(daily.mixes[..daily.mixes.len() - 1], old.mixes[..]);
+}
+
+#[test]
+fn new_music_goes_with_time_and_with_what_the_listener_says() {
+    let first = (GENRES * TRACKS_PER_GENRE) + 1;
+    let lib = library_with_new(&[12]);
+    let ids = |events: Vec<Event>, day: u32| -> Vec<u32> {
+        let daily = run(&lib, events, None, day);
+        new_music(&daily).map_or(vec![], |m| m.picks.iter().map(|p| p.track).collect())
+    };
+    let today = ids(history(7, 2), TODAY);
+    assert_eq!(today.len(), 10, "one album still makes a mix");
+    assert_eq!(today, ids(history(7, 2), TODAY), "the same all day");
+    assert_ne!(today, ids(history(7, 2), TODAY + 1));
+    assert!(ids(history(7, 2), TODAY + 28).is_empty(), "a month on");
+    assert!(ids(history(7, 2), TODAY - 5).is_empty(), "not there yet");
+
+    let mut events = history(7, 2);
+    let at = TODAY * DAY - DAY;
+    events.push(Event::feedback(first, at, Kind::HideTrack));
+    let mut not_here = Event::feedback(first + 1, at, Kind::NotForMix);
+    not_here.context_id = NEW_MUSIC_SLOT;
+    events.push(not_here);
+    for n in 1..=2 {
+        let time = at - n * DAY;
+        events.push(Event::play(first + 2, time, 200, 200, Kind::Finished));
+    }
+    let left = ids(events, TODAY);
+    assert_eq!(left.len(), 9);
+    assert!((first..first + 3).all(|id| !left.contains(&id)));
+}
+
+#[test]
+fn a_card_just_filled_is_not_new_music() {
+    let mut tracks = library().tracks().to_vec();
+    tracks.iter_mut().for_each(|t| t.added = NOW - DAY);
+    let daily = run(&Library::new(tracks), history(7, 2), None, TODAY);
+    assert!(new_music(&daily).is_none());
+    assert!(!daily.mixes.is_empty());
 }

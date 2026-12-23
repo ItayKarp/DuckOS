@@ -402,7 +402,9 @@ impl LibIndex {
                         genres: tags,
                         year: t.year,
                         duration_s: t.duration_s,
-                        added: 0,
+                        // The file's own date: when it was downloaded, for
+                        // a song DACOS fetched.
+                        added: u32::try_from(t.mtime).unwrap_or(0),
                         hidden: t.missing,
                     }
                 })

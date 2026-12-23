@@ -796,3 +796,25 @@ fn the_catalogue_shows_the_mixes_with_a_reason_for_every_track() {
         );
     }
 }
+
+#[test]
+fn new_music_is_named_saved_and_says_when_it_came() {
+    let mut index = small_collection();
+    let now = 20_810 * DAY + 12 * 3600;
+    let newest: Vec<u32> = index.tracks.iter().rev().take(10).map(|t| t.id).collect();
+    for track in index.tracks.iter_mut().filter(|t| newest.contains(&t.id)) {
+        // Downloaded this morning, after the day's mixes were due.
+        track.mtime = u64::from(now - 3600);
+    }
+    let today = build(&index, &[], None, now, 0, &Params::default());
+    let mix = today.mixes.last().unwrap();
+    assert_eq!((mix.slot, mix.title.as_str()), (6, "New Music"));
+    assert!(mix.picks.iter().all(|p| newest.contains(&p.track)));
+    assert_eq!(Today::parse(&today.to_text()).as_ref(), Ok(&today));
+    let shown = catalog(&index, Some(&today), now, 0);
+    let reasons = &shown.mix(6).unwrap().reasons;
+    assert!(
+        reasons.iter().all(|r| r == "New · added 23 Dec"),
+        "{reasons:?}"
+    );
+}

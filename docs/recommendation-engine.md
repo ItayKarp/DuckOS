@@ -205,6 +205,8 @@ skip context weight c(e):         L < 2 s (flicking through)     0.1
                                   otherwise                      1.0
 ```
 
+**A song flicked past was not heard.** A skip under 2 s, or one in a run of 3 or more within 60 s, keeps its small negative weight, but it is not an exposure and not a last play: the song does not rest the next day, does not stop being unheard, and its "not played since" stays true. It still counts towards the four tries after which a song with a low valuation is dropped, so one that is always flicked past leaves the mixes. Added 2026-12-23: on the owner's player an evening of flicking through 142 songs, 44 of them heard for 30 s or more, had put all of them to rest, and the next day had two mixes of five songs. Scored again with this rule, the same day has three mixes of 42 songs.
+
 ### 3.2 Activation: how much you want it now
 
 ```
@@ -309,7 +311,7 @@ v0.1 added similarity, familiarity and rediscovery terms that are not on compara
 |---|---|---|---|
 | **Familiar** | Activation above the cluster median | taste × activation × valuation | 55% |
 | **Rediscover** | ≥ 3 exposures, `q ≥ 0.6`, not played for 60 days | taste × `q̃` × staleness (rises to 1 at 180 days) | 20% |
-| **Unheard** | < 2 exposures | taste × `q̃` | 25%, **never below 15%** |
+| **Unheard** | < 2 exposures, and never heard (no positive play) | taste × `q̃` | 25%, **never below 15%** |
 
 ```
 for each cluster c, largest activation mass first:
@@ -390,7 +392,7 @@ Every pick stores `(reason code u8, reference id u24)`. The reference falls out 
 
 - **Import history** with the companion (§7.1); imported events count at half weight.
 - **No history at all:** "Library Mixes" from clustering the whole library at album level with uniform weights.
-- **Ownership is a signal:** albums added in the last 30 days get a decaying activation bonus and a "New in your library" shelf.
+- **Ownership is a signal:** albums added in the last 30 days get a mix of their own (§4.9). A decaying activation bonus for them is not built.
 - Switch from Library Mixes to personal mixes after about 30 completed plays, cluster by cluster.
 
 ### 4.7 Guarding against the recommender rewarding itself
@@ -407,6 +409,17 @@ A single-user recommender trained on its own output drifts toward itself.
 ### 4.8 Extra playlists from the same engine (later)
 
 On Repeat (top activation, 30 days) · Rewind (high valuation, not played in 90 days) · Deep Cuts (unheard tracks by top artists) · Track Radio and Album Radio from the neighbour graph · a "Bridge" playlist between two mixes.
+
+### 4.9 New Music
+
+The mixes above are tastes, so music unlike anything played yet is in none of them. One more mix, "New Music", asks only when a song came. Added 2026-12-23, after a downloaded album of 26 songs was in no mix.
+
+- **In it:** songs added in the last 30 days, played or turned down less than twice, not resting, not hidden, not "not for this mix", and in no other mix of the day. The other mixes are built first and are the same with or without it.
+- **When a song was added** is the date of its file: for a song DACOS downloaded, when it came. A file whose tags were edited counts as new again.
+- **At most 25 songs, 10 of one artist, and at least 5.** Artists take turns, and each one's songs are spread evenly over the mix. The one-in-three rule does not apply, because new music comes an album at a time.
+- **Which songs:** those not in its last three mixes first, then later added ones, with date-seeded chance so that the days differ.
+- **None at all when more than half the library is new:** then the card has just been filled, and everything is.
+- **Slot 6,** the first after the tastes, always, and last on Home. The reason line is "New · added 21 Dec".
 
 ---
 
@@ -679,7 +692,7 @@ Recall for the mixes was well above random (38% against 14%) and well below rank
 
 ## 10. What v0 does and does not implement
 
-Built and tested in `crates/dacos-rec` (78 unit and end-to-end tests on synthetic libraries) and, for the last three rows, `crates/dacos-daily` (34 tests on an invented library and listener):
+Built and tested in `crates/dacos-rec` (93 unit and end-to-end tests on synthetic libraries) and, for the last three rows, `crates/dacos-daily` (34 tests on an invented library and listener):
 
 | Part | State in v0 |
 |---|---|

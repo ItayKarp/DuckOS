@@ -47,6 +47,8 @@ pub enum Why {
     New,
     /// Fits the mix; nothing more specific.
     Fits,
+    /// Came to the library lately, at this time (Unix seconds).
+    Added { added: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +199,7 @@ impl Today {
                     Why::SimilarTo { seed } => format!("similar\t{seed}"),
                     Why::New => "new".to_string(),
                     Why::Fits => "fits".to_string(),
+                    Why::Added { added } => format!("added\t{added}"),
                 };
                 let _ = writeln!(
                     out,
@@ -271,8 +274,11 @@ impl Today {
                         Some("similar") => Why::SimilarTo {
                             seed: num(5)? as u32,
                         },
-                        // A reason from a newer version still plays.
                         Some("new") => Why::New,
+                        Some("added") => Why::Added {
+                            added: num(5)? as u32,
+                        },
+                        // A reason from a newer version still plays.
                         _ => Why::Fits,
                     };
                     let mix = today
