@@ -961,12 +961,45 @@ pub fn start_from(
         }
     );
 
+    let today = todays_mixes(&index, &events, data, now, utc_offset_s);
+    // A mix's slot is today's: a song kept out of it yesterday may well
+    // belong in the mix that has its number today.
+    let today_began =
+        dacos_daily::job::day_start(dacos_daily::local_day(now, utc_offset_s), utc_offset_s);
+    let said = events
+        .iter()
+        .filter_map(|event| {
+            let said = playlog::said(event)?;
+            let today = event.time >= today_began;
+            (today || !matches!(said.1, Said::NotForMix(_))).then_some(said)
+        })
+        .collect();
+    Start {
+        index,
+        index_kept,
+        today,
+        heard: events.len(),
+        said,
+        log,
+        utc_offset_s,
+    }
+}
+
+/// The mixes of the day `now` is in: those kept in the data folder if they
+/// are today's, or new ones, which are kept there.
+pub fn todays_mixes(
+    index: &LibIndex,
+    events: &[Event],
+    data: &Path,
+    now: u32,
+    utc_offset_s: i32,
+) -> Today {
     let started = Instant::now();
     let params = Params::default();
     let state = data.join("today.tsv");
     let (today, how) = match refresh(
-        &index,
-        &events,
+        index,
+        events,
         Some(&state),
         now,
         utc_offset_s,
@@ -991,7 +1024,7 @@ pub fn start_from(
             println!("mixes    not kept ({why})");
             let prev = Today::read(&state).ok();
             (
-                build(&index, &events, prev.as_ref(), now, utc_offset_s, &params),
+                build(index, events, prev.as_ref(), now, utc_offset_s, &params),
                 "built",
             )
         }
@@ -1007,27 +1040,7 @@ pub fn start_from(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // A mix's slot is today's: a song kept out of it yesterday may well
-    // belong in the mix that has its number today.
-    let today_began =
-        dacos_daily::job::day_start(dacos_daily::local_day(now, utc_offset_s), utc_offset_s);
-    let said = events
-        .iter()
-        .filter_map(|event| {
-            let said = playlog::said(event)?;
-            let today = event.time >= today_began;
-            (today || !matches!(said.1, Said::NotForMix(_))).then_some(said)
-        })
-        .collect();
-    Start {
-        index,
-        index_kept,
-        today,
-        heard: events.len(),
-        said,
-        log,
-        utc_offset_s,
-    }
+    today
 }
 
 /// What the listener has said about songs, as the interface keeps it.
@@ -1148,6 +1161,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             let mut library = Library {
                 music: options.music.clone(),
                 file: library_file(options),
+                data: data_folder(options),
                 today,
                 ids: Ids::default(),
                 ahead: ahead.clone(),

@@ -515,6 +515,9 @@ pub struct App {
     rest_ms: u32,
     /// The mix the current queue was started from, if any.
     queue_mix: Option<u8>,
+    /// The name of the mix the queue was started from, once that is a mix of
+    /// a day that is over.
+    old_mix: Option<String>,
     /// The player's queue and order that the queue's page was made from.
     queue_seen: u64,
     /// Counts the times that was another one, not this one changed by hand.
@@ -602,6 +605,7 @@ impl App {
             stock: false,
             rest_ms: 0,
             queue_mix,
+            old_mix: None,
             queue_seen: 0,
             queue_place: (0, 0),
             queue_turns: 0,
@@ -692,6 +696,7 @@ impl App {
             // Each holds the whole library, so only the last one counts.
             if let Some(before) = self.arrived.take() {
                 new.albums.extend(before.albums);
+                new.new_day |= before.new_day;
             }
             self.arrived = Some(new);
         }
@@ -706,10 +711,30 @@ impl App {
     /// which row is the first to be seen, and is told where that row is now.
     pub fn take_in(&mut self, tops: &mut [usize]) -> Option<Vec<AlbumId>> {
         let arrival = self.arrived.take()?;
+        if arrival.new_day {
+            // What plays goes on, as a queue of a mix that is no more.
+            if let Some(slot) = self.queue_mix.take() {
+                self.old_mix = self.catalog.mix(slot).map(|mix| mix.title.clone());
+            }
+            self.taste.new_day();
+        }
         self.catalog = arrival.catalog;
         self.taste.follow(&self.catalog);
         for level in 0..self.stack.len() {
             let mut page = match self.stack[level].list() {
+                Some(ListPage {
+                    target: Some(Target::Mix(slot)),
+                    ..
+                }) if self.catalog.mix(*slot).is_none() => {
+                    // There is none in its place today. The songs that were
+                    // being looked at stay, as songs of no mix.
+                    if let Some(list) = self.stack[level].list_mut() {
+                        list.mix = None;
+                        list.from = PlayedFrom::Library;
+                        tone_rows(&self.taste, &self.catalog, list);
+                    }
+                    continue;
+                }
                 Some(ListPage {
                     target: Some(target),
                     ..
@@ -719,7 +744,18 @@ impl App {
                     live: Some(live @ (Live::Liked | Live::Queue)),
                     ..
                 }) => self.live_page(live.clone()),
-                _ => continue,
+                Some(ListPage { live: None, .. }) if level == 0 && arrival.new_day => self.home(),
+                _ => {
+                    // The menu of a song in a mix.
+                    if arrival.new_day
+                        && let Some(list) = self.stack[level].list_mut()
+                    {
+                        let old = |a: &Action| matches!(a, Action::Say(_, Said::NotForMix(_)));
+                        list.rows.retain(|row| !old(&row.action));
+                        list.focus = list.focus.min(list.rows.len().saturating_sub(1));
+                    }
+                    continue;
+                }
             };
             let Some(list) = self.stack[level].list_mut() else {
                 continue;
@@ -2487,7 +2523,10 @@ impl App {
                     if on.up_next > 0 && at > on.queue_index + on.up_next && !headed.1 {
                         headed.1 = true;
                         let from = match self.player.playing_from() {
-                            PlayedFrom::Mix(slot) => c.mix(slot).map(|mix| mix.title.clone()),
+                            PlayedFrom::Mix(_) => match self.queue_mix {
+                                Some(slot) => c.mix(slot).map(|mix| mix.title.clone()),
+                                None => self.old_mix.clone(),
+                            },
                             PlayedFrom::Album => c
                                 .track(track)
                                 .and_then(|t| c.album(t.album))
@@ -5133,8 +5172,12 @@ mod tests {
         };
         let (send, news) = std::sync::mpsc::channel();
         let come = |app: &mut App, catalog| {
-            let albums = Vec::new();
-            send.send(Arrival { catalog, albums }).unwrap();
+            let arrival = Arrival {
+                catalog,
+                albums: Vec::new(),
+                new_day: false,
+            };
+            send.send(arrival).unwrap();
             app.tick(16);
             app.take_in(&mut []).unwrap();
         };
@@ -5163,6 +5206,118 @@ mod tests {
         come(&mut app, without(None));
         assert_eq!(tracks_listed(&app), [songs[0], songs[1]]);
         assert_eq!(list(&app).focus, 1);
+    }
+
+    /// The demo with other mixes: the first slot has the songs of the last
+    /// mix under a new name, and the last slot has none.
+    fn tomorrow() -> Catalog {
+        let c = demo();
+        let mut mixes = c.mixes().to_vec();
+        let last = mixes.pop().unwrap();
+        mixes[0].title = "Tomorrow".into();
+        mixes[0].tracks = last.tracks;
+        Catalog::new(
+            c.artists().to_vec(),
+            c.albums().to_vec(),
+            c.tracks().to_vec(),
+            mixes,
+        )
+    }
+
+    /// Hands the app another day's mixes.
+    fn day_turns(app: &mut App, send: &std::sync::mpsc::Sender<Arrival>) {
+        let arrival = Arrival {
+            catalog: tomorrow(),
+            albums: Vec::new(),
+            new_day: true,
+        };
+        send.send(arrival).unwrap();
+        app.tick(16);
+        let mut tops = vec![0; app.depth()];
+        app.take_in(&mut tops).unwrap();
+    }
+
+    #[test]
+    fn a_new_days_mixes_are_on_home_and_in_the_open_mix() {
+        let (send, news) = std::sync::mpsc::channel();
+        let mut app = app().with_arrivals(Box::new(news));
+        let last = app.catalog().mixes().last().unwrap().title.clone();
+        focus_on(&mut app, "Albums");
+        day_turns(&mut app, &send);
+        let home = titles(&app);
+        assert_eq!(home[0], "Tomorrow");
+        assert!(!home.contains(&last), "it has no mix today");
+        assert_eq!(home[list(&app).focus], "Albums", "the focus has not moved");
+
+        let (send, news) = std::sync::mpsc::channel();
+        let mut app = self::app().with_arrivals(Box::new(news));
+        app.activate(0);
+        day_turns(&mut app, &send);
+        assert_eq!(list(&app).title, "Tomorrow");
+        assert_eq!(tracks_listed(&app), tomorrow().mixes()[0].tracks);
+        app.back();
+        assert_eq!(titles(&app)[0], "Tomorrow");
+    }
+
+    #[test]
+    fn an_open_mix_that_is_no_more_keeps_its_songs_as_songs_of_no_mix() {
+        let (send, news) = std::sync::mpsc::channel();
+        let mut app = app().with_arrivals(Box::new(news));
+        let last = app.catalog().mixes().last().unwrap().title.clone();
+        app.activate(row_titled(&app, &last));
+        let songs = tracks_listed(&app);
+        day_turns(&mut app, &send);
+        assert_eq!(
+            (list(&app).title.clone(), tracks_listed(&app)),
+            (last, songs.clone())
+        );
+        app.hold(1);
+        assert!(!titles(&app).contains(&"Not for This Mix".to_string()));
+        app.back();
+        app.activate(1);
+        assert_eq!(app.player_state().track, Some(songs[1]));
+        assert_eq!(app.now_playing().unwrap().reason, "");
+    }
+
+    #[test]
+    fn what_plays_from_a_mix_goes_on_when_the_day_turns() {
+        let (send, news) = std::sync::mpsc::channel();
+        let mut app = app().with_arrivals(Box::new(news));
+        let old = list(&app).rows[0].title.clone();
+        app.activate(0);
+        let songs = tracks_listed(&app);
+        // The second song is not for this mix; the menu of the third is open.
+        app.hold(1);
+        app.activate(row_titled(&app, "Not for This Mix"));
+        app.activate(0);
+        app.back();
+        app.hold(2);
+        assert!(titles(&app).contains(&"Not for This Mix".to_string()));
+        let before = app.player_state();
+        day_turns(&mut app, &send);
+        assert!(
+            !titles(&app).contains(&"Not for This Mix".to_string()),
+            "that would be said of today's mix"
+        );
+        assert!(!app.taste().keeps_out(0, songs[1]), "that was yesterday's");
+        let now = app.player_state();
+        assert_eq!(
+            (now.track, now.playing, now.queue_len, now.queue_index),
+            (before.track, true, before.queue_len, before.queue_index)
+        );
+        assert_eq!(app.now_playing().unwrap().reason, "", "not today's reasons");
+
+        // With a song in Up Next the queue names what comes after it.
+        app.back();
+        app.hold(2);
+        app.activate(row_titled(&app, "Add to Queue"));
+        app.open_now_playing();
+        assert_eq!(app.open_queue(), Effect::Pushed);
+        assert!(
+            titles(&app).contains(&format!("Next from {old}")),
+            "{:?}",
+            titles(&app)
+        );
     }
 
     #[test]

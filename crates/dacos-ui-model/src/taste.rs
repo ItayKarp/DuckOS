@@ -94,6 +94,12 @@ impl Taste {
             .collect();
     }
 
+    /// Another day's mixes have come: what was not for one of the last day's
+    /// may well belong in the mix that has its number now.
+    pub fn new_day(&mut self) {
+        self.not_for_mix.clear();
+    }
+
     pub fn likes(&self, track: TrackId) -> bool {
         self.liked.contains(&track)
     }

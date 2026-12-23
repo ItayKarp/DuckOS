@@ -5,6 +5,9 @@
 //! song its id, writes the index and makes the catalogue anew. The interface
 //! is handed the result and swaps it in between two frames.
 //!
+//! The same thread builds the mixes of a new day, at 04:00 or as soon after it
+//! as the player is awake and its clock is right.
+//!
 //! It is told of songs by the queue of downloads, and with `dacos add`, which
 //! leaves their names in a file in the player's memory.
 
@@ -18,15 +21,20 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use dacos_daily::{Ids, SharedSources, Sources, Today, catalog_with};
+use dacos_daily::{Ids, SharedSources, Sources, Today, catalog_with, local_day};
 use dacos_library::{LibIndex, take_in};
-use dacos_ui_model::catalog::TrackId;
+use dacos_ui_model::catalog::{AlbumId, TrackId};
 use dacos_ui_model::{Arrival, Arrivals, Catalog};
+
+use crate::playlog::{self, CLOCK_FLOOR};
+use crate::run::todays_mixes;
 
 /// Where `dacos add` leaves the names, one a line. Not on the card: it is
 /// looked for all the time.
 pub const LETTER_BOX: &str = "/tmp/dacos-new-songs";
 const LOOK_EVERY: Duration = Duration::from_secs(1);
+/// After a new day's mixes could not be built.
+const TRY_AGAIN: Duration = Duration::from_secs(600);
 /// Longer than it takes a DACOS that runs to find them, with a card that is
 /// busy.
 const PICKED_UP_WITHIN: Duration = Duration::from_secs(15);
@@ -41,13 +49,15 @@ pub struct Library {
     pub music: PathBuf,
     /// Where the index is kept.
     pub file: PathBuf,
+    /// Where DACOS keeps the mixes and the listening log.
+    pub data: PathBuf,
     pub today: Today,
     pub ids: Ids,
     /// Seconds local time is ahead of UTC.
     pub ahead: Arc<AtomicI32>,
 }
 
-/// The library with new songs in it.
+/// The library with new songs in it, or a new day's mixes.
 struct News {
     arrival: Arrival,
     paths: HashMap<TrackId, PathBuf>,
@@ -84,14 +94,46 @@ impl Library {
         );
         let on = |&track: &TrackId| catalog.track(track).map(|t| t.album);
         let albums: HashSet<_> = taken.iter().filter_map(on).collect();
-        Ok(Some(News {
-            sources: Sources::new(&catalog, &index, &self.music),
-            paths: crate::run::paths_of(&index, &self.music),
+        let albums = albums.into_iter().collect();
+        Ok(Some(self.news(&index, catalog, albums, false)))
+    }
+
+    fn news(
+        &self,
+        index: &LibIndex,
+        catalog: Catalog,
+        albums: Vec<AlbumId>,
+        new_day: bool,
+    ) -> News {
+        News {
+            sources: Sources::new(&catalog, index, &self.music),
+            paths: crate::run::paths_of(index, &self.music),
             arrival: Arrival {
                 catalog,
-                albums: albums.into_iter().collect(),
+                albums,
+                new_day,
             },
-        }))
+        }
+    }
+
+    /// The mixes are not those of the day it is. A clock that was never set
+    /// does not know what day it is.
+    fn is_new_day(&self, now: u32) -> bool {
+        let day = local_day(now, self.ahead.load(Ordering::Relaxed));
+        now >= CLOCK_FLOOR && day != self.today.day
+    }
+
+    /// Builds the mixes of the day it is, from all that was heard before it.
+    /// Without the library or the log, those there are stay.
+    fn new_day(&mut self, now: u32) -> Result<News, String> {
+        let index = LibIndex::read(&self.file)?;
+        let events = playlog::read(&self.data.join("events.log"))?;
+        let offset = self.ahead.load(Ordering::Relaxed);
+        println!("  a new day");
+        self.today = todays_mixes(&index, &events, &self.data, now, offset);
+        drop(events);
+        let catalog = catalog_with(&mut self.ids, &index, Some(&self.today), now, offset);
+        Ok(self.news(&index, catalog, Vec::new(), true))
     }
 }
 
@@ -118,6 +160,7 @@ impl NewSongs {
         let (send, news) = channel();
         std::thread::spawn(move || {
             begin();
+            let mut failed: Option<Instant> = None;
             loop {
                 let mut songs = Vec::new();
                 match fetched.recv_timeout(LOOK_EVERY) {
@@ -134,6 +177,21 @@ impl NewSongs {
                         return;
                     }
                     songs.extend(names.lines().map(PathBuf::from));
+                }
+                let now = crate::run::now_s();
+                if library.is_new_day(now) && failed.is_none_or(|at| at.elapsed() >= TRY_AGAIN) {
+                    match library.new_day(now) {
+                        Ok(news) => {
+                            failed = None;
+                            if send.send(news).is_err() {
+                                return;
+                            }
+                        }
+                        Err(why) => {
+                            println!("  a new day, but its mixes were not built: {why}");
+                            failed = Some(Instant::now());
+                        }
+                    }
                 }
                 if songs.is_empty() {
                     continue;
@@ -253,7 +311,11 @@ mod tests {
         let library = Library {
             music: music.clone(),
             file,
-            today: Today::default(),
+            data: music.join(".dacos"),
+            today: Today {
+                day: local_day(crate::run::now_s(), 0),
+                ..Today::default()
+            },
             ids: Ids::default(),
             ahead: Arc::default(),
         };
@@ -359,6 +421,95 @@ mod tests {
         std::fs::remove_dir_all(&music).unwrap();
     }
 
+    /// 2026-12-23, 04:00 UTC.
+    const FOUR: u32 = 1_797_998_400;
+
+    #[test]
+    fn the_day_turns_at_four_by_a_clock_that_is_right() {
+        let (music, _, mut library) = card("four");
+        library.today.day = local_day(FOUR - 1, 0);
+        assert!(!library.is_new_day(FOUR - 1));
+        assert!(library.is_new_day(FOUR));
+        // Two hours ahead of UTC it is four at two.
+        library.ahead.store(7_200, Ordering::Relaxed);
+        assert!(!library.is_new_day(FOUR - 7_201));
+        assert!(library.is_new_day(FOUR - 7_200));
+        // The player's clock before anything has set it.
+        assert!(!library.is_new_day(CLOCK_FLOOR - 1));
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
+    #[test]
+    fn a_new_days_mixes_are_built_from_what_was_heard_and_kept() {
+        let (music, _, mut library) = card("day");
+        let index = dacos_daily::demo::library();
+        index.write(&library.file).unwrap();
+        let before = todays_mixes(&index, &[], &library.data, FOUR - 60, 0);
+        library.today = before.clone();
+
+        let mut log = playlog::PlayLog::open(&library.data.join("events.log")).unwrap();
+        for event in &dacos_daily::demo::history(&index, FOUR - 60) {
+            log.write(event).unwrap();
+        }
+        let news = library.new_day(FOUR).unwrap();
+        assert!(news.arrival.new_day);
+        assert!(
+            before.cold && !library.today.cold,
+            "it knows what was heard"
+        );
+        assert_eq!(library.today.day, before.day + 1);
+        assert!(!library.is_new_day(FOUR + 1), "once a day");
+        let shown: Vec<_> = news
+            .arrival
+            .catalog
+            .mixes()
+            .iter()
+            .map(|m| &m.tracks)
+            .collect();
+        assert_eq!(shown.len(), library.today.mixes.len());
+        assert!(!shown.is_empty());
+        // The next start has the same.
+        let kept = Today::read(&library.data.join("today.tsv")).unwrap();
+        assert_eq!(kept, library.today);
+
+        // A library that cannot be read leaves what there is.
+        let (today, file) = (library.today.clone(), library.file.clone());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(library.new_day(FOUR + 86_400).is_err());
+        assert_eq!(library.today, today);
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
+    #[test]
+    fn a_dacos_that_runs_is_handed_the_new_day_by_itself() {
+        let (music, index, mut library) = card("running");
+        library.today.day -= 1;
+        let shown = begin(&mut library, &index, 0);
+        let sides = Sides { thumb: 4, full: 8 };
+        let covers = CardCovers::start(Sources::new(&shown, &index, &music), sides, None, || ());
+        let paths = Paths::default();
+        let (_downloads, fetched) = channel();
+        let letter_box = music.join(".dacos/new-songs");
+        let (songs, sources) = (paths.clone(), covers.sources());
+        let mut news = NewSongs::start(library, letter_box, fetched, songs, sources, || ());
+        let started = Instant::now();
+        let arrival = loop {
+            if let Some(arrival) = news.take() {
+                break arrival;
+            }
+            assert!(started.elapsed() < Duration::from_secs(20), "it never came");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(arrival.new_day && arrival.albums.is_empty());
+        assert_eq!(titles(&arrival.catalog), ["First"]);
+        assert_eq!(paths.lock().unwrap().len(), 1);
+        assert!(music.join(".dacos/today.tsv").exists());
+        std::thread::sleep(LOOK_EVERY * 2);
+        assert!(news.take().is_none(), "once a day");
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
     #[test]
     fn a_song_whose_id_cannot_be_kept_is_not_added() {
         let (music, _, mut library) = card("unkept");
@@ -421,6 +572,7 @@ mod tests {
         let mut library = Library {
             music,
             file: file.clone(),
+            data: std::env::temp_dir(),
             today: Today::default(),
             ids: Ids::default(),
             ahead: Arc::default(),

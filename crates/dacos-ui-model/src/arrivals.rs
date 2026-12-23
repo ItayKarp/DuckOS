@@ -9,7 +9,7 @@ use std::sync::mpsc::Receiver;
 
 use crate::catalog::{AlbumId, Catalog};
 
-/// The library with new songs in it.
+/// The library with new songs in it, or with the mixes of a new day.
 ///
 /// Artists and albums that were there before have the numbers they had: open
 /// pages, covers and the song that plays refer to them by number.
@@ -19,6 +19,9 @@ pub struct Arrival {
     /// The albums the new songs are on. One that had no cover may have one
     /// now.
     pub albums: Vec<AlbumId>,
+    /// The mixes are another day's: what is known of a mix by its number is
+    /// not about these.
+    pub new_day: bool,
 }
 
 /// Where new music comes from.

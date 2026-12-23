@@ -146,7 +146,13 @@ fn first_row(ui: &Ui) -> String {
 fn come(send: &Sender<Arrival>, songs: &[&str], albums: &[AlbumId]) {
     let catalog = library(songs);
     let albums = albums.to_vec();
-    send.send(Arrival { catalog, albums }).unwrap();
+    let new_day = false;
+    let arrival = Arrival {
+        catalog,
+        albums,
+        new_day,
+    };
+    send.send(arrival).unwrap();
 }
 
 #[test]
@@ -251,4 +257,43 @@ fn songs_come_in_without_disturbing_anything() {
     ui.command(Command::Back);
     settle(&mut ui);
     assert!(red(ui.frame()) > 500, "in the list as well");
+    // A new day's mixes, while Home is on screen: they are seen at once, and
+    // the song plays on. Not under a finger, as with songs.
+    ui.command(Command::Back);
+    settle(&mut ui);
+    assert_eq!(ui.app().depth(), 1);
+    let (home, playing) = (ui.frame().to_vec(), ui.app().player_state().track);
+    let mut mix = dacos_ui_model::catalog::demo().mixes()[0].clone();
+    mix.title = "Tomorrow".into();
+    mix.tracks = vec![1, 2, 3];
+    let c = library(&[]);
+    let (artists, albums, tracks) = (c.artists(), c.albums(), c.tracks());
+    let arrival = Arrival {
+        catalog: Catalog::new(
+            artists.to_vec(),
+            albums.to_vec(),
+            tracks.to_vec(),
+            vec![mix],
+        ),
+        albums: Vec::new(),
+        new_day: true,
+    };
+    ui.touch(Touch::Down, 120.0, 150.0);
+    send.send(arrival).unwrap();
+    for _ in 0..12 {
+        ui.advance(16);
+    }
+    let there = |ui: &Ui| {
+        let rows = &ui.app().page().list().unwrap().rows;
+        rows.iter().any(|row| row.title == "Tomorrow")
+    };
+    assert!(!there(&ui), "not while the finger is down");
+    // It moves, so that no row is pressed, and the page goes back to its top.
+    ui.touch(Touch::Move, 120.0, 200.0);
+    ui.touch(Touch::Up, 120.0, 200.0);
+    settle(&mut ui);
+    settle(&mut ui);
+    assert!(there(&ui));
+    assert!(moved(&ui, &home), "it can be seen");
+    assert_eq!(ui.app().player_state().track, playing);
 }

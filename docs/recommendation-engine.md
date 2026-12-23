@@ -362,10 +362,10 @@ method:     greedy chain → 2-opt → or-opt (single-track moves), n = 50
 
 ### 4.4 Refresh and feedback during the day
 
-- The `mixes` job is due when the local date has changed since its last success and local time is ≥ 04:00. It runs at the next idle moment as a short-lived `dacos rec` process.
+- The `mixes` job is due when the local date has changed since its last success and local time is ≥ 04:00. It was planned as a short-lived `dacos rec` process at the next idle moment. As built, `dacos run` does it on a thread behind the music, at each start and, while it runs, within a second or so of 04:00 or of the clock being set (`crates/dacos/src/arrivals.rs`). The interface takes the new mixes when nothing moves and no finger is down. What plays from yesterday's mix goes on.
 - **A day runs from 04:00 to 04:00, and listening is scored as of the start of the day,** not as of the moment the job runs. Plays after that instant count from tomorrow. So the mixes of a day do not depend on when in the day they are built, and building them again gives the same mixes even after more listening. (Scoring as of "now" was tried first: built at noon and again at three, the mixes differed slightly.)
 - **The result is saved** as `/.dacos/today.tsv` and used as it is until the day changes. It holds the mixes in play order with each pick's pool and reason, each slot's cluster, and the last three mixes of each slot for the limit on repeats. Clusters are saved as one track from each album, because album numbers change when the library changes and track ids do not. A file that cannot be read is replaced, not fatal.
-- All of this is built and tested on the Mac in `crates/dacos-daily`. The scheduler and the `dacos rec` applet around it are not.
+- All of this is built and tested on the Mac in `crates/dacos-daily`. `dacos run` runs it. The `dacos rec` applet is not built.
 - A **skip** or **like** updates the scores for tomorrow; today's mix keeps its order.
 - **"Not for this mix"** removes the track from that queue now and adds a negative weight for that cluster only.
 - **Hide** removes the track from every mix and queue, now; it stays in the library, greyed, and plays only when chosen.
@@ -705,7 +705,7 @@ Built and tested in `crates/dacos-rec` (93 unit and end-to-end tests on syntheti
 | Sequencing (§4.3) | Anchors, even spread of Unheard, artist spacing. No tempo, energy or key. |
 | Cold start (§4.6) | Library Mixes below 30 positive plays. The switch to personal mixes is all at once, not cluster by cluster. |
 | Reasons (§4.5) | Stored per pick: Familiar, Rediscover (last played), Unheard from a known artist, Unheard close to a seed, Fits. Shown as one short line on Now Playing. |
-| Daily job (§4.4) | The day from 04:00, scored as of its start; yesterday's clusters and each slot's last three mixes carried forward; saved to a file and reused until the day or the inputs change. No scheduler yet. |
+| Daily job (§4.4) | The day from 04:00, scored as of its start; yesterday's clusters and each slot's last three mixes carried forward; saved to a file and reused until the day or the inputs change. Run by `dacos run`, at each start and when the day turns. |
 | Names (§4.1) | From genre tags: share × lift, at most 18 characters, decade to tell same-genre clusters apart, numbered when there are no tags. Kept per slot between clusterings. |
 | Catalogue for the interface | Artists, albums and songs from the library index; compilations under album artist and guests; missing files left out. |
 
