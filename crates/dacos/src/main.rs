@@ -20,6 +20,7 @@ mod keys;
 mod kinds;
 mod last;
 mod light;
+mod memory;
 mod play;
 mod playlog;
 mod power;
@@ -30,6 +31,7 @@ mod run;
 mod selftest;
 mod touch;
 mod uevent;
+mod unused;
 #[cfg(target_os = "linux")]
 mod update;
 

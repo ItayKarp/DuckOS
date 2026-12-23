@@ -16,12 +16,14 @@
 //! - [`sound`]: music to a connected device, through BlueALSA.
 //! - [`records`]: whether a device takes its volume from the player.
 //! - [`remote`]: tells headphones whether music plays.
+//! - [`services`]: BlueZ and what belongs to it, stopped while the radio is off.
 
 pub mod bluez;
 pub mod bus;
 pub mod diag;
 pub mod records;
 pub mod remote;
+pub mod services;
 pub mod sound;
 pub mod wire;
 

@@ -186,6 +186,8 @@ Reference points from other people's measurements: about 27 MB free on the V1 wi
 
 The stock kernel has no swap or zram; do not assume either.
 
+**Measured on the player 2026-12-23** (both radios on, nothing playing, no stock player): 56.9 MB in all, 24.5 available; `dacos run`, which is all of DACOS in one process, held 10.9 MB and had held 18.1. What DACOS has freed is given back to the system while the screen is off (`crates/dacos/src/memory.rs`), and BlueZ and its helpers run only while Bluetooth is on, or was in the last minute (`crates/dacos-bt/src/services.rs`).
+
 **Music is read with `O_DIRECT`** (2026-12-19). DACOS runs from the card, so its code can be dropped from memory whenever the system wants room for its cache, and is then read again in the middle of a frame. Songs read the usual way caused exactly that. Anything else that reads much from the card while the interface runs should go past the cache too. Locking the program in memory (`mlockall`) also works, but costs about 8 MB.
 
 ---

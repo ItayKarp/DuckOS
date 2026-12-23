@@ -212,3 +212,42 @@ fn without_a_card_or_with_a_bad_one_it_is_a_stock_player() {
     std::fs::remove_file(card.file("start.sh")).unwrap();
     assert_eq!(turned_on(&card, true, false, false), (true, "mount".into()));
 }
+
+#[test]
+fn bluetooth_that_a_crash_left_stopped_is_started_for_the_stock_player() {
+    let card = Card::new("bluetooth", "exit 1");
+    let bin = card.0.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["bt_suspend", "bt_resume"] {
+        let program = format!(
+            "#!/bin/sh\necho {name} >> '{}'\n",
+            card.file("told").display()
+        );
+        std::fs::write(bin.join(name), program).unwrap();
+        let all = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join(name), all).unwrap();
+    }
+    let rests = card.file("rests");
+    let on = || {
+        let path = std::env::var("PATH").unwrap();
+        let status = Command::new("sh")
+            .arg(card.file("start.sh"))
+            .env("PATH", format!("{}:{path}", bin.display()))
+            .env("DACOS_RESTS", &rests)
+            .status();
+        assert_eq!(status.unwrap().code(), Some(1));
+    };
+    let told = || std::fs::read_to_string(card.file("told")).unwrap_or_default();
+    on();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(told(), "", "it was not stopped");
+
+    std::fs::write(&rests, "").unwrap();
+    on();
+    let began = Instant::now();
+    while told() != "bt_suspend\nbt_resume\n" {
+        assert!(began.elapsed() < Duration::from_secs(5), "{}", told());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!rests.exists());
+}

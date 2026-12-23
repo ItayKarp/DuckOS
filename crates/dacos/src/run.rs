@@ -963,9 +963,9 @@ pub fn start_from(
 
     let today = todays_mixes(&index, &events, data, now, utc_offset_s);
     // A mix's slot is today's: a song kept out of it yesterday may well
-    // belong in the mix that has its number today.
-    let today_began =
-        dacos_daily::job::day_start(dacos_daily::local_day(now, utc_offset_s), utc_offset_s);
+    // belong in the mix that has its number today. The day is that of the
+    // mixes: a clock that has lost the time does not know it.
+    let today_began = dacos_daily::job::day_start(today.day, utc_offset_s);
     let said = events
         .iter()
         .filter_map(|event| {
@@ -986,7 +986,14 @@ pub fn start_from(
 }
 
 /// The mixes of the day `now` is in: those kept in the data folder if they
-/// are today's, or new ones, which are kept there.
+/// are today's, or new ones, which are kept there. However many days the
+/// player was off, it is one step from the last mixes to today's.
+///
+/// A clock that has lost the time (a battery that ran empty) does not know
+/// what day it is. Mixes from when it was right are then kept as they are:
+/// new ones would be for a day years ago, without what was heard since, and
+/// would take the place of the last ones, from which the next follow. The new
+/// day's come as soon as the clock is right (`arrivals::Library::is_new_day`).
 pub fn todays_mixes(
     index: &LibIndex,
     events: &[Event],
@@ -997,6 +1004,14 @@ pub fn todays_mixes(
     let started = Instant::now();
     let params = Params::default();
     let state = data.join("today.tsv");
+    if now < playlog::CLOCK_FLOOR
+        && let Ok(last) = Today::read(&state)
+        && last.built_at >= playlog::CLOCK_FLOOR
+        && !last.mixes.is_empty()
+    {
+        println!("mixes    the last ones, until the clock is right");
+        return last;
+    }
     let (today, how) = match refresh(
         index,
         events,
@@ -1099,6 +1114,11 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
 
     // So that a log from the player says which DACOS wrote it.
     println!("dacos    {}", env!("DACOS_VERSION"));
+
+    crate::memory::set_up();
+    if options.alone {
+        crate::unused::stop();
+    }
 
     // Before any other thread exists: it changes the environment.
     if let Err(why) = dacos_ui::install_fonts() {
@@ -1247,10 +1267,16 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             );
             // The pull-down panel's Bluetooth is the player's own BlueZ, if
             // it is there to be talked to.
-            let radio = dacos_bt::Config {
+            let mut radio = dacos_bt::Config {
                 sound: to_bluetooth,
                 ..dacos_bt::Config::default()
             };
+            // With the stock player there, BlueZ is not DACOS's to stop.
+            if options.alone {
+                use dacos_bt::services::Stock;
+                Stock::mend();
+                radio.services = Some(Arc::new(Mutex::new(Stock::default())));
+            }
             // The system has it ready some 15 s after it was turned on, and
             // turns the radio off as the last thing it does about it.
             let ready = Path::new("/tmp/bt_init_ok");
@@ -1372,6 +1398,10 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
     }
     let (alone, data) = (options.alone, data_folder(options));
     let mut runs_well = || {
+        // By now the system has started all it starts.
+        if alone {
+            crate::unused::stop();
+        }
         if alone && let Err(why) = dacos_net::update::works(&data) {
             println!("  that this version works cannot be kept: {why}");
         }
@@ -2358,6 +2388,88 @@ mod tests {
         let loose = start_from(index, false, &data, now + 180, 0);
         assert!(loose.log.is_none());
         assert_eq!(loose.heard, history.len());
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[test]
+    fn a_player_that_was_off_at_four_has_new_mixes_when_it_starts() {
+        let index = dacos_daily::demo::library();
+        let data = folder("run-was-off").join(".dacos");
+        let evening = 1_797_976_800; // 2026-12-22 22:00 UTC
+        let start = |now| {
+            let mut start = start_from(index.clone(), true, &data, now, 0);
+            start.log = None;
+            start.today
+        };
+        std::fs::create_dir_all(&data).unwrap();
+        let mut log = PlayLog::open(&data.join("events.log")).unwrap();
+        for event in &dacos_daily::demo::history(&index, evening) {
+            log.write(event).unwrap();
+        }
+        drop(log);
+        let first = start(evening);
+        assert_eq!(start(evening + 5 * 3600), first, "03:00: still the same");
+
+        // Off from the evening until nine.
+        let next = start(evening + 11 * 3600);
+        assert_eq!(next.day, first.day + 1);
+        assert_ne!(next.mixes, first.mixes);
+        assert_eq!(start(evening + 12 * 3600), next, "once a day");
+
+        // Off for a week: today's, and not those of the days between.
+        let later = start(evening + 7 * 86_400);
+        assert_eq!(later.day, first.day + 7);
+        assert_ne!(later.mixes, next.mixes);
+        assert_eq!(Today::read(&data.join("today.tsv")).unwrap(), later);
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[test]
+    fn a_clock_that_lost_the_time_keeps_the_last_mixes_until_it_is_right() {
+        let index = dacos_daily::demo::library();
+        let data = folder("run-lost-time").join(".dacos");
+        let lost = 1_583_178_083; // 2020-03-02
+        let evening = 1_797_976_800;
+
+        // One that was never right has mixes all the same.
+        let start = |now| start_from(index.clone(), true, &data, now, 0);
+        assert!(!start(lost).today.mixes.is_empty());
+
+        let mut log = PlayLog::open(&data.join("events.log")).unwrap();
+        for event in &dacos_daily::demo::history(&index, evening) {
+            log.write(event).unwrap();
+        }
+        // Not for this mix: one said the day before, and one said today.
+        for (track, time) in [(1, evening - 86_400), (2, evening - 60)] {
+            log.write(&playlog::feedback_for(track, Said::NotForMix(0), time, 0))
+                .unwrap();
+        }
+        drop(log);
+        let last = start(evening).today;
+        let kept = std::fs::read(data.join("today.tsv")).unwrap();
+
+        let without = start(lost);
+        assert_eq!(without.today, last);
+        assert_eq!(without.said, [(2, Said::NotForMix(0))]);
+        assert_eq!(std::fs::read(data.join("today.tsv")).unwrap(), kept);
+
+        // The network has set the clock while DACOS runs.
+        let file = data.join("library.tsv");
+        index.write(&file).unwrap();
+        let mut library = Library {
+            music: data.clone(),
+            file,
+            data: data.clone(),
+            today: without.today,
+            ids: Ids::default(),
+            ahead: Arc::default(),
+        };
+        assert!(!library.is_new_day(lost));
+        assert!(!library.is_new_day(evening + 60), "it was not off for long");
+        assert!(library.is_new_day(evening + 11 * 3600));
+        library.new_day(evening + 11 * 3600).unwrap();
+        assert_eq!(library.today.day, last.day + 1);
+        assert_ne!(library.today.mixes, last.mixes);
         let _ = std::fs::remove_dir_all(data.parent().unwrap());
     }
 

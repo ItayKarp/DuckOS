@@ -34,6 +34,7 @@ use dacos_ui_model::bluetooth::{Bluetooth, Device, Kind, Link, Power, State};
 
 use crate::SYSTEM_BUS;
 use crate::bus::Bus;
+use crate::services::Services;
 use crate::wire::{ERROR, Error, Message, Result, Value};
 
 const BLUEZ: &str = "org.bluez";
@@ -86,6 +87,14 @@ pub struct Config {
     /// put right here: AirPods have been seen connected with no way for
     /// sound to them after a long pause.
     pub sound: Arc<Switch>,
+    /// BlueZ and the programs around it, if they are to be stopped while the
+    /// radio is off. Without this they are left as they are.
+    pub services: Option<Arc<Mutex<dyn Services>>>,
+    /// How long the radio has to be off for that: somebody who switches it
+    /// off and on again is not to wait for them.
+    pub rest_after: Duration,
+    /// How long BlueZ may take to answer once it is started again.
+    pub wake: Duration,
 }
 
 impl Default for Config {
@@ -100,6 +109,9 @@ impl Default for Config {
             settle: Duration::from_secs(5),
             call: CALL,
             sound: Arc::default(),
+            services: None,
+            rest_after: Duration::from_secs(60),
+            wake: Duration::from_secs(25),
         }
     }
 }
@@ -487,6 +499,19 @@ struct Turning {
 /// How many times BlueZ may refuse to switch the radio. It does that when it
 /// is still busy with the time before.
 const REFUSALS: u32 = 5;
+/// How long the radio may take to switch once BlueZ was asked.
+const SWITCH: Duration = Duration::from_secs(10);
+/// How often BlueZ is looked for while it starts.
+const LOOK: Duration = Duration::from_millis(200);
+
+/// BlueZ and the programs around it ([`Config::services`]).
+#[derive(Clone, Copy, PartialEq)]
+enum Programs {
+    Running,
+    Stopped,
+    /// Until when BlueZ is waited for.
+    Starting(Instant),
+}
 
 struct Worker {
     bus: Bus,
@@ -516,6 +541,11 @@ struct Worker {
     /// and BlueZ goes on being asked, because on the player it has been
     /// seen to fall silent for minutes and then answer again.
     alive: bool,
+    programs: Programs,
+    /// Since when the radio is off.
+    off_since: Option<Instant>,
+    /// Devices to forget as soon as BlueZ is there to do it.
+    to_forget: Vec<String>,
     /// The bus can be connected to again if the connection breaks.
     reopen: bool,
     /// Nothing more can be done: the connection broke and cannot be made
@@ -605,6 +635,9 @@ impl Worker {
             order: Vec::new(),
             misses: 0,
             alive: true,
+            programs: Programs::Running,
+            off_since: None,
+            to_forget: Vec::new(),
             reopen,
             ended: false,
             since: Instant::now(),
@@ -615,7 +648,9 @@ impl Worker {
     fn run(mut self, inbox: &Receiver<Request>, mut early: Vec<Request>) {
         while !self.ended {
             let busy = self.alive && (self.snapshot.powered || self.turning.is_some());
-            let wait = if busy {
+            let wait = if matches!(self.programs, Programs::Starting(_)) {
+                self.config.poll_on.min(LOOK)
+            } else if busy {
                 self.config.poll_on
             } else {
                 self.config.poll_off
@@ -657,6 +692,13 @@ impl Worker {
 
     /// Puts the radio back as it was found.
     fn leave(&mut self) {
+        if self.programs != Programs::Running {
+            if let Some(services) = &self.config.services {
+                services.lock().unwrap().leave();
+            }
+            self.config.sound.set(Goes::Main);
+            return;
+        }
         if !self.found_on && (self.snapshot.powered || self.turning.is_some()) {
             if !self.alive {
                 // One short try, so that leaving does not take long.
@@ -709,6 +751,11 @@ impl Worker {
     }
 
     fn handle(&mut self, request: Request) {
+        if self.programs != Programs::Running {
+            self.handle_without_bluez(request);
+            self.publish();
+            return;
+        }
         match request {
             Request::Power(on) => {
                 self.say(if on {
@@ -725,7 +772,7 @@ impl Worker {
                 } else {
                     self.turning = Some(Turning {
                         on,
-                        until: Instant::now() + Duration::from_secs(10),
+                        until: Instant::now() + SWITCH,
                         refused: 0,
                         again: false,
                     });
@@ -819,6 +866,126 @@ impl Worker {
             Request::Stop => {}
         }
         self.publish();
+    }
+
+    /// What can be asked for while BlueZ is stopped or on its way: the radio
+    /// on or off, and a device to be forgotten.
+    fn handle_without_bluez(&mut self, request: Request) {
+        match request {
+            Request::Power(true) => {
+                self.say("asked to switch on, and BlueZ is to be started");
+                self.start_programs();
+                if self.programs != Programs::Stopped {
+                    self.turning = Some(Turning {
+                        on: true,
+                        until: Instant::now() + self.config.wake + SWITCH,
+                        refused: 0,
+                        again: false,
+                    });
+                }
+            }
+            Request::Power(false) => {
+                self.say("asked to switch off again");
+                self.turning = None;
+            }
+            Request::Forget(address) => {
+                self.say(&format!(
+                    "asked to forget {address}: BlueZ is to be started"
+                ));
+                self.snapshot.devices.retain(|d| d.address != address);
+                self.to_forget.push(address);
+                self.start_programs();
+            }
+            // Only with the radio on.
+            Request::Connect(_) | Request::Disconnect(_) | Request::Search | Request::Stop => {}
+        }
+    }
+
+    fn start_programs(&mut self) {
+        let Some(services) = &self.config.services else {
+            return;
+        };
+        if self.programs != Programs::Stopped {
+            return;
+        }
+        let begun = services.lock().unwrap().start();
+        match begun {
+            Ok(()) => self.programs = Programs::Starting(Instant::now() + self.config.wake),
+            Err(why) => self.say(&format!("BlueZ was not started: {why}")),
+        }
+    }
+
+    /// Stops the programs once the radio has been off for long enough.
+    fn rest_programs(&mut self) {
+        let off = !self.snapshot.powered && self.turning.is_none();
+        if self.config.services.is_none() || !self.alive || !off || self.misses > 0 {
+            self.off_since = None;
+            return;
+        }
+        let since = *self.off_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < self.config.rest_after {
+            return;
+        }
+        self.off_since = None;
+        let services = self.config.services.clone();
+        let stopped = services.map(|services| services.lock().unwrap().stop());
+        match stopped {
+            Some(Ok(())) => {
+                self.programs = Programs::Stopped;
+                self.say("BlueZ is stopped: the radio has been off for a while");
+            }
+            Some(Err(why)) => {
+                self.say(&format!("BlueZ is left running from now on: {why}"));
+                self.config.services = None;
+            }
+            None => {}
+        }
+    }
+
+    /// Looks for a BlueZ that was started. Whether there is one to go on with.
+    fn programs_run(&mut self) -> bool {
+        let until = match self.programs {
+            Programs::Running => return true,
+            Programs::Stopped => return false,
+            Programs::Starting(until) => until,
+        };
+        let look = Duration::from_secs(1).min(self.config.call);
+        match snapshot_within(&mut self.bus, &self.config.adapter, look) {
+            Ok(snapshot) if snapshot.adapter => {
+                self.snapshot = snapshot;
+                self.say("BlueZ answers after its start");
+            }
+            answer => {
+                if matches!(answer, Err(ref why) if !matches!(why, Error::Timeout | Error::Remote { .. }))
+                {
+                    self.open_again();
+                }
+                if Instant::now() < until {
+                    return false;
+                }
+                // It goes on being asked, as when it falls silent.
+                self.programs = Programs::Running;
+                self.to_forget.clear();
+                if let Some(services) = &self.config.services {
+                    services.lock().unwrap().leave();
+                }
+                self.lost("BlueZ did not come after its start");
+                return false;
+            }
+        }
+        self.programs = Programs::Running;
+        let services = self.config.services.clone();
+        if let Some(Err(why)) = services.map(|services| services.lock().unwrap().ready()) {
+            self.say(&format!("not everything around BlueZ was started: {why}"));
+        }
+        if let Some(turning) = &mut self.turning {
+            turning.until = Instant::now() + SWITCH;
+            turning.again = true;
+        }
+        for address in std::mem::take(&mut self.to_forget) {
+            self.handle(Request::Forget(address));
+        }
+        true
     }
 
     fn device(&self, address: &str) -> Option<&Seen> {
@@ -1037,6 +1204,10 @@ impl Worker {
     /// One round: ask what there is, take in the answers that have come,
     /// move what is under way along, and publish.
     fn step(&mut self) {
+        if !self.programs_run() {
+            self.publish();
+            return;
+        }
         match snapshot_within(&mut self.bus, &self.config.adapter, self.config.call) {
             Ok(snapshot) if !snapshot.adapter => {
                 self.misses = 0;
@@ -1126,6 +1297,7 @@ impl Worker {
         }
         self.order
             .retain(|path| self.snapshot.devices.iter().any(|d| &d.path == path));
+        self.rest_programs();
         self.publish();
     }
 

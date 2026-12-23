@@ -142,6 +142,13 @@ while [ $left -gt 0 ]; do
 	[ $lasted -lt $SOON ] && break
 done
 kill $WAIT 2>/dev/null
+# DACOS stops the system's Bluetooth while it is off. If it crashed then, it
+# is started again for the stock player, as the system itself does it.
+RESTS=${DACOS_RESTS:-/tmp/dacos-bt-rests}
+if [ -e "$RESTS" ]; then
+	rm -f "$RESTS"
+	(bt_suspend; bt_resume) > /dev/null 2>&1 &
+fi
 # However DACOS ended, the screen is on for what comes next.
 FB=/sys/class/graphics/fb0/blank
 LIGHT=/sys/class/backlight/backlight_pwm0/brightness

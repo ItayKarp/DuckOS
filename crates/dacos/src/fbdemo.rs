@@ -476,6 +476,7 @@ pub fn live(
     // Since when Power is held.
     let mut power_down: Option<f64> = None;
     let mut brightness = ui.app().brightness();
+    let mut quiet = crate::memory::Quiet::default();
     // Since when it is at a level that has not been kept.
     let mut unkept: Option<f64> = None;
     // How bright the light is: less than that just before the screen goes off.
@@ -682,6 +683,11 @@ pub fn live(
         // Only now: the log is on the card, which may take its time.
         if let Some(line) = say {
             log(&line);
+        }
+        if quiet.is_due(on, tick_start)
+            && let Some((kb, ms)) = crate::memory::give_back()
+        {
+            log(&format!("{kb} KB of memory given back in {ms:.1} ms"));
         }
         // While it is off time still passes (the music, the volume), but
         // there is nothing to show a picture on.

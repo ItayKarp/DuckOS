@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dacos_audio::{Goes, Output, Request, Routed, Samples, Service, Volume};
+use dacos_bt::services::Services;
 use dacos_bt::wire::{CALL, Framer};
 use dacos_bt::{BluezBluetooth, Bus, Config, Message, Value};
 use dacos_ui_model::bluetooth::{Bluetooth, Link, Power, State};
@@ -62,6 +63,8 @@ struct Model {
     gone: bool,
     /// The daemon is there and takes calls, but answers none of them.
     silent: bool,
+    /// The bus is there and BlueZ is not on it.
+    absent: bool,
     /// How many times it will still refuse to switch the radio.
     refuses: u32,
 }
@@ -357,6 +360,11 @@ fn serve(mut stream: UnixStream, model: Arc<Mutex<Model>>) {
                     let error = "org.bluez.Error.Failed";
                     out.push(Message::error_reply(&call, error, "Cancelled"));
                 }
+            }
+            if model.lock().unwrap().absent {
+                let name = "org.freedesktop.DBus.Error.ServiceUnknown";
+                out.push(Message::error_reply(&call, name, "no org.bluez"));
+                continue;
             }
             match answer(&mut model.lock().unwrap(), &call) {
                 Some(reply) => out.push(reply),
@@ -1425,4 +1433,189 @@ fn a_system_that_is_still_starting_is_waited_for_and_a_tap_is_not_lost() {
     drop(radio);
     assert!(began.elapsed() < Duration::from_secs(2));
     let _ = std::fs::remove_dir_all(&folder);
+}
+
+/// Stops and starts the stand-in for BlueZ, and notes what it was told.
+#[derive(Clone)]
+struct Programs {
+    model: Arc<Mutex<Model>>,
+    told: Arc<Mutex<Vec<&'static str>>>,
+    /// They cannot be stopped.
+    stuck: bool,
+    /// Started, they do not come.
+    dead: bool,
+}
+
+impl std::fmt::Debug for Programs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Programs")
+    }
+}
+
+impl Services for Programs {
+    fn stop(&mut self) -> std::io::Result<()> {
+        self.told.lock().unwrap().push("stop");
+        if self.stuck {
+            return Err(std::io::Error::other("one of them does not run"));
+        }
+        self.model.lock().unwrap().absent = true;
+        Ok(())
+    }
+
+    fn start(&mut self) -> std::io::Result<()> {
+        self.told.lock().unwrap().push("start");
+        let model = self.model.clone();
+        if !self.dead {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                model.lock().unwrap().absent = false;
+            });
+        }
+        Ok(())
+    }
+
+    fn ready(&mut self) -> std::io::Result<()> {
+        self.told.lock().unwrap().push("ready");
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.told.lock().unwrap().push("leave");
+    }
+}
+
+impl Programs {
+    fn of(model: &Arc<Mutex<Model>>) -> Programs {
+        Programs {
+            model: model.clone(),
+            told: Arc::default(),
+            stuck: false,
+            dead: false,
+        }
+    }
+
+    fn told(&self) -> Vec<&'static str> {
+        self.told.lock().unwrap().clone()
+    }
+
+    fn config(&self) -> Config {
+        Config {
+            services: Some(Arc::new(Mutex::new(self.clone()))),
+            rest_after: Duration::from_millis(200),
+            wake: Duration::from_millis(600),
+            ..config()
+        }
+    }
+
+    fn until_told(&self, what: &str) {
+        let began = Instant::now();
+        while !self.told().contains(&what) {
+            assert!(began.elapsed() < Duration::from_secs(5), "never: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn near() -> Arc<Mutex<Model>> {
+    Arc::new(Mutex::new(Model {
+        devices: neighbourhood(),
+        ..Model::default()
+    }))
+}
+
+#[test]
+fn bluez_is_stopped_while_the_radio_is_off_and_started_for_the_switch() {
+    let model = near();
+    let programs = Programs::of(&model);
+    let mut radio = radio(&model, programs.config());
+    radio.set_power(true);
+    until(&mut radio, "the radio on", |s| s.power == Power::On);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(programs.told().is_empty(), "not while the radio is on");
+
+    radio.set_power(false);
+    until(&mut radio, "the radio off", |s| s.power == Power::Off);
+    programs.until_told("stop");
+    std::thread::sleep(Duration::from_millis(200));
+    radio.tick(16);
+    // Off, not "not available", and what is remembered is still known.
+    assert_eq!(radio.state().power, Power::Off);
+    assert_eq!(radio.state().known.len(), 1);
+    assert_eq!(programs.told(), ["stop"], "once");
+
+    radio.set_power(true);
+    assert_eq!(radio.state().power, Power::TurningOn, "it answers at once");
+    until(&mut radio, "the radio on again", |s| s.power == Power::On);
+    assert_eq!(programs.told(), ["stop", "start", "ready"]);
+}
+
+#[test]
+fn switched_off_again_while_bluez_starts_it_stays_off() {
+    let model = near();
+    let programs = Programs::of(&model);
+    let mut radio = radio(&model, programs.config());
+    programs.until_told("stop");
+    radio.set_power(true);
+    programs.until_told("start");
+    radio.set_power(false);
+    programs.until_told("ready");
+    std::thread::sleep(Duration::from_millis(100));
+    radio.tick(16);
+    assert_eq!(radio.state().power, Power::Off);
+    assert_eq!(switched(&model), 0, "the radio was never on");
+}
+
+#[test]
+fn a_device_is_forgotten_though_bluez_is_stopped() {
+    let model = near();
+    let programs = Programs::of(&model);
+    let mut radio = radio(&model, programs.config());
+    programs.until_told("stop");
+    radio.forget("AA:00:00:00:00:01");
+    until(&mut radio, "gone from the list", |s| s.known.is_empty());
+    programs.until_told("ready");
+    let removed = || calls(&model).iter().any(|c| c.starts_with("RemoveDevice"));
+    until(&mut radio, "gone from BlueZ", |_| removed());
+    radio.tick(16);
+    assert!(radio.state().known.is_empty());
+    assert_eq!(radio.state().power, Power::Off);
+}
+
+#[test]
+fn a_bluez_that_does_not_come_back_is_said_and_one_that_stays_is_left() {
+    let model = near();
+    let programs = Programs {
+        dead: true,
+        ..Programs::of(&model)
+    };
+    let mut dead = radio(&model, programs.config());
+    programs.until_told("stop");
+    dead.set_power(true);
+    until(&mut dead, "no radio", |s| s.power == Power::Unavailable);
+    assert_eq!(programs.told(), ["stop", "start", "leave"]);
+    // Whenever it comes after all, it is taken.
+    model.lock().unwrap().absent = false;
+    until(&mut dead, "the radio, off", |s| s.power == Power::Off);
+
+    let model = near();
+    let stuck = Programs {
+        stuck: true,
+        ..Programs::of(&model)
+    };
+    let mut radio = radio(&model, stuck.config());
+    stuck.until_told("stop");
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(stuck.told(), ["stop"], "it is not tried again");
+    radio.set_power(true);
+    until(&mut radio, "the radio on", |s| s.power == Power::On);
+}
+
+#[test]
+fn whoever_comes_after_dacos_has_bluez_again() {
+    let model = near();
+    let programs = Programs::of(&model);
+    let radio_ = radio(&model, programs.config());
+    programs.until_told("stop");
+    drop(radio_);
+    assert_eq!(programs.told(), ["stop", "leave"]);
 }

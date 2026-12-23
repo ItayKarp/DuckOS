@@ -58,7 +58,7 @@ pub struct Library {
 }
 
 /// The library with new songs in it, or a new day's mixes.
-struct News {
+pub(crate) struct News {
     arrival: Arrival,
     paths: HashMap<TrackId, PathBuf>,
     sources: Sources,
@@ -118,14 +118,14 @@ impl Library {
 
     /// The mixes are not those of the day it is. A clock that was never set
     /// does not know what day it is.
-    fn is_new_day(&self, now: u32) -> bool {
+    pub(crate) fn is_new_day(&self, now: u32) -> bool {
         let day = local_day(now, self.ahead.load(Ordering::Relaxed));
         now >= CLOCK_FLOOR && day != self.today.day
     }
 
     /// Builds the mixes of the day it is, from all that was heard before it.
     /// Without the library or the log, those there are stay.
-    fn new_day(&mut self, now: u32) -> Result<News, String> {
+    pub(crate) fn new_day(&mut self, now: u32) -> Result<News, String> {
         let index = LibIndex::read(&self.file)?;
         let events = playlog::read(&self.data.join("events.log"))?;
         let offset = self.ahead.load(Ordering::Relaxed);
