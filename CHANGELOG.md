@@ -1,5 +1,188 @@
 # Changelog
 
+## [0.5.0](https://github.com/ItayKarp/DuckOS/compare/v0.4.1...v0.5.0) (2026-12-23)
+
+### In short
+
+**New**
+
+- Add Music downloads songs from Telegram straight to the card
+- Search for artists, albums and songs
+- A mix of new music
+- New mixes at four in the morning
+- A bigger top bar with Wi-Fi and the exact volume
+- A queue with Up Next, and swipes that fill it and skip
+- Always-On Song also stays when Power turns the screen off
+- Always-On Song wakes smoothly into the screen it covered
+- Like or hide a song or an artist, and Liked Songs on Home
+- Move to another place in a song with a finger or a held key
+- Skip songs with a swipe on the mini player
+- The brightness of Always-On Song goes with a finger on its edge
+- Tracks of the same kind follow each other without a gap
+- The buttons of Bluetooth headphones work, and they are told what plays
+
+**Fixed**
+
+- A song heard once is not called new
+- Flicking through songs does not empty the next day's mixes
+- No black picture just before the screen goes off
+- Settings &gt; Display opens with the Always-On Song switch in sight
+- The charging mark changes at once with the cable
+- The first skip changes the song on the dark screen too
+- The lowest brightness can still be read
+- A song goes on when another Bluetooth device is chosen
+- Headphones that are connected but silent are put right
+- DACOS starts itself again when it was read wrong from the card
+
+### New
+
+#### Add Music
+
+**Add Music downloads songs from Telegram straight to the card** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+Home has a new page, Add Music. Sign in to your own Telegram with a QR code or a phone number, open any of your chats, and download songs from it over Wi-Fi, one or many. No computer is needed.
+
+- "Get New Songs" is a switch for each chat: what comes in after it is put on is downloaded by itself, also with the screen off.
+- Downloads go on after a cut or a restart, and stop when the battery is low. Each file is checked, and gets a place on the card, a cover and the names it lacks.
+- New songs are in the library without a restart, also while music plays.
+- The sign-in is kept in the player's own memory, never on the card.
+- Telegram's ads are a small mark in the top bar.
+
+#### Search
+
+**Search for artists, albums and songs** ([2b899ed](https://github.com/ItayKarp/DuckOS/commit/2b899edd0451202aee05f265bdf8362b134f8997))
+
+Tap the magnifying glass on Home, or choose Search under Songs. The best two finds show over the keys while you type and open or play with a tap; the Search key lists everything that was found.
+
+- Accents, capitals and signs make no difference: "bjork" finds Björk and "acdc" finds AC/DC. The artist's name helps to find a song.
+- There are Hebrew letters too.
+- Letters that are likely to come next in the names of your library are easier to hit. The keys look the same, and the middle of a key always types it. Passwords, codes and numbers keep fixed keys.
+- A name you nearly typed is offered as "Did you mean".
+
+#### Mixes
+
+**A mix of new music** ([4524102](https://github.com/ItayKarp/DuckOS/commit/4524102ee3261bf538e8baba046aae3721662d43))
+
+"New Music" is the last mix on Home: at most 25 songs added in the last 30 days and hardly played, whatever kind they are. The artists take turns, and Now Playing says when a song was added.
+
+- A song is as new as its file's date, so a file whose tags were edited counts as new again.
+- When more than half the library is new, there is no such mix.
+
+**New mixes at four in the morning** ([c0a2673](https://github.com/ItayKarp/DuckOS/commit/c0a2673e0d611f4bab6be9ff640c76305862acbd))
+
+The day's new mixes are made at 04:00 while DACOS runs. Until now that happened only when it was started. Home shows them by itself, and what is playing goes on. If the player was off at four, they are made at the next start.
+
+#### Screens and touch
+
+**A bigger top bar with Wi-Fi and the exact volume** ([f4bfd5d](https://github.com/ItayKarp/DuckOS/commit/f4bfd5d22e2675da134df5ef9ee1ed0db6af6f95))
+
+The clock is bold and larger, and so are the Bluetooth and battery marks.
+
+- The volume stands right after the clock: a speaker, and the exact number.
+- The Wi-Fi mark is white when joined to a network, dim while Wi-Fi is on without one, and gone when it is off.
+- The play mark is gone from the bar.
+
+**A queue with Up Next, and swipes that fill it and skip** ([acfc80b](https://github.com/ItayKarp/DuckOS/commit/acfc80b66815602bfa50033c32fbc62475cbb202))
+
+The icon at the top right of Now Playing opens the queue. Up Next has the songs you put in by hand; they play first, once each, and then the rest of what you started goes on. Shuffle and loop leave Up Next alone, and starting something else keeps it.
+
+- Swipe right on a song in a list to put it into Up Next. In the queue, swipe left to take a song out, or drag its handle to move it.
+- Hold a song or an album to play it next or add it.
+- Because a swipe right on a song now adds it, going back from there begins at the left edge of the screen. Where there is no song, a swipe right goes back as before.
+
+**Always-On Song also stays when Power turns the screen off** ([447c7f2](https://github.com/ItayKarp/DuckOS/commit/447c7f26575ddbb54f07830bc89ace7fb8113711))
+
+With the switch on and a song playing, Power leaves the song on the screen, as when the screen goes off by itself. Paused, the song goes after 3 seconds instead of a minute. The switch is in Settings, Display, and is off at first.
+
+**Always-On Song wakes smoothly into the screen it covered** ([ea93d33](https://github.com/ItayKarp/DuckOS/commit/ea93d33e77a1e15c403767ecd066505b8b83fb5e))
+
+Power used to change the picture and the light in one step. Now the light comes up while the song dissolves into the screen that was left, in about half a second. On Now Playing the cover moves up to its place. Power again half way brings the song back at once.
+
+**Like or hide a song or an artist, and Liked Songs on Home** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+Tap the heart on Now Playing to like a song. Hold the heart, or hold a song or an artist in a list, for the rest: hide it, or say that it is not for this mix. Everything you like is in Liked Songs on Home.
+
+- A hidden song stays in the library, greyed, and plays only when you choose it. One hidden while it plays is left at once.
+- The next day's mixes follow what you said.
+
+**Move to another place in a song with a finger or a held key** ([47c780f](https://github.com/ItayKarp/DuckOS/commit/47c780f4fd0f4ac9f95f767d44fd4fcd7d088309))
+
+Slide along the progress bar on Now Playing. The bar grows, and the time gone and the time left stand large over its ends. The music plays on meanwhile, and the song goes to the new place when you lift the finger.
+
+- The bar can be taken anywhere between the song's names and the buttons.
+- Next or Previous held does the same, ten seconds at a time.
+- The end of the bar is two seconds before the song's, so it never skips by accident. A paused song stays paused.
+
+**Skip songs with a swipe on the mini player** ([acfc80b](https://github.com/ItayKarp/DuckOS/commit/acfc80b66815602bfa50033c32fbc62475cbb202))
+
+Left is the next song and right the one before. Where there is none, it gives a little and comes back, and the music goes on.
+
+**The brightness of Always-On Song goes with a finger on its edge** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+Slide up or down on the right edge of the dark screen, where there is a faint line. It has a level of its own, which is kept.
+
+#### Sound
+
+**Tracks of the same kind follow each other without a gap** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+The next song is made ready ten seconds before the one that plays ends, and the silence that MP3 files have at both ends is cut. Between songs of different sample rates there is still a short break.
+
+#### Bluetooth
+
+**The buttons of Bluetooth headphones work, and they are told what plays** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+Play, pause, next and previous on the headphones do the same as the keys of the player. On AirPods one, two and three taps work.
+
+### Fixed
+
+#### Mixes
+
+**A song heard once is not called new** ([4524102](https://github.com/ItayKarp/DuckOS/commit/4524102ee3261bf538e8baba046aae3721662d43))
+
+Nor is it called "on repeat".
+
+**Flicking through songs does not empty the next day's mixes** ([4524102](https://github.com/ItayKarp/DuckOS/commit/4524102ee3261bf538e8baba046aae3721662d43))
+
+Every song you flicked past was counted as heard and rested the next day, so an evening of looking around left the mixes with a handful of songs. Songs flicked past no longer count.
+
+#### Screens and touch
+
+**No black picture just before the screen goes off** ([acfc80b](https://github.com/ItayKarp/DuckOS/commit/acfc80b66815602bfa50033c32fbc62475cbb202))
+
+A black picture was drawn for a moment before the light went out.
+
+**Settings &gt; Display opens with the Always-On Song switch in sight** ([447c7f2](https://github.com/ItayKarp/DuckOS/commit/447c7f26575ddbb54f07830bc89ace7fb8113711))
+
+The page used to open with the switch out of sight, below the edge of the screen.
+
+**The charging mark changes at once with the cable** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+It could take 20 seconds after the cable went in or out.
+
+**The first skip changes the song on the dark screen too** ([c5bad57](https://github.com/ItayKarp/DuckOS/commit/c5bad576b4af8220f8b05f77d4f27ba9cbc6da7b))
+
+With Always-On Song, the song before stayed on the screen after the first skip. A skip also waited up to 3 seconds for the new cover. Now the new song shows within 0.4 seconds, and its cover follows if it was not ready.
+
+**The lowest brightness can still be read** ([acfc80b](https://github.com/ItayKarp/DuckOS/commit/acfc80b66815602bfa50033c32fbc62475cbb202))
+
+At the bottom of the bar the screen was so dark that it looked like it was off. The bar now begins at a light that can be read. Always-On Song keeps its own low light.
+
+#### Bluetooth
+
+**A song goes on when another Bluetooth device is chosen** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+It used to stop, with nothing left to play. Now it waits at its place and goes on at the new device. If that one does not connect, the song stays paused where it was.
+
+**Headphones that are connected but silent are put right** ([209aef0](https://github.com/ItayKarp/DuckOS/commit/209aef03c5706a2834be517e54e6d5855569b1fd))
+
+Sometimes headphones connected and took no sound. DACOS now notices, asks for the sound again and then connects them afresh, while the song waits at its place. If neither helps, the song stays paused.
+
+#### Starting and updating
+
+**DACOS starts itself again when it was read wrong from the card** ([acfc80b](https://github.com/ItayKarp/DuckOS/commit/acfc80b66815602bfa50033c32fbc62475cbb202))
+
+The program was once read wrong from the card and ran on damaged, which kept the processor busy for a day. DACOS now compares itself with the card every 15 minutes and starts itself again when nobody would notice.
+
 ## [0.4.1](https://github.com/ItayKarp/DuckOS/compare/v0.4.0...v0.4.1) (2026-12-20)
 
 
