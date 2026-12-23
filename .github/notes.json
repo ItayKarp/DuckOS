@@ -1,0 +1,15 @@
+{
+  "areas": [
+    { "name": "Add Music", "scopes": ["add-music"] },
+    { "name": "Search", "scopes": ["search"] },
+    { "name": "Mixes", "scopes": ["mixes", "rec", "daily"] },
+    { "name": "Library", "scopes": ["library", "events"] },
+    { "name": "Screens and touch", "scopes": ["ui"] },
+    { "name": "Sound", "scopes": ["audio"] },
+    { "name": "Bluetooth", "scopes": ["bt"] },
+    { "name": "Wi-Fi", "scopes": ["wifi"] },
+    { "name": "Starting and updating", "scopes": ["os"] },
+    { "name": "On the computer", "scopes": ["sim", "sync"] },
+    { "name": "Everything else", "scopes": [""] }
+  ]
+}

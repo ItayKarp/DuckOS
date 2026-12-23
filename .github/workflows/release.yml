@@ -59,6 +59,43 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # release-please lists only the first line of each commit. This puts
+      # the descriptions in, sorted by area, in the changelog of the pull
+      # request and in its text, which becomes the text of the release.
+      # release-please writes both afresh at every push, and this follows.
+      # The commit is amended, not added to: the pull request stays one
+      # commit however it is merged, and the build number counts from it.
+      - name: The whole release notes
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          pr=$(gh pr list --label "autorelease: pending" --state open --json number,headRefName -q '.[0] // empty | "\(.number) \(.headRefName)"')
+          if [ -z "$pr" ]; then echo "no release pull request is open"; exit 0; fi
+          number=${pr%% *}
+          branch=${pr#* }
+          gh auth setup-git
+          git fetch -q origin "$branch"
+          tip=$(git rev-parse FETCH_HEAD)
+          git worktree add -q --detach "$RUNNER_TEMP/release" "$tip"
+          notes="$RUNNER_TEMP/notes.md"
+          python3 .github/notes.py write "$RUNNER_TEMP/release/CHANGELOG.md" > "$notes"
+          cd "$RUNNER_TEMP/release"
+          if ! git diff --quiet; then
+            git config user.name "$(git log -1 --format=%an)"
+            git config user.email "$(git log -1 --format=%ae)"
+            git commit -q --amend --no-edit CHANGELOG.md
+            git push -q --force-with-lease="$branch:$tip" origin "HEAD:refs/heads/$branch"
+          fi
+          # Between the two rules is what release-please reads back.
+          {
+            echo "Merging this is the release. The notes below become its text."
+            printf -- '---\n\n\n'
+            cat "$notes"
+            printf '\n---\n'
+            echo "Kept up to date by release-please and .github/notes.py (docs/versioning.md)."
+          } > "$RUNNER_TEMP/body.md"
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/$number" -F "body=@$RUNNER_TEMP/body.md" --silent
+
       # The first number of the version is the owner's to raise. This turns
       # the run red when a commit would raise it; it cannot stop the merge.
       - name: No commit raises the milestone by itself
@@ -71,6 +108,15 @@ jobs:
           released=$(git log -1 --first-parent -m --format=%H -- .release-please-manifest.json)
           echo "last release $last, next $next"
           git log --format=%B "$released..HEAD" | .github/milestone.sh "$last" "$next"
+
+      # Turns the run red; the commits are on main already. What was left out
+      # can be said in .github/release-notes/ (docs/versioning.md §3).
+      - name: Every commit has a title and a description
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if ! git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then echo "nothing to compare with"; exit 0; fi
+          python3 .github/notes.py check "$BEFORE..HEAD"
 
   # The program for the player, added to the release as a download.
   download:

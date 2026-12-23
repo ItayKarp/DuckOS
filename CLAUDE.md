@@ -26,7 +26,9 @@ The first line of a commit says what kind of change it is, because the version n
 - `feat: ...` for something the owner can newly see, hear or do;
 - `fix: ...` for a fault put right, `perf: ...` for the same thing made faster or lighter;
 - `docs`, `test`, `refactor`, `build`, `ci`, `chore` for changes the owner would not notice;
-- a scope in brackets where it helps (`fix(bt): ...`), and `!` (`feat(events)!: ...`) with a `BREAKING CHANGE: ` line in the body when the owner has to do something or loses something after the change.
+- a scope in brackets, which sorts it into an area of the release notes (`fix(bt): ...`; the areas are in `.github/notes.json`), and `!` (`feat(events)!: ...`) with a `BREAKING CHANGE: ` line in the body when the owner has to do something or loses something after the change.
+
+Every commit, of every type, also has a full description after an empty line (the owner, 2026-12-23: "all commits should have a title and full description, so the release notes are detailed properly"). For `feat`, `fix` and `perf` it is printed in the release notes, so it is written for the owner: what they can do now and how, or what was wrong and how it is now, with `- ` points for the details. What only a developer needs (how it was built, tests, what is not known yet) comes last, after a line starting `Internal:`, which stays out of the notes. A commit that does several things has each of the others under the first, with a title of its own in the same form and a description of its own.
 
 Do not change the version by hand in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md` or the tracker's header: the release pull request does that.
 

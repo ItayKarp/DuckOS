@@ -19,7 +19,7 @@ A Rust operating system and music player for the TempoTec Variations V1 (2025), 
 
 **The version number and the release notes are made from the commit messages,** by [release-please](https://github.com/googleapis/release-please). A commit whose first line is not in the form below moves no number and is missing from the release notes, and nothing warns about it.
 
-The first line:
+Every commit has a title and a full description. The first line is the title:
 
 ```
 type(scope): What changed, as a sentence
@@ -33,7 +33,7 @@ type(scope): What changed, as a sentence
 | `docs`, `test`, `refactor`, `build`, `ci`, `chore` | What the owner would not notice | nothing | not shown |
 
 1. **The type is in small letters, with a colon and a space after it.** `feat: ...`, not `Feat ...` or `feature: ...`.
-2. **The scope is optional:** `ui`, `audio`, `bt`, `rec`, `daily`, `library`, `events`, `sim`, `sync`, `os`.
+2. **The scope says where,** and sorts the change into an area of the release notes: `add-music`, `search`, `mixes`, `rec`, `daily`, `library`, `events`, `ui`, `audio`, `bt`, `wifi`, `os`, `sim`, `sync`. The areas and their names are in `.github/notes.json`.
 3. **Breaking means the owner has to do something, or loses something** (a setting, a pairing, the listening log). Then put `!` before the colon, and a line in the body that says what to do:
 
    ```
@@ -42,20 +42,28 @@ type(scope): What changed, as a sentence
    BREAKING CHANGE: The old log is not read. Run `...` once to bring it over.
    ```
 
-4. **A commit that does several things** names the others at the end of its body, one line each in the same form, after an empty line. Each gets its own line in the release notes:
+4. **The description is always there, of every type of commit,** after an empty line. For `feat`, `fix` and `perf` it is printed in the release notes, so it is written for the owner: what they can do now and how, or what was wrong and how it is now. What only a developer needs comes last, after a line that starts `Internal:`, and stays out of the notes.
+5. **A commit that does several things** has the others under the first, each with a title in the same form after an empty line, and a description of its own:
 
    ```
    feat(bt): One Bluetooth page for Settings and the panel
 
-   What was done and why.
+   Settings and the pull-down panel open the same page. It lists the devices
+   you have used, and a held one can be forgotten.
+
+   - What is worth knowing about it, one point a line.
+
+   Internal: how it was built, tests, what is not known yet.
 
    perf(ui): A held volume key speeds up sooner
+
+   It takes half a second now. A tap is still one step.
    ```
 
-5. **No attribution lines** (`Co-authored-by` and the like).
-6. **Never change the version by hand** in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `.release-please-manifest.json` or the header of `docs/PRD-status.md`. The release pull request does that.
-7. **If a pull request is squashed,** its title becomes the first line of the commit, so the title follows these rules too.
-8. **A new crate** needs its line in `release-please-config.json`. A test fails until it has one.
+6. **No attribution lines** (`Co-authored-by` and the like).
+7. **Never change the version by hand** in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `.release-please-manifest.json` or the header of `docs/PRD-status.md`. The release pull request does that.
+8. **If a pull request is squashed,** its title becomes the first line of the commit, so the title follows these rules too.
+9. **A new crate** needs its line in `release-please-config.json`. A test fails until it has one.
 
 ### How a release happens
 

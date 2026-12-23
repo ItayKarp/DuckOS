@@ -15,14 +15,15 @@ type(scope): What changed, as a sentence
    - a fault put right: `fix` (raises the last number);
    - the same thing, faster or lighter: `perf` (raises the last number);
    - nothing they would notice: `docs`, `test`, `refactor`, `build`, `ci` or `chore` (no number moves).
-2. **Scope,** optional: `ui`, `audio`, `bt`, `rec`, `daily`, `library`, `events`, `sim`, `sync`, `os`.
-3. **If the owner has to do something after the change, or loses something,** put `!` before the colon and a body line starting `BREAKING CHANGE: ` that says what they have to do. A moved button or a new look is not breaking.
-4. **If the commit does several things,** end the body with an empty line and then one line for each of the others, in the same form (`perf(ui): ...`).
-5. **No attribution lines:** no `Co-authored-by`, no "Generated with".
-6. **Never edit a version by hand:** not in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `.release-please-manifest.json`, nor the header of `docs/PRD-status.md`. The release pull request does it.
-7. **A pull request's title follows the same form,** because squashing makes it the first line of the commit.
-8. **Do not merge the release pull request** ("chore(main): release X.Y.Z"). Merging it is the release, and the owner does it themselves, when they want to. Do not offer or suggest it either, however well a test went: the pull request stays open and collects work.
-9. **Never raise the first number yourself.** It is a milestone with a checklist (`docs/versioning.md` §2). `Release-As:` goes into a commit only when the owner says which number.
+2. **Scope:** `add-music`, `search`, `mixes`, `rec`, `daily`, `library`, `events`, `ui`, `audio`, `bt`, `wifi`, `os`, `sim`, `sync`. It sorts the change into an area of the release notes (`.github/notes.json`).
+3. **Every commit has a full description** after an empty line, whatever its type. For `feat`, `fix` and `perf` it is printed in the release notes, so write it for the owner: what they can do now and how, or what was wrong and how it is now, with points (`- `) for the details. Put what only a developer needs (how it was built, tests, what is not known) last, after a line that starts `Internal:`; that stays out of the notes. The workflow turns red for a commit without a description.
+4. **If the owner has to do something after the change, or loses something,** put `!` before the colon and a body line starting `BREAKING CHANGE: ` that says what they have to do. A moved button or a new look is not breaking.
+5. **If the commit does several things,** put the others under the first, each with an empty line, a title in the same form (`perf(ui): ...`) and a description of its own.
+6. **No attribution lines:** no `Co-authored-by`, no "Generated with".
+7. **Never edit a version by hand:** not in `Cargo.toml`, `Cargo.lock`, `CHANGELOG.md`, `.release-please-manifest.json`, nor the header of `docs/PRD-status.md`. The release pull request does it.
+8. **A pull request's title follows the same form,** because squashing makes it the first line of the commit.
+9. **Do not merge the release pull request** ("chore(main): release X.Y.Z"). Merging it is the release, and the owner does it themselves, when they want to. Do not offer or suggest it either, however well a test went: the pull request stays open and collects work.
+10. **Never raise the first number yourself.** It is a milestone with a checklist (`docs/versioning.md` §2). `Release-As:` goes into a commit only when the owner says which number.
 
 Commit only when the owner asks. The rules for people are in [README.md](README.md#commit-rules) and the reasons in [docs/versioning.md](docs/versioning.md). If you change the rules, change them in all four places: there, here, and in `CLAUDE.md`.
 

@@ -1,6 +1,6 @@
 # DACOS: versions and releases
 
-What the numbers mean, how a commit is written so that the right number moves, and how a release is made. The machinery is [release-please](https://github.com/googleapis/release-please); its settings are `release-please-config.json` and `.release-please-manifest.json` at the top of the repository, and the workflow is `.github/workflows/release.yml`.
+What the numbers mean, how a commit is written so that the right number moves, and how a release is made. The machinery is [release-please](https://github.com/googleapis/release-please); its settings are `release-please-config.json` and `.release-please-manifest.json` at the top of the repository, and the workflow is `.github/workflows/release.yml`. The text of the release notes is made by `.github/notes.py` (§3).
 
 ## 1. Why not plain semantic versioning
 
@@ -69,7 +69,7 @@ A first line of the form
 type(scope): What changed, as a sentence
 ```
 
-and nothing else changes: the body is free, and there are no attribution lines.
+then an empty line and a full description. There are no attribution lines.
 
 | Type | For | Moves | In the release notes |
 |---|---|---|---|
@@ -81,10 +81,37 @@ and nothing else changes: the body is free, and there are no attribution lines.
 | `refactor` | Code moved about, nothing changed for the owner | nothing | not shown |
 | `build`, `ci`, `chore` | The build, the workflows, housekeeping | nothing | not shown |
 
-- **Scope** is optional and says where: `ui`, `audio`, `bt`, `rec`, `daily`, `library`, `events`, `sim`, `sync`, `os`.
+- **Scope** says where, and sorts the change into an area of the release notes: `add-music`, `search`, `mixes`, `rec`, `daily`, `library`, `events`, `ui`, `audio`, `bt`, `wifi`, `os`, `sim`, `sync`. Without one it comes under "Everything else". The areas, their names and their order are in `.github/notes.json`.
+- **The description** is there in every commit, whatever its type (the owner, 2026-12-23). For `feat`, `fix` and `perf` it is printed in the release notes, so it is written for the owner: what they can do now and how, or what was wrong and how it is now, with points (`- `) for the details.
+- **`Internal:`** at the start of a line ends what is printed. After it comes what only a developer needs: how it was built, tests, what is not known yet.
 - **`!` after the type or scope** (`feat(events)!: ...`) marks a change that asks something of the owner. The body then has a line starting `BREAKING CHANGE: ` that says what they have to do.
-- **A commit that does several things** can say so at the end of its body, one line each, written the same way (`fix(ui): ...`). Each gets its own line in the release notes.
+- **A commit that does several things** has the others under the first, each after an empty line, with a title written the same way (`fix(ui): ...`) and a description of its own. Each has its own place in the release notes.
 - A commit whose first line is not in this form is left out of the release notes and moves no number. That is how every commit before versioning began is treated.
+
+An example:
+
+```
+feat(bt): One Bluetooth page for Settings and the panel
+
+Settings and the pull-down panel open the same page. It lists the devices
+you have used, and a held one can be forgotten.
+
+- What is worth knowing about it, one point a line.
+
+Internal: how it was built, tests, what is not known yet.
+
+perf(ui): A held volume key speeds up sooner
+
+It takes half a second now. A tap is still one step.
+```
+
+### What the notes look like
+
+First "In short", the titles of everything; then "New", "Fixed" and "Faster" (the `changelog-sections` of `release-please-config.json`), in each the areas, and in each area the changes with their descriptions.
+
+release-please itself lists only the titles, and has no setting for more. After each of its runs the workflow puts the rest in with `.github/notes.py`: into `CHANGELOG.md` on the branch of the release pull request, and into the text of the pull request, which release-please publishes as the release's when it is merged. A pull request holds 65,536 characters; if the notes are longer, each description there is cut to its first paragraph, and the changelog keeps all of it.
+
+A commit without a description turns the workflow red. A pushed message cannot be changed, so what it should have said goes into `.github/release-notes/<commit>.md`, which is read in its place.
 
 The status tracker is updated in the same commit as the change it describes, as before; that does not make the commit a `docs` one.
 
