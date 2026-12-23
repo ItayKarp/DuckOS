@@ -2,13 +2,17 @@
 """Makes the release notes from the whole of the commit messages.
 
 release-please works out the version and lists the first line of each commit;
-it has no setting for the text under it. This puts that text in, and sorts
-the changes of each kind (its "changelog-sections") by the areas of
-.github/notes.json. How a commit is written for it: docs/versioning.md, §3.
+it has no setting for the text under it. This puts that text in. A change
+with two or three pictures is a highlight and comes first; the others are
+short points, with their picture if they have one, by kind (its "changelog-sections") and by the areas of .github/notes.json.
+How a commit is written for it: docs/versioning.md, §3.
 
   notes.py write CHANGELOG.md   the newest release in the file, rewritten;
                                 printed too, for the pull request
-  notes.py check FROM..TO       fails if a commit has no description
+  notes.py check FROM..TO       fails if a commit has no description, or
+                                names a picture that is not there
+  notes.py pictures FROM..TO    fails if something new has no picture and
+                                does not say why ("No picture: a sound")
 
 What a pushed commit says cannot be changed. A file
 .github/release-notes/<its number, 7 or more digits>.md is used in its place.
@@ -26,6 +30,11 @@ TYPES = "feat|fix|perf|revert|docs|test|refactor|build|ci|chore|style"
 HEADER = re.compile(rf"^({TYPES})(?:\(([^)]*)\))?!?: (.+)$")
 # "* **ui:** What changed ([1234567](https://...))", as release-please writes.
 ENTRY = re.compile(r"^\* (?:\*\*(.+?):\*\* )?(.+?) (\(\[([0-9a-f]{7,40})\]\(\S+?\)\).*)$")
+# "Picture: search_best.png | The best two show while you type"
+PICTURE = re.compile(r"^Picture: *([^|\s]+) *(?:\| *(.*))?$", re.I)
+NO_PICTURE = re.compile(r"^No picture: *\S", re.I)
+# Where the pictures are that the interface's tests keep of its screens.
+SCREENS = "crates/dacos-ui/tests/golden/"
 RELEASE = re.compile(r"^##+ \[?v?\d")
 # A pull request holds 65,536 characters, and there is more than this in it.
 ROOM = 60_000
@@ -38,18 +47,34 @@ def git(*args):
     return done.stdout
 
 
-def changes(message):
-    """The changes of a commit message: (scope, title, description) of each."""
+def split(message):
+    """The changes of a commit message: (type, scope, title, lines) of each."""
     found, before = [], ""
     for line in message.strip().splitlines():
         header = HEADER.match(line)
         # Another change begins after an empty line, or right under a header.
         if header and (not found or not before or HEADER.match(before)):
-            found.append((header[2] or "", header[3].strip(), []))
+            found.append((header[1], header[2] or "", header[3].strip(), []))
         elif found:
-            found[-1][2].append(line.rstrip())
+            found[-1][3].append(line.rstrip())
         before = line.strip()
-    return [(scope, title, description(lines)) for scope, title, lines in found]
+    return found
+
+
+def changes(message):
+    """The changes of a commit message: (scope, title, description, pictures)."""
+    return [
+        (scope, title, description(lines), pictures(lines))
+        for _, scope, title, lines in split(message)
+    ]
+
+
+def pictures(lines):
+    """The pictures of a change: (path, what is on it) of each."""
+    found = [PICTURE.match(line.strip()) for line in lines]
+    return [
+        (m[1] if "/" in m[1] else SCREENS + m[1], safe((m[2] or "").strip())) for m in found if m
+    ]
 
 
 def description(lines):
@@ -61,6 +86,8 @@ def description(lines):
         text = line.strip()
         if re.match(r"internal:", text, re.I):
             break
+        if PICTURE.match(text) or NO_PICTURE.match(text):
+            continue
         if re.match(r"(BREAKING[ -]CHANGE|Release-As|Co-authored-by|Signed-off-by): ", text, re.I):
             footer = True
             continue
@@ -99,13 +126,50 @@ def message_of(sha):
 
 
 def described(scope, title, sha):
-    """The scope and the description of one line of release-please's."""
+    """The scope, description and pictures of one line of release-please's."""
     plain = html.unescape(title).strip()
-    for other, name, text in changes(message_of(sha)):
+    for other, name, text, shown in changes(message_of(sha)):
         if name == plain:
-            return other or scope, text
+            return other or scope, text, shown
     print(f"notes.py: {sha} does not say \"{plain}\"", file=sys.stderr)
-    return scope, ""
+    return scope, "", []
+
+
+def images(shown, link):
+    """The pictures of a change as HTML, each with what is on it."""
+    repository = re.search(r"https://github\.com/([^/]+/[^/]+)/", link)[1]
+    found = []
+    for path, about in shown:
+        # The commit is in the address, so that the picture stays as it was.
+        sha = git("log", "-1", "--format=%H", "--", path).strip()
+        if not sha:
+            print(f"notes.py: there is no picture {path}", file=sys.stderr)
+            continue
+        address = f"https://raw.githubusercontent.com/{repository}/{sha}/{path}"
+        alt = html.escape(html.unescape(about) or Path(path).stem.replace("_", " "))
+        found.append((f'<img src="{address}" width="200" alt="{alt}">', about))
+    return found
+
+
+def gallery(found):
+    """Pictures side by side, with the words underneath."""
+    row = lambda texts: "| " + " | ".join(texts) + " |"
+    words = [about.replace("|", "\\|") or " " for _, about in found]
+    return "\n".join([row(image for image, _ in found), row(":---:" for _ in found), row(words)])
+
+
+def point(title, link, about, found):
+    """A change as one point of a list, with its own points under it."""
+    first, _, more = about.partition("\n\n")
+    text = f"- **{title}** {link}"
+    if first.startswith("- "):
+        more = about
+    elif first:
+        text += f"<br>{first}"
+    for image, words in found:
+        more += f"\n\n{image}" + (f"<br><sub>{words}</sub>" if words else "")
+    more = "\n".join("  " + line if line else "" for line in more.strip().splitlines())
+    return text + (f"\n\n{more}" if more else "")
 
 
 def section(text, short=False):
@@ -114,41 +178,44 @@ def section(text, short=False):
     place = {scope: i for i, area in enumerate(areas) for scope in area["scopes"]}
     names = [area["name"] for area in areas]
     head, *kinds = re.split(r"(?m)^### ", text)
-    glance, parts = [], []
+    highlights, first, parts, seen = [], [], [], False
     for kind in kinds:
         name, _, body = kind.partition("\n")
-        entries, rest = {}, []
+        name, entries, rest = name.strip(), {}, []
         for line in body.strip().splitlines():
             entry = ENTRY.match(line)
             if not entry:
                 rest.append(line)
                 continue
+            seen = True
             scope, title, link, sha = entry.groups()
-            scope, about = described(scope or "", title, sha)
+            scope, about, shown = described(scope or "", title, sha)
             if short:
                 about = about.split("\n\n")[0]
             at = place.get(scope, place[""])
-            entries.setdefault(at, []).append((title, link, about))
-        # What asks something of the listener has no commit beside it, and
-        # stays as it is.
-        out = [f"### {name.strip()}"] + (["\n".join(rest).strip()] if any(rest) else [])
-        for at in sorted(entries):
-            out.append(f"#### {names[at]}")
-            for title, link, about in entries[at]:
-                out.append(f"**{title}** {link}")
-                if about:
-                    out.append(about)
-        parts.append("\n\n".join(out))
+            found = images(shown, link)
+            if len(found) > 1:
+                text_of = "\n\n".join(filter(None, [f"#### {title}", about, gallery(found), f"<sub>{link}</sub>"]))
+                highlights.append((at, text_of))
+            else:
+                entries.setdefault(at, []).append(point(title, link, about, found))
+        if any(rest):
+            # What asks something of the listener has no commit beside it. It
+            # stays as it is, before everything else.
+            first.append(f"### {name}\n\n" + "\n".join(rest).strip())
         if entries:
-            lines = [f"- {title}" for at in sorted(entries) for title, _, _ in entries[at]]
-            glance.append((name.strip(), lines))
-    if not glance:
+            parts.append((name, entries))
+    if not seen:
         return text.strip()
-    out = [head.strip()]
-    if sum(len(lines) for _, lines in glance) > 3:
-        out.append("### In short")
-        out += [f"**{name}**\n\n" + "\n".join(lines) for name, lines in glance]
-    return "\n\n".join(out + parts)
+    out = [head.strip()] + first
+    if highlights:
+        out.append("### Highlights")
+        out += [text for _, text in sorted(highlights, key=lambda h: h[0])]
+    for name, entries in parts:
+        out.append(f"### {'Also new' if highlights and name == 'New' else name}")
+        for at in sorted(entries):
+            out += [f"#### {names[at]}", "\n".join(entries[at])]
+    return "\n\n".join(out)
 
 
 def write(name):
@@ -167,21 +234,45 @@ def write(name):
     print(new)
 
 
-def check(commits):
-    bad = []
+def commits_in(commits):
+    """(number, message) of each but the release pull request's own."""
     for sha in git("rev-list", "--no-merges", "--reverse", commits).split():
         message = git("log", "-1", "--format=%B", sha).strip()
-        first = message.partition("\n")[0]
-        # The release pull request's own.
-        if re.match(r"chore\(\S+\): release ", first):
-            continue
-        said = changes(message_of(sha))
-        if not HEADER.match(first):
-            bad.append(f"{sha[:7]} \"{first}\": the first line is not \"type(scope): What changed\"")
-        bad += [f"{sha[:7]} \"{title}\" has no description" for _, title, text in said if not text]
+        if not re.match(r"chore\(\S+\): release ", message):
+            yield sha, message
+
+
+def fail(bad):
     for line in bad:
         print(f"::error::{line} (docs/versioning.md §3)")
     sys.exit(1 if bad else 0)
+
+
+def check(commits):
+    bad = []
+    top = git("rev-parse", "--show-toplevel").strip()
+    for sha, message in commits_in(commits):
+        first = message.partition("\n")[0]
+        if not HEADER.match(first):
+            bad.append(f"{sha[:7]} \"{first}\": the first line is not \"type(scope): What changed\"")
+        for _, title, text, shown in changes(message_of(sha)):
+            if not text:
+                bad.append(f"{sha[:7]} \"{title}\" has no description")
+            for path, _ in shown:
+                if not Path(top, path).is_file():
+                    bad.append(f"{sha[:7]} names a picture that is not there, {path}")
+    fail(bad)
+
+
+def pictured(commits):
+    bad = []
+    for sha, _ in commits_in(commits):
+        for kind, _, title, lines in split(message_of(sha)):
+            if kind != "feat" or pictures(lines):
+                continue
+            if not any(NO_PICTURE.match(line.strip()) for line in lines):
+                bad.append(f"{sha[:7]} \"{title}\" is new and has no picture")
+    fail(bad)
 
 
 if __name__ == "__main__":
@@ -190,5 +281,7 @@ if __name__ == "__main__":
             write(name)
         case ["check", commits]:
             check(commits)
+        case ["pictures", commits]:
+            pictured(commits)
         case _:
             sys.exit(__doc__)

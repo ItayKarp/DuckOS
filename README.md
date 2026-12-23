@@ -43,6 +43,7 @@ type(scope): What changed, as a sentence
    ```
 
 4. **The description is always there, of every type of commit,** after an empty line. For `feat`, `fix` and `perf` it is printed in the release notes, so it is written for the owner: what they can do now and how, or what was wrong and how it is now. What only a developer needs comes last, after a line that starts `Internal:`, and stays out of the notes.
+   Every `feat` also shows itself, with a line `Picture: search_best.png | Finds while you type` after its description. Two or three of them make it a highlight, at the top of the notes. The pictures are the interface's test screens in `crates/dacos-ui/tests/golden/`. If nothing can be seen, say why: `No picture: it can only be heard`.
 5. **A commit that does several things** has the others under the first, each with a title in the same form after an empty line, and a description of its own:
 
    ```

@@ -57,13 +57,19 @@ fn line(scope: &str, title: &str, sha: &str) -> String {
 }
 
 #[test]
-fn the_descriptions_are_in_the_notes_sorted_by_area() {
+fn the_descriptions_and_pictures_are_in_the_notes_sorted_by_area() {
     let repo = Repo::new("write");
     let one = repo.commit(
         "feat(bt): One page\n\nSettings and the panel\nopen it for @you.\n\n- A point on\n  two lines.\n- Another.\n\n\
          Internal: 12 tests.\n\nNot this either.\n\nfix(ui): Taps > swipes\n\nThey were <mixed up>.",
     );
-    let two = repo.commit("feat(search): Search\n\nFinds songs.\n\nRelease-As: 1.0.0");
+    let screens = "crates/dacos-ui/tests/golden";
+    std::fs::create_dir_all(repo.0.join(screens)).unwrap();
+    std::fs::write(repo.0.join(screens).join("a.png"), "a picture").unwrap();
+    repo.git(&["add", "-A"]);
+    let two = repo.commit(
+        "feat(search): Search\n\nFinds songs.\n\nPicture: a.png | While you type\nPicture: a.png\n\nRelease-As: 1.0.0",
+    );
     let three = repo.commit("feat: Something");
     let older = "## [0.1.0](https://github.com/o/r) (2026-01-01)\n\n\n### New\n\n* As it was\n";
     let release = [
@@ -83,22 +89,31 @@ fn the_descriptions_are_in_the_notes_sorted_by_area() {
     let done = repo.notes(&["write", "CHANGELOG.md"]);
     assert!(done.status.success(), "{done:?}");
     let link = |sha: &str| format!("([{}](https://github.com/o/r/commit/{sha}))", &sha[..7]);
+    let small = format!(
+        "<img src=\"https://raw.githubusercontent.com/o/r/{two}/{screens}/a.png\" width=\"200\" alt=\""
+    );
+    let picture = format!(
+        "| <img src=\"https://raw.githubusercontent.com/o/r/{two}/{screens}/a.png\" width=\"200\" \
+         alt=\"While you type\"> | {small}a\"> |\n| :---: | :---: |\n| While you type |   |"
+    );
     let notes = [
         "## [0.2.0](https://github.com/o/r) (2026-02-02)".to_string(),
-        "### In short".into(),
-        "**New**\n\n- Search\n- One page\n- Something".into(),
-        "**Fixed**\n\n- Taps &gt; swipes".into(),
         "### ⚠ BREAKING CHANGES\n\n* **bt:** Pair again.".into(),
-        "### New\n\n#### Search".into(),
-        format!("**Search** {}\n\nFinds songs.", link(&two)),
-        "#### Bluetooth".into(),
-        format!("**One page** {}", link(&one)),
-        "Settings and the panel open it for @\u{200b}you.".into(),
-        "- A point on two lines.\n- Another.".into(),
-        format!("#### Everything else\n\n**Something** {}", link(&three)),
+        "### Highlights\n\n#### Search\n\nFinds songs.".into(),
+        picture,
+        format!("<sub>{}</sub>", link(&two)),
+        "### Also new\n\n#### Bluetooth".into(),
+        format!(
+            "- **One page** {}<br>Settings and the panel open it for @\u{200b}you.",
+            link(&one)
+        ),
+        "  - A point on two lines.\n  - Another.".into(),
+        format!("#### Everything else\n\n- **Something** {}", link(&three)),
         "### Fixed\n\n#### Screens and touch".into(),
-        format!("**Taps &gt; swipes** {}", link(&one)),
-        "They were &lt;mixed up&gt;.".into(),
+        format!(
+            "- **Taps &gt; swipes** {}<br>They were &lt;mixed up&gt;.",
+            link(&one)
+        ),
     ]
     .join("\n\n");
     assert_eq!(String::from_utf8(done.stdout).unwrap().trim_end(), notes);
@@ -123,10 +138,34 @@ fn a_commit_without_a_description_is_named() {
     repo.commit("docs: Another");
     repo.commit("feat: Two things\n\nThe first.\n\nfix(ui): The second");
     repo.commit("Not in the form\n\nWords.");
+    repo.commit("feat: A picture\n\nOf it.\n\nPicture: none.png | Nothing");
     let done = repo.notes(&["check", &commits]);
     assert!(!done.status.success());
     let said = String::from_utf8(done.stdout).unwrap();
-    let named = ["\"Another\"", "\"The second\"", "\"Not in the form\""];
-    assert_eq!(said.lines().count(), 3, "{said}");
+    let named = [
+        "\"Another\"",
+        "\"The second\"",
+        "\"Not in the form\"",
+        "none.png",
+    ];
+    assert_eq!(said.lines().count(), 4, "{said}");
     assert!(named.iter().all(|title| said.contains(title)), "{said}");
+}
+
+#[test]
+fn everything_new_has_a_picture_or_says_why_not() {
+    let repo = Repo::new("pictures");
+    let start = repo.commit("feat: Before\n\nOld.");
+    let commits = format!("{start}..HEAD");
+    repo.commit("feat: Seen\n\nOn the screen.\n\nPicture: a.png | It");
+    repo.commit("feat: Heard\n\nIn the ear.\n\nNo picture: it is a sound");
+    repo.commit("fix: Other\n\nThis needs none.");
+    let done = repo.notes(&["pictures", &commits]);
+    assert!(done.status.success(), "{done:?}");
+    repo.commit("fix: One\n\nText.\n\nfeat(ui): Forgotten\n\nText.");
+    let done = repo.notes(&["pictures", &commits]);
+    assert!(!done.status.success());
+    let said = String::from_utf8(done.stdout).unwrap();
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(said.contains("\"Forgotten\""), "{said}");
 }

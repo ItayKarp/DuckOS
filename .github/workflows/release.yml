@@ -118,6 +118,13 @@ jobs:
           if ! git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then echo "nothing to compare with"; exit 0; fi
           python3 .github/notes.py check "$BEFORE..HEAD"
 
+      # Looks at everything since the last release, so it stays red until the
+      # picture is there. Like the milestone, it cannot stop the merge.
+      - name: Everything new has a picture
+        run: |
+          released=$(git log -1 --first-parent -m --format=%H -- .release-please-manifest.json)
+          python3 .github/notes.py pictures "$released..HEAD"
+
   # The program for the player, added to the release as a download.
   download:
     name: Download for the player

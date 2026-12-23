@@ -6,9 +6,15 @@ The icon at the top right of Now Playing opens the queue. Up Next has the songs 
 - Hold a song or an album to play it next or add it.
 - Because a swipe right on a song now adds it, going back from there begins at the left edge of the screen. Where there is no song, a swipe right goes back as before.
 
+Picture: queue_up_next.png | Up Next, in the queue
+Picture: sideways_up_next.png | Swipe right to add a song
+Picture: queue_carried.png | Drag a song to move it
+
 feat(ui): Skip songs with a swipe on the mini player
 
 Left is the next song and right the one before. Where there is none, it gives a little and comes back, and the music goes on.
+
+Picture: bar_to_the_next_song.png | On its way to the next song
 
 fix(os): DACOS starts itself again when it was read wrong from the card
 

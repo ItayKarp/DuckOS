@@ -83,6 +83,7 @@ then an empty line and a full description. There are no attribution lines.
 
 - **Scope** says where, and sorts the change into an area of the release notes: `add-music`, `search`, `mixes`, `rec`, `daily`, `library`, `events`, `ui`, `audio`, `bt`, `wifi`, `os`, `sim`, `sync`. Without one it comes under "Everything else". The areas, their names and their order are in `.github/notes.json`.
 - **The description** is there in every commit, whatever its type (the owner, 2026-12-23). For `feat`, `fix` and `perf` it is printed in the release notes, so it is written for the owner: what they can do now and how, or what was wrong and how it is now, with points (`- `) for the details.
+- **Pictures** are there for every `feat` (the owner, 2026-12-23: "on any release, we must add images to show the new features"), each on a line `Picture: search_best.png | Finds while you type`, the file and what is on it. A bare name is one of the screens the interface's tests keep in `crates/dacos-ui/tests/golden/`, with an invented library; a path from the top of the repository works too. One picture stands with its point in the list; two or three make the change a highlight at the top, so they are for the big ones. If there is no screen of it yet, make one in a test. A `feat` with nothing to be seen says why instead: `No picture: it can only be heard`. **The repository is public:** never a photo or a screen with the owner's own music, chats or name.
 - **`Internal:`** at the start of a line ends what is printed. After it comes what only a developer needs: how it was built, tests, what is not known yet.
 - **`!` after the type or scope** (`feat(events)!: ...`) marks a change that asks something of the owner. The body then has a line starting `BREAKING CHANGE: ` that says what they have to do.
 - **A commit that does several things** has the others under the first, each after an empty line, with a title written the same way (`fix(ui): ...`) and a description of its own. Each has its own place in the release notes.
@@ -98,6 +99,8 @@ you have used, and a held one can be forgotten.
 
 - What is worth knowing about it, one point a line.
 
+Picture: 25_known_devices.png | The devices you have used
+
 Internal: how it was built, tests, what is not known yet.
 
 perf(ui): A held volume key speeds up sooner
@@ -107,11 +110,11 @@ It takes half a second now. A tap is still one step.
 
 ### What the notes look like
 
-First "In short", the titles of everything; then "New", "Fixed" and "Faster" (the `changelog-sections` of `release-please-config.json`), in each the areas, and in each area the changes with their descriptions.
+First "Highlights", the changes with two or three pictures, each with its whole description. Then the rest as short points, with their picture if they have one: "Also new", "Fixed" and "Faster" (the `changelog-sections` of `release-please-config.json`), sorted by area. What asks something of the owner comes before all of it.
 
 release-please itself lists only the titles, and has no setting for more. After each of its runs the workflow puts the rest in with `.github/notes.py`: into `CHANGELOG.md` on the branch of the release pull request, and into the text of the pull request, which release-please publishes as the release's when it is merged. A pull request holds 65,536 characters; if the notes are longer, each description there is cut to its first paragraph, and the changelog keeps all of it.
 
-A commit without a description turns the workflow red. A pushed message cannot be changed, so what it should have said goes into `.github/release-notes/<commit>.md`, which is read in its place.
+A commit without a description turns the workflow red, and so does a `feat` since the last release that has neither a picture nor a reason; the second stays red until it is put right. A pushed message cannot be changed, so what it should have said goes into `.github/release-notes/<commit>.md`, which is read in its place.
 
 The status tracker is updated in the same commit as the change it describes, as before; that does not make the commit a `docs` one.
 
