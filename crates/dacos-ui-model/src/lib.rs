@@ -19,6 +19,7 @@
 //! * [`wifi`]: the networks in reach, and a [`wifi::FakeWifi`].
 //! * [`updates`]: newer versions of DACOS, and an
 //!   [`updates::FakeUpdates`].
+//! * [`search`]: finding artists, albums and songs by what was typed.
 //! * [`keyboard`]: the keys on the screen that passwords and numbers are
 //!   typed with.
 //! * [`covers`]: album covers, asked for and collected when ready.
@@ -37,6 +38,7 @@ pub mod keyboard;
 pub mod nav;
 pub mod order;
 pub mod player;
+pub mod search;
 pub mod taste;
 pub mod updates;
 pub mod wifi;

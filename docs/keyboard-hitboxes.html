@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Keyboard hitboxes</title>
+<style>
+*{box-sizing:border-box;min-width:0}
+:root{color-scheme:light}
+body{margin:0;min-height:100vh;background:#fff;color:#111;font:17px/1.45 -apple-system,"SF Pro Text",Inter,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;gap:20px;padding:28px 16px 40px}
+main{width:100%;max-width:760px;display:flex;flex-direction:column;gap:20px}
+h1{margin:0;font-size:clamp(26px,4.4vw,38px);line-height:1.1;letter-spacing:-.02em;text-wrap:balance}
+.phone{border-radius:28px;overflow:hidden;background:#cfd2d9;box-shadow:0 0 0 1px #b9bdc6}
+.field{display:flex;align-items:center;background:#fff;padding:0 10px 0 22px}
+.field input{flex:1;height:76px;border:0;outline:0;background:none;color:#111;font:inherit;font-size:clamp(24px,4.6vw,34px);caret-color:#0a62e0;padding:0}
+.field:focus-within{box-shadow:inset 0 -3px #0a62e0}
+.field button{width:44px;height:44px;border:0;border-radius:50%;background:none;color:#555b66;font-size:22px;cursor:pointer}
+.bar{display:grid;grid-template-columns:repeat(3,1fr);height:52px;background:#b7bcc6}
+.bar button{border:0;border-left:1px solid #a3a9b5;background:none;font:inherit;color:#111;cursor:pointer;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 6px}
+.bar button:first-child{border:0}
+svg{display:block;width:100%;touch-action:none;user-select:none;-webkit-user-select:none;cursor:pointer}
+svg text{font-size:11.5px;text-anchor:middle;fill:#111;pointer-events:none}
+svg .s{font-size:7.5px}
+#say{margin:0;min-height:3em}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.row button{height:44px;padding:0 18px;border:0;border-radius:22px;background:#e8e9ed;color:#111;font:inherit;cursor:pointer}
+.row button[aria-pressed=true]{background:#c4161c;color:#fff}
+button:focus-visible{outline:3px solid #0a62e0;outline-offset:2px}
+.row span{flex:none;width:92px;color:#555b66}
+@media(max-width:560px){.row span{width:100%}}
+</style>
+</head>
+<body>
+<main>
+<h1>The keys stay still. The areas that catch your finger don’t.</h1>
+<div class="phone">
+<div class="field"><input id="typed" aria-label="Type here" inputmode="none" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type here"><button id="clear" aria-label="Clear">✕</button></div>
+<div class="bar" id="bar"></div>
+<svg id="keys" viewBox="0 0 240 140" role="img" aria-label="Keyboard with the touch area of each letter drawn over it"></svg>
+</div>
+<p id="say" aria-live="polite"></p>
+<div class="row"><span>Watch</span><button data-w="Hello">Hello</button><button data-w="Candy">Candy</button><button data-w="What">What</button><button data-w="This">This</button><button data-w="Music">Music</button></div>
+<div class="row" id="views"><span>Show</span><button data-v="likely">Likely keys</button><button data-v="all">Every key</button><button data-v="edges">Exact edges</button></div>
+</main>
+<script>
+{
+// The keyboard: ten keys of 24 across, rows of 34. SX and SY are how far a finger
+// strays; REACH is the most one key can be favoured over another.
+const W = 240, KEY = 24, STEP = 34, SX = 8, SY = 8, REACH = 2.6, LOW = 36, HIGH = 204;
+const AZ = 'abcdefghijklmnopqrstuvwxyz', $ = (id) => document.getElementById(id);
+const LETTERS = [];
+['qwertyuiop', 'asdfghjkl', 'zxcvbnm'].forEach((r, row) => [...r].forEach((c, i) =>
+  LETTERS.push({ c, row, x: (W - r.length * KEY) / 2 + i * KEY + 12, y: row * STEP + STEP / 2 })));
+const OTHERS = [['shift', '\u21E7', 0, 36, 2], ['delete', '\u232B', 204, 36, 2], ['123', '123', 0, 58, 3], ['space', 'space', 58, 124, 3], ['return', 'return', 182, 58, 3]];
+// Common words, the most used first.
+const WORDS = 'the to and a of you i in is that it for this what on have me be my was with are not we do your can just know he all like so no but get at they if up go one there about how out here now right want think got good yes see come time would dont look back his when she who from an her will could let where why some then been them him us did were really tell need take say as by make well more over or had going thing way sorry maybe please love very never into only work something our night down life their people man off little because said much always too great new still give day first help before long home better again any today call every after talk around nothing find thank thanks things last put two than other world keep place even house sure being ever big years old should through another leave feel money wait different start friend friends hello hey hell hear heard heart head hand hands hard hope hour hours happy happen happened hate hit hold hot candy car care case camera came cannot card carry cat catch cause called calling whatever whole white which while whose thinking third thirty thin those these three theres theyre throw though thought thousand true try trying turn tomorrow together tonight tired told took top town train travel tree trip trouble truth teach team tea ten test text telling music song songs album artist play player playlist listen sound quiet loud volume mix radio piano guitar drum voice band concert dance record silver glass garden paper weather water winter summer spring river rain road rock room rooms run running red read ready real reason remember rest return rich ride ring rise able above across act actually add afraid afternoon ago agree air almost alone along already also amazing among angry animal answer anyone anything apple area arm ask asked asleep away baby bad bag ball bank bathroom beautiful became bed beer began begin behind believe best bet between bird birthday bit black blood blue boat body book born both bottle bottom box boy bread break breakfast bring brother brought brown build building built burn bus business busy buy change check child children choose church city class clean clear clock close clothes cloud coffee cold color coming computer cook cool copy corner cost couldnt country couple course cover crazy cry cup cut dad dark date daughter dead deal dear death decide deep dinner dirty doctor does dog doing done door double doubt dream dress drink drive drop dry during each ear early earth easy eat egg eight either else empty end engine enjoy enough enter evening everybody everyone everything exactly excited eye eyes face fact fall family famous far farm fast father favorite fear few field fight fill film final fine finger finish fire fish five fix floor flower fly follow food foot forest forget forgot form found four free fresh friday front fruit full fun funny future game gave getting girl glad goes gold golden gone goodbye grass green ground group grow guess guy half hair hall himself history hospital hotel however hundred hungry hurry hurt husband ice idea imagine important inside instead interesting island its im ill itself job join joke jump june july keeping kept key keyboard kid kids kill kind king kiss kitchen knew knife knock lady lake land language large late later laugh law learn least left leg less lesson letter letters lie light line list live lives local lost lot low luck lucky lunch machine mad made magic mail main many map mark market marry matter meal mean means meet meeting member men message met middle might mile milk million mind mine minute minutes mirror miss mistake moment monday month moon morning most mother mountain mouth move movie moving mr mrs must myself name near nearly neck news next nice nine nobody noise none nor north nose note notice number ocean office often oh oil okay once open orange order outside own page pain pair parents park part party pass past pay peace pen perfect perhaps person phone photo pick picture piece plan plane plant plate point police poor possible power present pretty price probably problem promise pull push question quick quickly quite save saw school science sea season seat second secret seem seen sell send sense sent serious seven shall shape shes ship shirt shoes shop short shot show shut sick side sign simple since sing sister sit six size skin sky sleep slow slowly small smart smell smile snow soft soon sort soul south space speak special stand star stars stay step stone stop store storm story straight strange street strong stuff stupid such sugar sun sunday suppose sweet swim system table taken tall taste taxi terrible thats thursday ticket till touch toward trust tuesday twelve twenty type typing ugly uncle under understand until upon use used usually vacation village visit walk wall wanted war warm wash watch watching wear wednesday week weekend weeks welcome went west wet wife wild win wind window wine wish without woman women won wont wonder wonderful wood word words working worry worse worst worth wouldnt write writing wrong wrote yard yeah year yellow yesterday yet youre young yours yourself zero zoo'.split(' ').map((t, i) => ({ t, n: 1 / (i + 8) }));
+// How often a letter follows another, 0 to 9 on a log scale: 27 by 27 less one, a word's start first.
+const PAIRS = '988878778567878948998672441787657361587926198965537385449213830932830854821080905080097087029027487000608316925382063484077363405074786554513778563987565651811188019008319108377010508212926780074681077460206082019200700433710625502060768766612057697626994605058301800160300190020090002063119424702536520473504050954795329038448403667430808615921080036487016170406074799594825646852578644053557657736157896718778674339215921880092387087770245000000000000000000100900000846694548054668505776430707271821780556476418960505072408319800533830766605061666674617038894708980203127001900070000060011030002094248328904548830763303041836193158013317711495020706566935360276767068730430370009000600300700500300055';
+
+const lastWord = (s) => s.toLowerCase().replace(/[^a-z ]/g, '').split(' ').pop();
+const whole = (word) => WORDS.some((w) => w.t === word) && !WORDS.some((w) => w.t !== word && w.t.startsWith(word));
+function odds(word) {
+  const row = word ? AZ.indexOf(word.slice(-1)) + 1 : 0, p = {}, n = {};
+  let sum = 0, all = 0;
+  // A whole word that no longer one begins with: a space comes next, and no letter is favoured.
+  if (whole(word)) { for (const c of AZ) p[c] = 1 / 26; return p; }
+  [...AZ].forEach((c, i) => { p[c] = Math.exp(PAIRS[row * 26 + i] * 0.75); sum += p[c]; });
+  for (const w of WORDS) if (w.t.length > word.length && w.t.startsWith(word)) { const c = w.t[word.length]; n[c] = (n[c] || 0) + w.n; all += w.n; }
+  for (const c of AZ) p[c] = all ? 0.9 * (n[c] || 0) / all + 0.1 * p[c] / sum : p[c] / sum;
+  return p;
+}
+function worth(p) {
+  const w = {}, top = Math.max(...AZ.split('').map((c) => Math.log(p[c])));
+  for (const c of AZ) w[c] = Math.max(Math.log(p[c]) - top, -REACH);
+  return w;
+}
+const cost = (k, w, x, y) => (x - k.x) ** 2 / (2 * SX * SX) + (y - k.y) ** 2 / (2 * SY * SY) - w[k.c];
+function hit(w, x, y) {
+  if (y >= 3 * STEP) return x < 58 ? '123' : x < 182 ? 'space' : 'return';
+  if (y >= 2 * STEP && x < LOW) return 'shift';
+  if (y >= 2 * STEP && x >= HIGH) return 'delete';
+  return LETTERS.reduce((a, b) => (cost(b, w, x, y) < cost(a, w, x, y) ? b : a)).c;
+}
+// How far a letter's area goes from its middle, left, right, up and down.
+function reach(k, w) {
+  let l = k.row === 2 ? LOW : 0, r = k.row === 2 ? HIGH : W, t = 0, b = 3 * STEP;
+  if (k.x < LOW || k.x > HIGH) b = Math.min(b, 2 * STEP);
+  for (const o of LETTERS) if (o !== k) {
+    const dx = o.x - k.x, dy = o.y - k.y, d = dx * dx / (2 * SX * SX) + dy * dy / (2 * SY * SY) + w[k.c] - w[o.c];
+    if (dx > 0) r = Math.min(r, k.x + d * SX * SX / dx); else if (dx < 0) l = Math.max(l, k.x + d * SX * SX / dx);
+    if (dy > 0) b = Math.min(b, k.y + d * SY * SY / dy); else if (dy < 0) t = Math.max(t, k.y + d * SY * SY / dy);
+  }
+  return { l, r, t, b };
+}
+// The same area with its corners.
+function outline(k, w) {
+  let poly = [[0, 0], [W, 0], [W, 3 * STEP], [0, 3 * STEP]];
+  const cut = (a, b, c) => {
+    const out = [];
+    poly.forEach((p, i) => {
+      const q = poly[(i + 1) % poly.length], dp = a * p[0] + b * p[1] - c, dq = a * q[0] + b * q[1] - c;
+      if (dp <= 0) out.push(p);
+      if (dp * dq < 0) { const s = dp / (dp - dq); out.push([p[0] + s * (q[0] - p[0]), p[1] + s * (q[1] - p[1])]); }
+    });
+    poly = out;
+  };
+  if (k.row === 2) { cut(-1, 0, -LOW); cut(1, 0, HIGH); }
+  for (const o of LETTERS) if (o !== k) cut((o.x - k.x) / (SX * SX), (o.y - k.y) / (SY * SY),
+    (o.x ** 2 - k.x ** 2) / (2 * SX * SX) + (o.y ** 2 - k.y ** 2) / (2 * SY * SY) + w[k.c] - w[o.c]);
+  return poly.map((p) => p[0].toFixed(2) + ',' + p[1].toFixed(2)).join(' ');
+}
+
+const NS = 'http://www.w3.org/2000/svg';
+const add = (tag, at, text) => { const e = document.createElementNS(NS, tag); for (const a in at) e.setAttribute(a, at[a]); if (text) e.textContent = text; $('keys').append(e); return e; };
+const cap = (x, y, w, fill) => { add('rect', { x: x + 1.5, y: y + 4, width: w - 3, height: STEP - 7, rx: 3.5, fill: '#8b8f99' }); return add('rect', { x: x + 1.5, y: y + 3, width: w - 3, height: STEP - 7, rx: 3.5, fill }); };
+{ // Shift and Delete keep their own places.
+  const clip = add('clipPath', { id: 'letters' }), path = add('path', { d: 'M0 0H240V68H204V102H36V68H0Z' }); clip.append(path); }
+for (const k of LETTERS) cap(k.x - 12, k.y - STEP / 2, 24, '#ffffff');
+for (const k of LETTERS) { k.edge = add('polygon', { 'clip-path': 'url(#letters)', stroke: '#a01217', 'stroke-width': 0.6, 'stroke-linejoin': 'round', fill: '#e0262d' }); k.spot = add('ellipse', { fill: '#e0262d' }); }
+for (const [, label, x, w, row] of OTHERS) { cap(x, row * STEP, w, label === 'space' ? '#ffffff' : '#aab0bc'); add('text', { x: x + w / 2, y: row * STEP + (label.length > 1 ? 19.2 : 20.5), class: label.length > 1 ? 's' : '' }, label); }
+for (const k of LETTERS) k.text = add('text', { x: k.x, y: k.y + 3.6 });
+const dot = add('circle', { r: 2.6, fill: '#0a62e0', stroke: '#fff', 'stroke-width': 0.8, visibility: 'hidden' });
+const bubble = add('g', { visibility: 'hidden' });
+{ const r = document.createElementNS(NS, 'rect'), t = document.createElementNS(NS, 'text');
+  for (const [a, v] of Object.entries({ x: -15, y: -19, width: 30, height: 34, rx: 6, fill: '#fff', stroke: '#8b8f99', 'stroke-width': 0.6 })) r.setAttribute(a, v);
+  t.setAttribute('y', 6); t.style.fontSize = '20px'; bubble.append(r, t); }
+
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+let view = 'likely', typed = '', p = odds(''), goal = worth(p), now = { ...goal }, frame = 0, note = '', upper = true, demo = 0, press = false;
+
+function draw() {
+  const flat = whole(lastWord(typed));
+  const top = LETTERS.reduce((a, b) => (p[b.c] > p[a.c] ? b : a));
+  for (const k of LETTERS) {
+    const near = k !== top && k.row === top.row && Math.abs(k.x - top.x) < 25;
+    const shown = view === 'all' || (!flat && (k === top || near || p[k.c] > 0.12));
+    const strong = Math.max(0, (now[k.c] + REACH) / REACH);
+    const e = reach(k, now);
+    k.spot.setAttribute('cx', (e.l + e.r) / 2); k.spot.setAttribute('cy', (e.t + e.b) / 2);
+    k.spot.setAttribute('rx', (e.r - e.l) / 2); k.spot.setAttribute('ry', (e.b - e.t) / 2);
+    k.spot.setAttribute('fill-opacity', view !== 'edges' && shown ? 0.2 + 0.28 * strong : 0);
+    k.edge.setAttribute('visibility', view === 'edges' ? 'visible' : 'hidden');
+    if (view === 'edges') { k.edge.setAttribute('points', outline(k, now)); k.edge.setAttribute('fill-opacity', 0.04 + 0.44 * strong); }
+  }
+}
+// The areas slide to where they go. Touches use where they are going at once.
+function slide() {
+  cancelAnimationFrame(frame);
+  const from = { ...now }, t0 = performance.now();
+  if (calm.matches || document.hidden) { now = { ...goal }; draw(); return; }
+  const step = (t) => {
+    const f = Math.min(1, Math.max(0, (t - t0) / 260)), e = 1 - (1 - f) ** 3;
+    for (const c of AZ) now[c] = from[c] + (goal[c] - from[c]) * e;
+    draw();
+    if (f < 1) frame = requestAnimationFrame(step);
+  };
+  frame = requestAnimationFrame(step);
+}
+function guesses(word) { return word ? WORDS.filter((w) => w.t.startsWith(word) && w.t !== word).slice(0, 2).map((w) => w.t) : []; }
+function set(text, why) {
+  typed = text.slice(0, 40); note = why || '';
+  const word = lastWord(typed);
+  p = odds(word); goal = worth(p);
+  upper = !typed;
+  if ($('typed').value !== typed) $('typed').value = typed;
+  for (const k of LETTERS) k.text.textContent = upper ? k.c.toUpperCase() : k.c;
+  const like = (w) => (/^[A-Z]/.test(typed.split(' ').pop()) ? w[0].toUpperCase() + w.slice(1) : w);
+  const list = word ? ['\u201C' + typed.split(' ').pop() + '\u201D', ...guesses(word).map(like)] : ['The', 'I', 'What'];
+  $('bar').replaceChildren(...[0, 1, 2].map((i) => {
+    const b = document.createElement('button'); b.textContent = list[i] || ''; b.disabled = !list[i];
+    b.onclick = () => { stop(); const w = list[i].replace(/[\u201C\u201D]/g, ''); set(typed.split(' ').slice(0, -1).concat(w).join(' ') + ' '); };
+    return b;
+  }));
+  const top = LETTERS.reduce((a, b) => (p[b.c] > p[a.c] ? b : a)), e = reach(top, goal);
+  const size = Math.round((e.r - e.l) * (e.b - e.t)), usual = reach(top, Object.fromEntries([...AZ].map((c) => [c, 0])));
+  const more = Math.round(100 * (size / ((usual.r - usual.l) * (usual.b - usual.t)) - 1));
+  const pc = Math.round(100 * p[top.c]);
+  $('say').textContent = (note ? note + ' ' : '') + (whole(word) ? '\u201C' + typed.trimEnd() + '\u201D is a whole word, so a space comes next and every letter is back to its usual area.' : (typed.trim() ? 'After \u201C' + typed.trimEnd() + '\u201D' : 'Before anything is typed') + ', ' + top.c.toUpperCase() + ' is the likeliest next letter (' + pc + '%), so its area is about ' + more + '% bigger than usual.');
+  slide();
+}
+function type(key, why) {
+  if (key.length === 1) set(typed + (upper ? key.toUpperCase() : key), why);
+  else if (key === 'space') set(typed + ' ');
+  else if (key === 'delete') set(typed.slice(0, -1));
+  else if (key === 'return') set('');
+  else if (key === 'shift') { upper = !upper; for (const k of LETTERS) k.text.textContent = upper ? k.c.toUpperCase() : k.c; }
+}
+function stop() { clearTimeout(demo); demo = 0; }
+function show(word, then) {
+  stop(); set(''); dot.setAttribute('visibility', 'hidden');
+  let i = 0;
+  const next = () => {
+    if (i < word.length) { set(typed + word[i++]); demo = setTimeout(next, 1100); } else if (then) then();
+  };
+  demo = setTimeout(next, 700);
+}
+const place = (e) => { const r = $('keys').getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, Math.max(0, (e.clientY - r.top) * W / r.width)]; };
+function under(e) {
+  const [x, y] = place(e), key = hit(goal, x, y), k = LETTERS.find((k) => k.c === key);
+  dot.setAttribute('cx', x); dot.setAttribute('cy', y); dot.setAttribute('visibility', 'visible');
+  bubble.setAttribute('visibility', k ? 'visible' : 'hidden');
+  if (k) { bubble.setAttribute('transform', 'translate(' + Math.max(16, Math.min(224, k.x)) + ',' + (k.row ? k.y - 36 : 20) + ')'); bubble.lastChild.textContent = upper ? k.c.toUpperCase() : k.c; if (!k.row) bubble.setAttribute('transform', 'translate(' + (k.x < 120 ? k.x + 34 : k.x - 34) + ',20)'); }
+  return { x, y, key };
+}
+$('keys').addEventListener('pointerdown', (e) => { e.preventDefault(); stop(); press = true; try { $('keys').setPointerCapture(e.pointerId); } catch {} under(e); });
+$('keys').addEventListener('pointermove', (e) => { if (press) under(e); });
+$('keys').addEventListener('pointercancel', () => { press = false; bubble.setAttribute('visibility', 'hidden'); });
+$('keys').addEventListener('pointerup', (e) => {
+  if (!press) return;
+  press = false;
+  const { x, y, key } = under(e);
+  bubble.setAttribute('visibility', 'hidden');
+  const row = LETTERS.filter((k) => k.row === Math.floor(y / STEP)), drawn = row.find((k) => Math.abs(k.x - x) < 12);
+  type(key, key.length === 1 && drawn && drawn.c !== key ? 'You touched ' + drawn.c.toUpperCase() + ', and it typed ' + key.toUpperCase() + '.' : '');
+});
+$('typed').addEventListener('input', (e) => { stop(); dot.setAttribute('visibility', 'hidden'); set(e.target.value); });
+$('clear').onclick = () => { stop(); dot.setAttribute('visibility', 'hidden'); set(''); $('typed').focus(); };
+for (const b of document.querySelectorAll('[data-w]')) b.onclick = () => show(b.dataset.w);
+const pick = (v) => { view = v; for (const b of document.querySelectorAll('[data-v]')) b.setAttribute('aria-pressed', b.dataset.v === v); draw(); };
+for (const b of document.querySelectorAll('[data-v]')) b.onclick = () => pick(b.dataset.v);
+set(calm.matches ? 'Hell' : ''); pick('likely');
+// It plays by itself until someone types.
+if (!calm.matches) { const words = ['Hello', 'Candy', 'What', 'This']; let n = 0; const loop = () => show(words[n++ % words.length], loop); loop(); }
+}
+</script>
+</body>
+</html>

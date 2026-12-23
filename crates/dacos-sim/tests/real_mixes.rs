@@ -84,7 +84,7 @@ fn the_recommenders_mixes_reach_the_screen() {
         .iter()
         .map(|r| r.0.as_str())
         .collect();
-    assert_eq!(rest, ["Artists", "Albums", "Songs", "Settings"]);
+    assert_eq!(rest, ["Artists", "Albums", "Songs", "Search", "Settings"]);
     save(&ui, "1-home");
 
     // Open the first mix with the Play button: its picks, in order.

@@ -5,6 +5,8 @@
 use std::fmt;
 use std::ops::RangeInclusive;
 
+use crate::search::Near;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -13,6 +15,8 @@ pub enum Key {
     Delete,
     /// To the letters, the figures, and the rarer signs.
     Letters,
+    /// The Hebrew letters.
+    Hebrew,
     Figures,
     Signs,
     Space,
@@ -31,6 +35,10 @@ pub enum Layer {
     Signs,
     /// Nothing but large figures, for a number.
     Numbers,
+    /// For a search, where capitals make no difference: the letters with a
+    /// way to the Hebrew ones, and those.
+    Find,
+    Hebrew,
 }
 
 impl Layer {
@@ -42,16 +50,26 @@ impl Layer {
             let last = vec![Key::Delete, Key::Char('0'), Key::Join];
             return [row("123"), row("456"), row("789"), last];
         }
+        if self == Layer::Hebrew {
+            // Where they are on every Hebrew keyboard. The third row has no
+            // room beside it.
+            let row = |text: &str| text.chars().map(Key::Char).collect::<Vec<_>>();
+            let mut first = row("קראטוןםפ");
+            first.push(Key::Delete);
+            let last = vec![Key::Figures, Key::Letters, Key::Space, Key::Join];
+            return [first, row("שדגכעיחלךף"), row("זסבהנמצתץ"), last];
+        }
         let (first, second, third) = match self {
-            Layer::Lower => ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
+            Layer::Lower | Layer::Find => ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
             Layer::Upper | Layer::Capitals => ("QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"),
             Layer::Figures => ("1234567890", "-/:;()$&@\"", ".,?!'"),
-            Layer::Signs | Layer::Numbers => ("[]{}#%^*+=", "_\\|~<>`", ".,?!'"),
+            Layer::Signs | Layer::Numbers | Layer::Hebrew => ("[]{}#%^*+=", "_\\|~<>`", ".,?!'"),
         };
         let chars = |text: &str| text.chars().map(Key::Char).collect::<Vec<_>>();
         let (beside, switch) = match self {
             Layer::Figures => (Key::Signs, Key::Letters),
             Layer::Signs => (Key::Figures, Key::Letters),
+            Layer::Find => (Key::Hebrew, Key::Figures),
             _ => (Key::Shift, Key::Figures),
         };
         let mut bottom = vec![beside];
@@ -81,6 +99,8 @@ pub enum Wanted {
     Phone,
     Code,
     Password,
+    /// Something of the library.
+    Search,
 }
 
 impl Wanted {
@@ -91,6 +111,7 @@ impl Wanted {
             Wanted::Phone => 8..=16,
             Wanted::Code => 5..=8,
             Wanted::Password => 1..=100,
+            Wanted::Search => 1..=60,
         }
     }
 
@@ -100,6 +121,7 @@ impl Wanted {
             Wanted::Network | Wanted::Password => "Password",
             Wanted::Phone => "Phone number",
             Wanted::Code => "Code",
+            Wanted::Search => "Search",
         }
     }
 
@@ -107,6 +129,7 @@ impl Wanted {
     pub fn done(self) -> &'static str {
         match self {
             Wanted::Network => "Join",
+            Wanted::Search => "Search",
             _ => "Next",
         }
     }
@@ -117,12 +140,13 @@ impl Wanted {
             Wanted::Phone => "With the country code",
             Wanted::Code => "Sent to your other devices",
             Wanted::Password => "Your two-step password",
+            Wanted::Search => "Artists, albums and songs",
         }
     }
 }
 
 /// Something being typed.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Keyboard {
     pub wanted: Wanted,
     /// The network or the source it is for, and its name.
@@ -133,6 +157,8 @@ pub struct Keyboard {
     /// What was wrong with it.
     pub note: String,
     text: String,
+    /// What the touch of each character was near. Only for a search.
+    touches: Vec<Near>,
     pub layer: Layer,
     /// The key the buttons are on.
     pub focus: usize,
@@ -161,6 +187,7 @@ impl Keyboard {
             Wanted::Phone => ("+", Layer::Numbers),
             Wanted::Code => ("", Layer::Numbers),
             Wanted::Network | Wanted::Password => ("", Layer::default()),
+            Wanted::Search => ("", Layer::Find),
         };
         Keyboard {
             wanted,
@@ -169,6 +196,7 @@ impl Keyboard {
             busy: false,
             note: String::new(),
             text: text.to_string(),
+            touches: Vec::new(),
             layer,
             focus: 0,
         }
@@ -188,13 +216,25 @@ impl Keyboard {
         &self.text
     }
 
-    /// It is long enough to be what is wanted.
+    /// What the touch of each character of a search was near.
+    pub fn touches(&self) -> &[Near] {
+        &self.touches
+    }
+
+    /// It is long enough to be what is wanted, and for a search there is
+    /// something to be seen.
     pub fn can_join(&self) -> bool {
-        !self.busy && self.wanted.length().contains(&self.text.len())
+        let found = self.wanted != Wanted::Search || self.note.is_empty();
+        found && !self.busy && self.wanted.length().contains(&self.text.len())
     }
 
     /// Presses a key. [`Key::Join`] is for whoever has the network.
     pub fn press(&mut self, key: Key) {
+        self.touch(key, Near::new());
+    }
+
+    /// The same with a finger, which was near these letters.
+    pub fn touch(&mut self, key: Key, near: Near) {
         if matches!(key, Key::Char(_) | Key::Space | Key::Delete) {
             if self.busy {
                 return;
@@ -203,16 +243,17 @@ impl Keyboard {
         }
         match key {
             Key::Char(c) => {
-                self.type_in(c);
+                self.type_in(c, near);
                 if self.layer == Layer::Upper {
                     self.layer = Layer::Lower;
                 }
             }
-            Key::Space => self.type_in(' '),
+            Key::Space => self.type_in(' ', near),
             // Every number begins with a plus, which has no key.
             Key::Delete if self.wanted == Wanted::Phone && self.text.len() == 1 => {}
             Key::Delete => {
                 self.text.pop();
+                self.touches.pop();
             }
             Key::Shift => {
                 self.layer = match self.layer {
@@ -221,7 +262,9 @@ impl Keyboard {
                     _ => Layer::Lower,
                 }
             }
+            Key::Letters if self.wanted == Wanted::Search => self.layer = Layer::Find,
             Key::Letters => self.layer = Layer::Lower,
+            Key::Hebrew => self.layer = Layer::Hebrew,
             Key::Figures => self.layer = Layer::Figures,
             Key::Signs => self.layer = Layer::Signs,
             Key::Join => {}
@@ -231,9 +274,12 @@ impl Keyboard {
         self.focus = self.focus.min(self.layer.keys().len() - 1);
     }
 
-    fn type_in(&mut self, c: char) {
+    fn type_in(&mut self, c: char, near: Near) {
         if self.text.len() < *self.wanted.length().end() {
             self.text.push(c);
+            if self.wanted == Wanted::Search {
+                self.touches.push(near);
+            }
         }
     }
 }

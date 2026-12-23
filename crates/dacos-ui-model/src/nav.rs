@@ -16,6 +16,7 @@ use crate::input::{Command, Context};
 use crate::keyboard::{Key, Keyboard, Wanted};
 use crate::order::{Edit, PlayMode};
 use crate::player::{PlayedFrom, Player, PlayerState};
+use crate::search::{Found, Near, Odds, Search};
 use crate::taste::{Said, Taste};
 use crate::updates::{self, News, Stage, Trouble, Updates};
 use crate::wifi::{self, Lock, Wifi};
@@ -104,6 +105,7 @@ pub enum Switch {
 enum Action {
     None,
     Open(Target),
+    Search,
     /// Play this page's tracks starting from the row's own track.
     PlayHere,
     /// Play the song at this place in the order of playing.
@@ -254,6 +256,8 @@ enum Live {
     Liked,
     /// The queue, in the order it is played in.
     Queue,
+    /// All that was found for what was typed.
+    Found(String),
     /// A page of Add Music.
     Add(AddPage),
 }
@@ -396,7 +400,7 @@ impl ListPage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Page {
     List(ListPage),
     NowPlaying,
@@ -518,6 +522,16 @@ pub struct App {
     /// The name of the mix the queue was started from, once that is a mix of
     /// a day that is over.
     old_mix: Option<String>,
+    /// The names of the library, while something is searched for, and the
+    /// best of what was found.
+    search: Option<Search>,
+    best: Vec<Found>,
+    /// What does not fit but was nearly typed, and how many of the best are
+    /// not of these.
+    nearly: Vec<Found>,
+    sure: usize,
+    /// How likely each letter is to come next in the search.
+    next: Odds,
     /// The player's queue and order that the queue's page was made from.
     queue_seen: u64,
     /// Counts the times that was another one, not this one changed by hand.
@@ -606,6 +620,11 @@ impl App {
             rest_ms: 0,
             queue_mix,
             old_mix: None,
+            search: None,
+            best: Vec::new(),
+            nearly: Vec::new(),
+            sure: 0,
+            next: Odds::default(),
             queue_seen: 0,
             queue_place: (0, 0),
             queue_turns: 0,
@@ -720,6 +739,10 @@ impl App {
         }
         self.catalog = arrival.catalog;
         self.taste.follow(&self.catalog);
+        if self.search.is_some() {
+            self.search = Some(Search::new(&self.catalog));
+            self.look_up();
+        }
         for level in 0..self.stack.len() {
             let mut page = match self.stack[level].list() {
                 Some(ListPage {
@@ -741,7 +764,7 @@ impl App {
                 }) => self.list_for(*target),
                 // A song that was liked, or is in the queue, may be back.
                 Some(ListPage {
-                    live: Some(live @ (Live::Liked | Live::Queue)),
+                    live: Some(live @ (Live::Liked | Live::Queue | Live::Found(_))),
                     ..
                 }) => self.live_page(live.clone()),
                 Some(ListPage { live: None, .. }) if level == 0 && arrival.new_day => self.home(),
@@ -1614,17 +1637,112 @@ impl App {
         }
     }
 
+    /// Opens the keyboard that artists, albums and songs are searched with.
+    /// Only from Home, where the glass is.
+    pub fn open_search(&mut self) -> Effect {
+        if self.stack.len() > 1 {
+            return Effect::None;
+        }
+        self.search = Some(Search::new(&self.catalog));
+        let keyboard = Keyboard::to_type(Wanted::Search, "", "Search");
+        self.stack.push(Page::Keyboard(keyboard));
+        self.look_up();
+        Effect::Pushed
+    }
+
+    /// Finds the best of what is there for what has been typed.
+    fn look_up(&mut self) {
+        let typed = self.stack.iter_mut().find_map(|page| match page {
+            Page::Keyboard(typed) if typed.wanted == Wanted::Search => Some(typed),
+            _ => None,
+        });
+        let (Some(typed), Some(search)) = (typed, &self.search) else {
+            return;
+        };
+        self.best = search.best(typed.text(), BEST);
+        self.sure = self.best.len();
+        self.nearly = search.nearly(typed.text(), typed.touches(), NEARLY);
+        let room = BEST - self.sure;
+        self.best.extend(self.nearly.iter().take(room));
+        self.next = search.next(typed.text());
+        let none = self.best.is_empty() && !typed.text().trim().is_empty();
+        typed.note = if none { "No results" } else { "" }.to_string();
+    }
+
+    /// The best of what was found for what has been typed so far, while it is
+    /// being typed: a title each, and what it is. What was only nearly typed
+    /// says so.
+    pub fn best_found(&self) -> Vec<(String, String)> {
+        let row = |(at, &found): (usize, &Found)| {
+            let row = found_row(&self.catalog, found)?;
+            let subtitle = match at < self.sure {
+                true => row.subtitle,
+                false => format!("{DID_YOU_MEAN} · {}", row.subtitle),
+            };
+            Some((row.title, subtitle))
+        };
+        self.best.iter().enumerate().filter_map(row).collect()
+    }
+
+    /// How likely a letter is to be the next of what is searched for. Only
+    /// how letters compare counts.
+    pub fn likely(&self, letter: char) -> f32 {
+        self.next.of(letter)
+    }
+
+    /// Opens or plays one of [`best_found`](Self::best_found).
+    pub fn open_found(&mut self, at: usize) -> Effect {
+        let Page::Keyboard(typed) = self.page() else {
+            return Effect::None;
+        };
+        let typed = typed.text().to_string();
+        let target = match self.best.get(at) {
+            Some(&Found::Artist(artist)) => Target::Artist(artist),
+            Some(&Found::Album(album)) => Target::Album(album),
+            Some(&Found::Song(song)) => {
+                // As from the list of all that was found.
+                let list = self.live_page(Live::Found(typed));
+                return self.play_from(&list, song);
+            }
+            None => return Effect::None,
+        };
+        let page = self.list_for(target);
+        self.stack.push(Page::List(page));
+        Effect::Pushed
+    }
+
     /// Presses a key of the keyboard, if it is on screen.
     pub fn press_key(&mut self, key: Key) -> Effect {
+        self.touch_key(key, Near::new())
+    }
+
+    /// The same with a finger, which was near these letters.
+    pub fn touch_key(&mut self, key: Key, near: Near) -> Effect {
         let Some(Page::Keyboard(keyboard)) = self.stack.last_mut() else {
             return Effect::None;
         };
         if key != Key::Join {
-            keyboard.press(key);
+            keyboard.touch(key, near);
+            if keyboard.wanted == Wanted::Search {
+                self.look_up();
+            }
             return Effect::Changed;
         }
         if !keyboard.can_join() {
             return Effect::None;
+        }
+        if keyboard.wanted == Wanted::Search {
+            if self.best.is_empty() {
+                return Effect::None;
+            }
+            let typed = keyboard.text().to_string();
+            let effect = self.open_live(Live::Found(typed));
+            // The buttons begin on a name, not on what is over it.
+            if let Some(Page::List(list)) = self.stack.last_mut() {
+                let named = |row: &Row| row.tone != Tone::Heading;
+                list.focus = list.rows.iter().position(named).unwrap_or(0);
+            }
+            return effect;
         }
         if keyboard.wanted != Wanted::Network {
             let (id, text) = (keyboard.id.clone(), keyboard.text().to_string());
@@ -1667,6 +1785,7 @@ impl App {
                 self.stack.push(Page::List(page));
                 Effect::Pushed
             }
+            Action::Search => self.open_search(),
             Action::NowPlaying => self.open_now_playing(),
             Action::Toggle => self.handle(Command::PlayPause),
             Action::Brightness => {
@@ -1773,43 +1892,49 @@ impl App {
                 let Some(wanted) = list.rows[row].track else {
                     return Effect::None;
                 };
-                // Hidden songs, and those that are not for this mix, are
-                // left out; the one chosen plays all the same.
-                let tracks: Vec<TrackId> = list
-                    .rows
-                    .iter()
-                    .filter_map(|r| r.track)
-                    .filter(|&t| t == wanted || !self.taste.bars(&self.catalog, t, list.mix))
-                    .collect();
-                // The song that is already loaded is not started again: it is
-                // shown, where it has got to, in the queue it is playing from.
-                // If it was paused it carries on, since choosing a song is
-                // asking to hear it.
-                let state = self.player.state();
-                if state.track == Some(wanted) {
-                    if !state.playing {
-                        self.player.toggle();
-                    }
-                    return self.open_now_playing();
-                }
-                let start = tracks.iter().position(|&t| t == wanted).unwrap_or(0);
-                let queue = self.catalog.queue_of(&tracks);
-                self.queue_mix = list.mix;
-                let from = list.from;
-                if state.mode == PlayMode::LoopOne {
-                    // That was for the song that was on, and nobody who
-                    // chooses another expects to hear only that one.
-                    self.player.set_mode(PlayMode::InOrder);
-                }
-                // Up Next is kept, and what was chosen for it stays chosen.
-                let up = state.queue_index + 1..=state.queue_index + state.up_next;
-                let up: Vec<_> = up.filter_map(|at| self.player.queued(at)).collect();
-                self.added.retain(|track| up.contains(track));
-                self.player.play_queue(queue, start, from);
-                self.chosen = Some(wanted);
-                self.open_now_playing()
+                let list = list.clone();
+                self.play_from(&list, wanted)
             }
         }
+    }
+
+    /// Plays the songs of a list, beginning with one of them.
+    fn play_from(&mut self, list: &ListPage, wanted: TrackId) -> Effect {
+        // Hidden songs, and those that are not for this mix, are
+        // left out; the one chosen plays all the same.
+        let tracks: Vec<TrackId> = list
+            .rows
+            .iter()
+            .filter_map(|r| r.track)
+            .filter(|&t| t == wanted || !self.taste.bars(&self.catalog, t, list.mix))
+            .collect();
+        // The song that is already loaded is not started again: it is
+        // shown, where it has got to, in the queue it is playing from.
+        // If it was paused it carries on, since choosing a song is
+        // asking to hear it.
+        let state = self.player.state();
+        if state.track == Some(wanted) {
+            if !state.playing {
+                self.player.toggle();
+            }
+            return self.open_now_playing();
+        }
+        let start = tracks.iter().position(|&t| t == wanted).unwrap_or(0);
+        let queue = self.catalog.queue_of(&tracks);
+        self.queue_mix = list.mix;
+        let from = list.from;
+        if state.mode == PlayMode::LoopOne {
+            // That was for the song that was on, and nobody who
+            // chooses another expects to hear only that one.
+            self.player.set_mode(PlayMode::InOrder);
+        }
+        // Up Next is kept, and what was chosen for it stays chosen.
+        let up = state.queue_index + 1..=state.queue_index + state.up_next;
+        let up: Vec<_> = up.filter_map(|at| self.player.queued(at)).collect();
+        self.added.retain(|track| up.contains(track));
+        self.player.play_queue(queue, start, from);
+        self.chosen = Some(wanted);
+        self.open_now_playing()
     }
 
     /// A finger held on a row of a list: what can be said about its song,
@@ -2487,6 +2612,24 @@ impl App {
                 let (title, rows) = self.add_page(&mut page);
                 (Live::Add(page), title, rows)
             }
+            Live::Found(typed) => {
+                let found = self.search.as_ref().map(|search| search.find(&typed));
+                let found = found.unwrap_or_default().into_iter();
+                let mut rows: Vec<Row> =
+                    found.filter_map(|f| found_row(&self.catalog, f)).collect();
+                if !self.nearly.is_empty() {
+                    let mut heading = plain(DID_YOU_MEAN, Action::None);
+                    heading.tone = Tone::Heading;
+                    rows.push(heading);
+                    let nearly = self.nearly.iter();
+                    rows.extend(nearly.filter_map(|&f| found_row(&self.catalog, f)));
+                }
+                if rows.is_empty() {
+                    rows.push(muted("No results"));
+                }
+                let title = typed.trim().to_string();
+                (Live::Found(typed), title, rows)
+            }
             Live::Liked => {
                 let c = &self.catalog;
                 let mut rows: Vec<Row> = self
@@ -2906,6 +3049,9 @@ impl App {
         }
         self.stack.pop();
         if self.stack.len() == 1 {
+            self.search = None;
+            self.best.clear();
+            self.nearly.clear();
             // Home shows a "Now Playing" row once something is loaded.
             let focus_title = self.stack[0]
                 .list()
@@ -2957,6 +3103,7 @@ impl App {
         ] {
             rows.push(row(title, "", true, None, None, Action::Open(target)));
         }
+        rows.push(row("Search", "", true, None, None, Action::Search));
         if self.add_music.is_some() {
             let add = Action::OpenLive(Live::Add(AddPage::Root));
             rows.push(row("Add Music", "", true, None, None, add));
@@ -3073,6 +3220,33 @@ impl App {
         tone_rows(&self.taste, &self.catalog, &mut page);
         page
     }
+}
+
+/// How many of what was found show over the keys.
+const BEST: usize = 2;
+/// How many that were only nearly typed are in the list.
+const NEARLY: usize = 10;
+const DID_YOU_MEAN: &str = "Did you mean";
+
+/// A row for something found. Rows of all kinds are in one list, so each says
+/// what it is; a song has its artist, as everywhere.
+fn found_row(c: &Catalog, found: Found) -> Option<Row> {
+    Some(match found {
+        Found::Artist(id) => {
+            let open = Action::Open(Target::Artist(id));
+            row(&c.artist(id)?.name, "Artist", true, None, None, open)
+        }
+        Found::Album(id) => {
+            let album = c.album(id)?;
+            let by = format!("Album · {}", c.artist_name(album.artist));
+            let open = Action::Open(Target::Album(id));
+            row(&album.title, &by, true, Some(album.tint), None, open).with_cover(id)
+        }
+        Found::Song(id) => {
+            c.track(id)?;
+            song_row(c, id, true)
+        }
+    })
 }
 
 /// How many songs in a row are passed over at most, so that a queue of
@@ -3568,8 +3742,126 @@ mod tests {
                 "Ambient · Drone"
             ]
         );
-        assert_eq!(&titles[4..], ["Artists", "Albums", "Songs", "Settings"]);
+        assert_eq!(
+            &titles[4..],
+            ["Artists", "Albums", "Songs", "Search", "Settings"]
+        );
         assert_eq!(app.context(), Context::List);
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            let key = if c == ' ' { Key::Space } else { Key::Char(c) };
+            assert_eq!(app.press_key(key), Effect::Changed);
+        }
+    }
+
+    #[test]
+    fn a_search_shows_its_best_and_then_all_of_it() {
+        let mut app = app();
+        assert_eq!(app.activate(row_titled(&app, "Search")), Effect::Pushed);
+        assert_eq!(app.press_key(Key::Join), Effect::None, "nothing is typed");
+        type_in(&mut app, "night f");
+        assert_eq!(
+            app.best_found()[0],
+            ("Night Ferry".to_string(), "Artist".to_string())
+        );
+
+        // The key opens the list: the artist, then their albums and songs.
+        assert_eq!(app.press_key(Key::Join), Effect::Pushed);
+        let page = list(&app).clone();
+        assert_eq!(page.title, "night f");
+        assert_eq!(page.rows[0].title, "Night Ferry");
+        assert!(page.rows[1].subtitle.starts_with("Album · "));
+        let ferry = app.catalog().artists().iter();
+        let ferry = ferry.clone().find(|a| a.name == "Night Ferry").unwrap().id;
+        let songs = app.catalog().tracks().iter().filter(|t| t.artist == ferry);
+        assert_eq!(tracks_listed(&app).len(), songs.count());
+
+        // A song plays from there, in a queue of the songs that were found.
+        let at = page.rows.iter().position(|r| r.track.is_some()).unwrap();
+        assert_eq!(app.activate(at), Effect::Pushed);
+        let state = app.player_state();
+        assert_eq!(state.track, page.rows[at].track);
+        assert_eq!(state.queue_len, tracks_listed_on(&page).len());
+
+        // Going back leads through the list to what was typed.
+        app.back();
+        assert_eq!(list(&app).title, "night f");
+        app.back();
+        let Page::Keyboard(typed) = app.page() else {
+            panic!("the keyboard");
+        };
+        assert_eq!(typed.text(), "night f");
+        assert!(!app.best_found().is_empty());
+        app.back();
+        assert!(app.best_found().is_empty(), "it is over");
+        assert_eq!(list(&app).rows[list(&app).focus].title, "Search");
+    }
+
+    fn tracks_listed_on(page: &ListPage) -> Vec<TrackId> {
+        page.rows.iter().filter_map(|r| r.track).collect()
+    }
+
+    #[test]
+    fn the_best_of_a_search_open_and_play_at_once() {
+        let mut app = app();
+        let song = app.catalog().tracks()[40].clone();
+        let artist = app.catalog().artist_name(song.artist).to_lowercase();
+        app.activate(row_titled(&app, "Search"));
+        type_in(&mut app, &format!("{} {artist}", song.title.to_lowercase()));
+        assert_eq!(app.best_found()[0].0, song.title);
+        assert_eq!(app.open_found(0), Effect::Pushed);
+        assert_eq!(*app.page(), Page::NowPlaying);
+        let playing = app.player_state().track.unwrap();
+        assert_eq!(app.catalog().track(playing).unwrap().title, song.title);
+
+        // An artist opens; there is nothing where nothing was found.
+        app.back();
+        while app.press_key(Key::Delete) == Effect::Changed && !app.best_found().is_empty() {}
+        type_in(&mut app, "low tide");
+        assert_eq!(app.open_found(0), Effect::Pushed);
+        assert_eq!(list(&app).title, "Low Tide Choir");
+        app.back();
+        type_in(&mut app, "zzz");
+        assert_eq!(app.open_found(0), Effect::None);
+        assert_eq!(app.press_key(Key::Join), Effect::None);
+        let Page::Keyboard(typed) = app.page() else {
+            panic!("the keyboard");
+        };
+        assert_eq!((typed.hint(), typed.can_join()), ("No results", false));
+    }
+
+    #[test]
+    fn a_song_that_comes_while_searching_is_found() {
+        let (send, news) = std::sync::mpsc::channel();
+        let mut app = app().with_arrivals(Box::new(news));
+        app.activate(row_titled(&app, "Search"));
+        type_in(&mut app, "brand");
+        assert!(app.best_found().is_empty());
+        let c = demo();
+        let mut tracks = c.tracks().to_vec();
+        tracks.push(crate::catalog::Track {
+            id: 9_999,
+            title: "Brand New".into(),
+            ..tracks[0].clone()
+        });
+        let arrival = Arrival {
+            catalog: Catalog::new(
+                c.artists().to_vec(),
+                c.albums().to_vec(),
+                tracks,
+                c.mixes().to_vec(),
+            ),
+            albums: Vec::new(),
+            new_day: false,
+        };
+        send.send(arrival).unwrap();
+        app.tick(16);
+        app.take_in(&mut [0, 0]).unwrap();
+        assert_eq!(app.best_found()[0].0, "Brand New");
+        assert_eq!(app.press_key(Key::Join), Effect::Pushed);
+        assert_eq!(tracks_listed(&app), [9_999]);
     }
 
     #[test]

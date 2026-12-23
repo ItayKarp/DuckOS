@@ -98,7 +98,7 @@ fn a_new_version_is_said_shown_downloaded_and_installed() {
     // It does not come back; the mark on Settings stays.
     pass(&mut ui, BANNER_MS);
     // The first press shows where the buttons are.
-    for _ in 0..8 {
+    for _ in 0..9 {
         ui.button(Button::Next, Press::Short);
         ui.advance(16);
     }

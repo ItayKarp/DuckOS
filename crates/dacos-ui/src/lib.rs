@@ -36,7 +36,8 @@ use dacos_ui_model::{
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{Color, ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, VecModel};
+use slint::{Color, ComponentHandle, Image, LogicalPosition, Model, ModelRc, PhysicalSize};
+use slint::{Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 pub use boot::Boot;
 pub use compositor::{
@@ -327,6 +328,8 @@ const SEEK_SLOP: f32 = 8.0;
 #[derive(Debug, Clone, Copy)]
 struct Typing {
     key: usize,
+    /// Where it is, from the top left of the keys.
+    at: (f32, f32),
     /// When Delete, held, takes the next character.
     again_ms: u64,
     /// It has taken some already, and lifting the finger takes no more.
@@ -349,6 +352,10 @@ const DELETE_EVERY_MS: u64 = 90;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Request {
     Row(usize),
+    /// One of the best of a search, over the keys.
+    Found(usize),
+    /// The glass beside Home's title.
+    Search,
     Back,
     OpenNowPlaying,
     /// The mark of an ad in the status bar.
@@ -577,6 +584,8 @@ pub struct Ui {
     /// What the keys on screen were made from: the layer, and whether Join
     /// can be used.
     shown_keys: Option<(Wanted, Layer, bool)>,
+    /// The best of a search, as they are shown.
+    shown_matches: Vec<(String, String)>,
     /// The code on the screen for it.
     shown_code: Option<Code>,
     /// The small pictures of songs that are not on the card.
@@ -706,6 +715,9 @@ struct Metrics {
 // says for the element, and must: a text is measured as it will be drawn.
 const ROW_TITLE: fit::Style = fit::Style::new(17.0, 400);
 const ROW_TITLE_PLAYING: fit::Style = fit::Style::new(17.0, 600);
+/// The best of a search, over the keys.
+const MATCH_TITLE: fit::Style = fit::Style::new(15.0, 400);
+const MATCH_SUBTITLE: fit::Style = fit::Style::new(12.0, 400);
 const ROW_TEXT: fit::Style = fit::Style::new(15.0, 400);
 const ROW_HEADING: fit::Style = fit::Style::new(13.0, 600);
 const ROW_SUBTITLE: fit::Style = fit::Style::new(13.0, 400);
@@ -805,12 +817,22 @@ impl Ui {
         view.on_previous(push(&requests, Request::Previous));
         view.on_next_mode(push(&requests, Request::NextMode));
         view.on_like(push(&requests, Request::Like));
+        view.on_search(push(&requests, Request::Search));
+        view.set_search_glass(search_glass());
         view.on_open_queue(push(&requests, Request::OpenQueue));
         {
             let requests = requests.clone();
             view.on_row_tapped(move |row| {
                 if let Ok(row) = usize::try_from(row) {
                     requests.borrow_mut().push(Request::Row(row));
+                }
+            });
+        }
+        {
+            let requests = requests.clone();
+            view.on_match_tapped(move |at| {
+                if let Ok(at) = usize::try_from(at) {
+                    requests.borrow_mut().push(Request::Found(at));
                 }
             });
         }
@@ -944,6 +966,7 @@ impl Ui {
             swept: None,
             pressing: None,
             shown_keys: None,
+            shown_matches: Vec::new(),
             shown_code: None,
             pictures: RefCell::new(art::Pictures::new(radius)),
             volume_asked: None,
@@ -1337,6 +1360,7 @@ impl Ui {
                 if let Some(key) = self.key_at(x, y).filter(|_| still) {
                     self.typing = Some(Typing {
                         key,
+                        at: self.on_keys(x, y),
                         again_ms: self.clock_ms.get() + DELETE_AFTER_MS,
                         repeated: false,
                     });
@@ -1440,7 +1464,7 @@ impl Ui {
                 if let Some(typing) = self.typing.take() {
                     self.view.set_key_pressed(-1);
                     if !typing.repeated {
-                        self.type_key(typing.key);
+                        self.type_key(typing.key, typing.at);
                     }
                     return;
                 }
@@ -1497,6 +1521,8 @@ impl Ui {
                 }
                 Request::Like => self.app.handle(Command::Like),
                 Request::OpenQueue => self.app.open_queue(),
+                Request::Search => self.app.open_search(),
+                Request::Found(at) => self.app.open_found(at),
             };
             self.apply(effect);
         }
@@ -1652,6 +1678,9 @@ impl Ui {
             }
             self.keep_focus_visible();
             self.sync_window(true);
+        } else if matches!(self.app.page(), Page::Keyboard(_)) {
+            // What was found may have changed.
+            self.sync_page(true);
         }
     }
 
@@ -2166,9 +2195,20 @@ impl Ui {
         let Page::Keyboard(keyboard) = self.app.page() else {
             return None;
         };
-        let m = &self.metrics;
-        let y = y - m.status_h - m.keys_y;
-        (y >= -4.0).then(|| keyboard::at(keyboard.layer, x, y, m.key_step))
+        let (layer, step) = (keyboard.layer, self.metrics.key_step);
+        let (x, y) = self.on_keys(x, y);
+        (y >= -4.0).then(|| {
+            if keyboard.wanted == Wanted::Search && matches!(layer, Layer::Find | Layer::Hebrew) {
+                keyboard::likely_at(layer, (x, y), step, |c| self.app.likely(c))
+            } else {
+                keyboard::at(layer, x, y, step)
+            }
+        })
+    }
+
+    /// A place on the panel, from the top left of the keys.
+    fn on_keys(&self, x: f32, y: f32) -> (f32, f32) {
+        (x, y - self.metrics.status_h - self.metrics.keys_y)
     }
 
     /// Follows a finger from key to key. Returns true if it is typing.
@@ -2177,8 +2217,10 @@ impl Ui {
             return false;
         };
         // Above the keys it is still on the first row.
-        let top = self.metrics.status_h + self.metrics.keys_y;
-        if let Some(key) = self.key_at(x, y.max(top))
+        let y = y.max(self.metrics.status_h + self.metrics.keys_y);
+        typing.at = self.on_keys(x, y);
+        self.typing = Some(typing);
+        if let Some(key) = self.key_at(x, y)
             && key != typing.key
             && !typing.repeated
         {
@@ -2190,12 +2232,16 @@ impl Ui {
         true
     }
 
-    fn type_key(&mut self, key: usize) {
+    fn type_key(&mut self, key: usize, at: (f32, f32)) {
         let Page::Keyboard(keyboard) = self.app.page() else {
             return;
         };
         if let Some(&key) = keyboard.layer.keys().get(key) {
-            let effect = self.app.press_key(key);
+            let near = match keyboard.wanted {
+                Wanted::Search => keyboard::near(keyboard.layer, at, self.metrics.key_step),
+                _ => Vec::new(),
+            };
+            let effect = self.app.touch_key(key, near);
             self.apply(effect);
         }
     }
@@ -2212,7 +2258,7 @@ impl Ui {
         typing.again_ms = now + DELETE_EVERY_MS;
         typing.repeated = true;
         self.typing = Some(typing);
-        self.type_key(typing.key);
+        self.type_key(typing.key, typing.at);
     }
 
     /// Shows the keyboard as it is now.
@@ -2225,12 +2271,20 @@ impl Ui {
         self.view.set_key_title(title);
         self.view.set_key_title_rtl(fit::reads_rtl(&typed.name));
         self.view.set_key_text(typed.text().into());
+        self.view.set_key_text_rtl(fit::reads_rtl(typed.text()));
+        let searching = typed.wanted == Wanted::Search;
+        self.view.set_key_searching(searching);
+        let matches = if searching {
+            self.app.best_found()
+        } else {
+            Vec::new()
+        };
         let can_join = typed.can_join();
         let wanted = typed.wanted;
         self.view.set_key_hint(typed.hint().into());
         self.view.set_key_wanted(wanted.name().into());
         self.view
-            .set_key_refused(!typed.busy && !typed.note.is_empty());
+            .set_key_refused(!searching && !typed.busy && !typed.note.is_empty());
         let focus = if self.show_focus {
             typed.focus as i32
         } else {
@@ -2238,6 +2292,19 @@ impl Ui {
         };
         self.view.set_key_focus(focus);
         let shown = Some((wanted, typed.layer, can_join));
+        if self.shown_matches != matches {
+            let width = WIDTH as f32 - 2.0 * self.metrics.margin;
+            let rows = matches.iter().map(|(title, subtitle)| MatchData {
+                title: self.fit(title, MATCH_TITLE, width),
+                title_rtl: fit::reads_rtl(title),
+                subtitle: self.fit(subtitle, MATCH_SUBTITLE, width),
+                subtitle_rtl: fit::reads_rtl(subtitle),
+            });
+            let rows: Vec<MatchData> = rows.collect();
+            self.view
+                .set_key_matches(ModelRc::new(VecModel::from(rows)));
+            self.shown_matches = matches;
+        }
         if self.shown_keys == shown {
             return;
         }
@@ -2248,6 +2315,7 @@ impl Ui {
                 Key::Char(c) => c.to_string(),
                 Key::Shift | Key::Delete => String::new(),
                 Key::Letters => "ABC".into(),
+                Key::Hebrew => "אב".into(),
                 Key::Figures => "123".into(),
                 Key::Signs => "#+=".into(),
                 Key::Space => "space".into(),
@@ -3180,6 +3248,7 @@ impl Ui {
             Page::List(list) => {
                 self.view.set_screen(0);
                 self.view.set_second_list(self.place == Place::Second);
+                self.view.set_can_search(!self.app.setting_up());
                 let (style, width) = if list.large_title {
                     (LARGE_TITLE, self.metrics.page_text_w)
                 } else {
@@ -3676,6 +3745,34 @@ fn row_top(list: &ListPage, heading_h: f32, row: usize) -> f32 {
     let over = list.rows.iter().take(over);
     let headings = over.filter(|row| row.tone == Tone::Heading).count();
     row as f32 * height - headings as f32 * (height - heading_h)
+}
+
+/// The magnifying glass beside Home's title, 18 pixels across, in the accent
+/// colour.
+fn search_glass() -> Image {
+    const SIDE: u32 = 18;
+    /// The ring's middle and radius, and half of the line's thickness.
+    const MIDDLE: f32 = 7.5;
+    const RADIUS: f32 = 6.0;
+    const HALF: f32 = 1.0;
+    /// The handle, down and to the right.
+    const HANDLE: (f32, f32) = (12.0, 16.5);
+
+    let mut pixels = SharedPixelBuffer::<Rgba8Pixel>::new(SIDE, SIDE);
+    for (i, pixel) in (0..).zip(pixels.make_mut_slice()) {
+        let (x, y) = ((i % SIDE) as f32 + 0.5, (i / SIDE) as f32 + 0.5);
+        let ring = ((x - MIDDLE).hypot(y - MIDDLE) - RADIUS).abs();
+        let along = ((x + y) / 2.0).clamp(HANDLE.0, HANDLE.1);
+        let handle = (x - along).hypot(y - along);
+        let cover = (HALF + 0.5 - ring.min(handle)).clamp(0.0, 1.0);
+        *pixel = Rgba8Pixel {
+            r: 0x3d,
+            g: 0xdc,
+            b: 0x97,
+            a: (cover * 255.0).round() as u8,
+        };
+    }
+    Image::from_rgba8(pixels)
 }
 
 /// Where the art lies on Now Playing: its left, its top on the panel and its

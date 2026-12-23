@@ -189,7 +189,7 @@ fn songs_are_chosen_from_a_chat_and_downloaded() {
 
     // Home, with the buttons.
     let at = row(&ui, "Add Music").unwrap();
-    assert_eq!(titles(&ui)[at - 1..], ["Songs", "Add Music", "Settings"]);
+    assert_eq!(titles(&ui)[at - 1..], ["Search", "Add Music", "Settings"]);
     for _ in 0..at {
         ui.button(Button::Next, Press::Short);
     }

@@ -937,6 +937,9 @@ dependencies = [
 [[package]]
 name = "dacos-ui-model"
 version = "0.4.1"
+dependencies = [
+ "dacos-library",
+]
 
 [[package]]
 name = "data-encoding"

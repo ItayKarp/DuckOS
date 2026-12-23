@@ -65,6 +65,14 @@ export struct KeyData {
     on: bool,
 }
 
+// Something found for what is being typed.
+export struct MatchData {
+    title: string,
+    title-rtl: bool,
+    subtitle: string,
+    subtitle-rtl: bool,
+}
+
 // A letter of the large times over the progress bar.
 export struct Glyph {
     text: string,
@@ -193,6 +201,8 @@ export global Theme {
     // The keyboard: its first row, and from one row to the next.
     out property <length> keys-y: 116px;
     out property <length> key-step: 45px;
+    // One of the best two of a search, over the keys.
+    out property <length> match-h: 37px;
     // The handle at the panel's lower edge.
     out property <length> grab-h: 24px;
     // A switch in a list row.
@@ -1180,6 +1190,9 @@ component ListScreen inherits Rectangle {
     in property <bool> title-rtl;
     in property <bool> large-title;
     in property <bool> can-go-back;
+    // Home has a way to the search beside its title.
+    in property <bool> can-search;
+    in property <image> glass;
     in property <[RowData]> rows;
     in property <int> row-count;
     in property <int> focus-index: -1;
@@ -1189,6 +1202,7 @@ component ListScreen inherits Rectangle {
     in property <length> bottom-inset;
     callback row-tapped(int);
     callback back();
+    callback search();
 
     property <length> header-h: root.large-title ? Theme.large-title-h : Theme.nav-h;
 
@@ -1205,6 +1219,37 @@ component ListScreen inherits Rectangle {
         letter-spacing: -0.4px;
         color: Theme.label;
         overflow: elide;
+    }
+
+    if root.large-title && root.can-search: Rectangle {
+        x: parent.width - self.width;
+        y: 0px;
+        width: 56px;
+        height: root.header-h;
+
+        Rectangle {
+            x: parent.width - Theme.margin - 28px;
+            y: (parent.height - self.height) / 2;
+            width: 34px;
+            height: 34px;
+            border-radius: 17px;
+            background: search-area.pressed ? Theme.bg-pressed : transparent;
+            // Not a Path: the renderer can go twice over the edges of one
+            // when a part of the screen is drawn again.
+            Image {
+                x: 8px;
+                y: 8px;
+                width: 18px;
+                height: 18px;
+                source: root.glass;
+            }
+        }
+
+        search-area := TouchArea {
+            clicked => {
+                root.search();
+            }
+        }
     }
 
     if !root.large-title: Rectangle {
@@ -1899,7 +1944,13 @@ component KeyboardScreen inherits Rectangle {
     in property <[KeyData]> keys;
     in property <int> pressed;
     in property <int> focus-index;
+    // A search: the box is beside the way back, and the best of what is found
+    // is between it and the keys.
+    in property <bool> searching;
+    in property <bool> text-rtl;
+    in property <[MatchData]> matches;
     callback back();
+    callback match-tapped(int);
     background: Theme.bg;
 
     Text {
@@ -1910,7 +1961,7 @@ component KeyboardScreen inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
         overflow: elide;
-        text: root.title;
+        text: root.searching ? "" : root.title;
         font-size: 17px;
         font-weight: 600;
         color: Theme.label;
@@ -1934,17 +1985,18 @@ component KeyboardScreen inherits Rectangle {
     // What has been typed. It is shown as it is: on keys this small nobody
     // types a password right without seeing it. A long one shows its end.
     Rectangle {
-        x: Theme.margin;
-        y: Theme.nav-h + 2px;
-        width: parent.width - 2 * Theme.margin;
-        height: 38px;
+        x: root.searching ? 34px : Theme.margin;
+        y: root.searching ? 1px : Theme.nav-h + 2px;
+        width: parent.width - self.x - Theme.margin;
+        height: root.searching ? 34px : 38px;
         border-radius: 11px;
         background: Theme.bg-elevated;
         clip: true;
 
         typed := Text {
             property <length> room: parent.width - 24px;
-            x: min(12px, 12px + self.room - self.preferred-width);
+            // Right to left it begins at the right, and its end is on the left.
+            x: root.text-rtl ? max(12px, 12px + self.room - self.preferred-width) : min(12px, 12px + self.room - self.preferred-width);
             width: self.preferred-width;
             height: parent.height;
             vertical-alignment: center;
@@ -1964,7 +2016,7 @@ component KeyboardScreen inherits Rectangle {
 
         // Where the next character comes.
         Rectangle {
-            x: typed.x + (root.text == "" ? 0px : typed.width + 1px);
+            x: root.text-rtl ? typed.x - 3px : typed.x + (root.text == "" ? 0px : typed.width + 1px);
             y: 9px;
             width: 2px;
             height: parent.height - 18px;
@@ -1974,14 +2026,60 @@ component KeyboardScreen inherits Rectangle {
 
     Text {
         x: Theme.margin;
-        y: Theme.nav-h + 42px;
+        y: root.searching ? Theme.nav-h + 26px : Theme.nav-h + 42px;
         width: parent.width - 2 * Theme.margin;
         height: 24px;
         horizontal-alignment: center;
         vertical-alignment: center;
-        text: root.hint;
-        font-size: 12px;
+        text: root.searching && root.matches.length > 0 ? "" : root.hint;
+        font-size: root.searching ? 13px : 12px;
         color: root.refused ? Theme.danger : Theme.label-2;
+    }
+
+    for match[i] in root.matches: Rectangle {
+        x: 0px;
+        y: Theme.nav-h + 1px + i * Theme.match-h;
+        width: parent.width;
+        height: Theme.match-h;
+        background: match-touch.pressed ? Theme.bg-elevated : transparent;
+
+        Text {
+            x: Theme.margin;
+            y: 1px;
+            width: parent.width - 2 * Theme.margin;
+            height: 20px;
+            horizontal-alignment: match.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+            vertical-alignment: center;
+            text: match.title;
+            font-size: 15px;
+            color: Theme.label;
+        }
+
+        Text {
+            x: Theme.margin;
+            y: 20px;
+            width: parent.width - 2 * Theme.margin;
+            height: 15px;
+            horizontal-alignment: match.subtitle-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+            vertical-alignment: center;
+            text: match.subtitle;
+            font-size: 12px;
+            color: Theme.label-2;
+        }
+
+        if i > 0: Rectangle {
+            x: Theme.margin;
+            y: 0px;
+            width: parent.width - Theme.margin;
+            height: 1px;
+            background: Theme.separator;
+        }
+
+        match-touch := TouchArea {
+            clicked => {
+                root.match-tapped(i);
+            }
+        }
     }
 
     for key[i] in root.keys: Rectangle {
@@ -2480,6 +2578,10 @@ export component AppWindow inherits Window {
     in property <string> key-hint;
     in property <string> key-wanted;
     in property <bool> key-refused;
+    in property <bool> key-searching;
+    in property <bool> key-text-rtl;
+    in property <[MatchData]> key-matches;
+    callback match-tapped(int);
     in property <[KeyData]> keys;
     in property <int> key-pressed: -1;
     in property <int> key-focus: -1;
@@ -2503,6 +2605,9 @@ export component AppWindow inherits Window {
     // (the toolkit does it again for every screen made anew), so going back
     // to the page before costs little. Rust says which one a page is put on.
     in property <bool> second-list;
+    in property <bool> can-search;
+    in property <image> search-glass;
+    callback search();
     in property <string> list-a-title;
     in property <bool> list-a-title-rtl;
     in property <bool> list-a-large-title;
@@ -2616,6 +2721,11 @@ export component AppWindow inherits Window {
         title-rtl: root.list-a-title-rtl;
         large-title: root.list-a-large-title;
         can-go-back: root.list-a-can-go-back;
+        can-search: root.can-search;
+        glass: root.search-glass;
+        search => {
+            root.search();
+        }
         rows: root.list-a-rows;
         row-count: root.list-a-row-count;
         focus-index: root.list-a-focus;
@@ -2641,6 +2751,11 @@ export component AppWindow inherits Window {
         title-rtl: root.list-b-title-rtl;
         large-title: root.list-b-large-title;
         can-go-back: root.list-b-can-go-back;
+        can-search: root.can-search;
+        glass: root.search-glass;
+        search => {
+            root.search();
+        }
         rows: root.list-b-rows;
         row-count: root.list-b-row-count;
         focus-index: root.list-b-focus;
@@ -2798,6 +2913,12 @@ export component AppWindow inherits Window {
         hint: root.key-hint;
         wanted: root.key-wanted;
         refused: root.key-refused;
+        searching: root.key-searching;
+        text-rtl: root.key-text-rtl;
+        matches: root.key-matches;
+        match-tapped(i) => {
+            root.match-tapped(i);
+        }
         keys: root.keys;
         pressed: root.key-pressed;
         focus-index: root.key-focus;
