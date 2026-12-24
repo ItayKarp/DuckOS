@@ -22,6 +22,8 @@ export struct RowData {
     subtitle-rtl: bool,
     chevron: bool,
     has-art: bool,
+    // Its art is only a colour to choose: a dot.
+    dot: bool,
     art: color,
     // The album's cover, over that colour, once it has been read.
     has-cover: bool,
@@ -37,6 +39,9 @@ export struct RowData {
     badge: bool,
     // A bar along the bottom, of 100; below 0 there is none.
     progress: int,
+    // It is a slider, which is so far from the middle: -1 left, 1 right.
+    slides: bool,
+    slider: float,
     // 0 not a switch, 1 off, 2 on.
     toggle: int,
     // 0 not to be marked, 1 it can be, 2 it is.
@@ -73,6 +78,13 @@ export struct MatchData {
     subtitle-rtl: bool,
 }
 
+// A band of the equaliser.
+export struct BandData {
+    // Its pitch, and how far it is from the middle, in decibels.
+    label: string,
+    level: int,
+}
+
 // A letter of the large times over the progress bar.
 export struct Glyph {
     text: string,
@@ -98,9 +110,29 @@ export global Theme {
     out property <color> label-3: #ffffff4d;
     out property <color> separator: #ffffff24;
     // One accent, used only for what is focused, selected or playing.
-    out property <color> accent: #3ddc97;
+    // The battery has its figure in it. Rust sets it, as was chosen.
+    in-out property <bool> battery-figure: true;
+
+    // Rust sets it to the one that was chosen.
+    in-out property <color> accent: #3ddc97;
     out property <color> on-accent: #03140c;
     out property <color> on-accent-2: #03140cb3;
+
+    // The text of the lists, the mini player, Now Playing and the panel that
+    // explains a setting. Rust sets them, by the size that was chosen
+    // (`Sizes` in lib.rs); these are the normal ones.
+    in-out property <length> title-size: 17px;
+    in-out property <length> nav-size: 17px;
+    in-out property <length> small-size: 13px;
+    in-out property <length> text-size: 15px;
+    in-out property <length> mini-title-size: 15px;
+    in-out property <length> mini-artist-size: 12px;
+    in-out property <length> now-title-size: 18px;
+    in-out property <length> now-byline-size: 13px;
+    // Where a row's two lines are, and how high.
+    in-out property <length> title-y: 8px;
+    in-out property <length> title-h: 22px;
+    in-out property <length> subtitle-h: 16px;
 
     out property <length> margin: 12px;
     out property <length> status-h: 24px;
@@ -122,6 +154,8 @@ export global Theme {
     out property <length> mini-text-w: self.mini-mode-x - self.mini-text-x - 6px;
     out property <length> page-text-w: self.screen-w - 2 * self.margin;
     out property <length> nav-text-w: self.screen-w - 88px;
+    // A list's title, which has more room when it is large.
+    in-out property <length> nav-title-w: self.nav-text-w;
 
     out property <color> danger: #ff453a;
     out property <color> charging: #4db36a;
@@ -157,6 +191,10 @@ export global Theme {
     out property <length> now-time-w: 40px;
     out property <length> now-byline-y: 185px;
     out property <length> now-byline-h: 17px;
+    // The time gone, the bar and the time left; and between them and the
+    // controls, whether the song reaches the DAC as it is.
+    out property <length> now-time-y: 205px;
+    out property <length> now-exact-y: 215px;
     out property <length> now-bar-w: self.screen-w - 2 * self.margin - 2 * self.now-time-w;
 
     // The pull-down panel: cards of clear glass on the frosted screen.
@@ -212,8 +250,17 @@ export global Theme {
     out property <length> mark-w: 22px;
     // The handle of a row that can be moved.
     out property <length> handle-w: 18px;
+    // The equaliser's sliders: the way of a thumb from the top, below the
+    // status bar, for six steps up and six down. The first and the last
+    // slider's column begin and end this far from the sides.
+    out property <length> band-y: 74px;
+    out property <length> band-h: 144px;
+    out property <length> band-x: 5px;
+    // A slider between left and right, with a letter at each end.
+    out property <length> slider-w: 160px;
+    out property <length> slider-x: (self.screen-w - self.slider-w) / 2;
     // The name of the rows under it, in a list.
-    out property <length> heading-h: 34px;
+    in-out property <length> heading-h: 34px;
     // A code to be scanned: its card, below the status bar.
     out property <length> code: 184px;
     out property <length> code-small: 124px;
@@ -223,6 +270,13 @@ export global Theme {
     out property <length> banner-h: 54px;
     // Between a row's title and the value or switch at its right end.
     out property <length> trail-gap: 8px;
+    // The light upper end of a colour's gradient. The accent colours other
+    // than green have a part that is full already, and only making them
+    // brighter would turn purple pink and yellow green.
+    pure public function lit(ink: color, by: float) -> color {
+        ink == self.accent && ink != #3ddc97 ? ink.mix(#ffffff, 1 - by) : ink.brighter(by)
+    }
+
     pure public function row-text-x(has-art: bool) -> length {
         has-art ? self.margin + self.thumb + 10px : self.margin
     }
@@ -683,8 +737,8 @@ component StatusBar inherits Rectangle {
     property <bool> low: root.battery <= 20 && !root.plugged;
     property <bool> coloured: root.low || root.plugged;
     // The battery's body, and the body with its terminal. The bolt needs
-    // some room beside the figure.
-    property <length> battery-w: root.plugged ? 34px : 28px;
+    // some room beside the figure, and has it all without one.
+    property <length> battery-w: root.plugged && Theme.battery-figure ? 34px : 28px;
     property <length> bolt-w: root.plugged ? 6px : 0px;
     property <length> battery-all-w: self.battery-w + 3px;
     property <length> wifi-x: self.width - Theme.margin - self.battery-all-w - 6px - 17px;
@@ -763,15 +817,18 @@ component StatusBar inherits Rectangle {
         height: 14px;
         border-radius: 4.5px;
         // The empty part: dim, but light enough for the dark figure on it,
-        // and dark enough for a white one.
-        background: root.plugged ? #4db36a59 : root.low ? #ffffff47 : #ffffff73;
+        // and dark enough for a white one. Without a figure only the charge
+        // is to stand out from it.
+        background: root.plugged ? #4db36a59 : root.low || !Theme.battery-figure ? #ffffff47 : #ffffff73;
 
         // A window as wide as the charge, over a body-sized shape: the fill
         // keeps the body's round left end and has a straight right edge.
         Rectangle {
             x: 0px;
             y: 0px;
-            width: parent.width * clamp(root.battery, 0, 100) / 100;
+            // Without a figure there is always some of it, so that the red of
+            // an empty battery is seen.
+            width: parent.width * clamp(root.battery, Theme.battery-figure ? 0 : 15, 100) / 100;
             height: parent.height;
             clip: true;
             Rectangle {
@@ -790,6 +847,7 @@ component StatusBar inherits Rectangle {
             height: parent.height;
             horizontal-alignment: center;
             vertical-alignment: center;
+            visible: Theme.battery-figure;
             text: clamp(root.battery, 0, 100);
             font-size: 11px;
             font-weight: 700;
@@ -797,7 +855,7 @@ component StatusBar inherits Rectangle {
         }
 
         if root.plugged: BoltIcon {
-            x: round((figure.width + figure.preferred-width) / 2px + 0.5) * 1px;
+            x: Theme.battery-figure ? round((figure.width + figure.preferred-width) / 2px + 0.5) * 1px : (parent.width - self.width) / 2;
             y: 2.5px;
         }
     }
@@ -818,7 +876,7 @@ component ListRow inherits Rectangle {
     in property <bool> focused;
     callback tapped();
 
-    property <length> text-x: Theme.row-text-x(data.has-art);
+    property <length> text-x: data.dot ? Theme.margin + 34px : Theme.row-text-x(data.has-art);
     property <length> text-w: Theme.row-text-w(data.has-art, data.chevron) - data.trail;
     property <bool> two-line: data.subtitle != "";
     property <color> ink: self.focused ? Theme.on-accent : data.playing || data.tone == 1 ? Theme.accent : data.tone == 2 ? Theme.danger : data.tone == 5 ? Theme.label-3 : data.tone == 7 ? Theme.label-2 : Theme.label;
@@ -836,10 +894,31 @@ component ListRow inherits Rectangle {
         border-radius: 12px;
         border-width: 1px;
         border-color: root.focused ? #ffffff59 : #ffffff1f;
-        background: root.focused ? @linear-gradient(180deg, Theme.accent.brighter(0.28) 0%, Theme.accent 50%, Theme.accent.darker(0.10) 100%) : @linear-gradient(180deg, #ffffff33 0%, #ffffff1f 100%);
+        background: root.focused ? @linear-gradient(180deg, Theme.lit(Theme.accent, 0.28) 0%, Theme.accent 50%, Theme.accent.darker(0.10) 100%) : @linear-gradient(180deg, #ffffff33 0%, #ffffff1f 100%);
     }
 
-    if data.has-art: Cover {
+    if data.dot: Rectangle {
+        x: Theme.margin;
+        y: (parent.height - self.height) / 2;
+        width: 22px;
+        height: 22px;
+        border-radius: 11px;
+        // On the bar, which has the same colour, only its ring shows.
+        border-width: root.focused ? 2px : 0px;
+        border-color: Theme.on-accent;
+        background: data.art;
+        // The one that was chosen.
+        if data.tone == 1: Rectangle {
+            x: 6px;
+            y: 6px;
+            width: 10px;
+            height: 10px;
+            border-radius: 5px;
+            background: Theme.on-accent;
+        }
+    }
+
+    if data.has-art && !data.dot: Cover {
         x: Theme.margin;
         y: (parent.height - self.height) / 2;
         width: Theme.thumb;
@@ -851,13 +930,13 @@ component ListRow inherits Rectangle {
 
     Text {
         x: root.text-x;
-        y: root.two-line ? 8px : 0px;
+        y: root.two-line ? Theme.title-y : 0px;
         width: root.text-w;
-        height: root.two-line ? 22px : parent.height;
+        height: root.two-line ? Theme.title-h : parent.height;
         vertical-alignment: center;
         text: data.title;
         horizontal-alignment: data.title-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: data.tone == 6 ? 15px : data.tone == 7 ? 13px : 17px;
+        font-size: data.tone == 6 ? Theme.text-size : data.tone == 7 ? Theme.small-size : Theme.title-size;
         font-weight: data.tone == 7 || (data.playing && !root.focused) ? 600 : 400;
         color: data.tone == 6 ? Theme.label : root.ink;
         overflow: elide;
@@ -865,13 +944,13 @@ component ListRow inherits Rectangle {
 
     if root.two-line: Text {
         x: root.text-x;
-        y: 30px;
+        y: Theme.title-y + Theme.title-h;
         width: root.text-w;
-        height: 16px;
+        height: Theme.subtitle-h;
         vertical-alignment: center;
         text: data.subtitle;
         horizontal-alignment: data.subtitle-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: 13px;
+        font-size: Theme.small-size;
         color: root.ink-2;
         overflow: elide;
     }
@@ -891,7 +970,7 @@ component ListRow inherits Rectangle {
         horizontal-alignment: TextHorizontalAlignment.right;
         vertical-alignment: center;
         text: data.value;
-        font-size: 13px;
+        font-size: Theme.small-size;
         // What a heading says there is to be tapped.
         color: root.focused ? Theme.on-accent-2 : data.tone != 7 ? Theme.label-2 : touch.pressed ? Theme.accent.darker(0.4) : Theme.accent;
     }
@@ -977,6 +1056,65 @@ component ListRow inherits Rectangle {
         }
     }
 
+    // A line from the middle to where it is, and a round thumb. A finger on
+    // it is followed in Rust (`Slide` in lib.rs).
+    if data.slides: Rectangle {
+        property <length> middle: self.width / 2;
+        property <length> thumb: self.middle + data.slider * Theme.slider-w / 2;
+        Text {
+            x: Theme.margin;
+            width: 16px;
+            height: parent.height;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            text: "L";
+            font-size: 15px;
+            font-weight: 600;
+            color: Theme.label-2;
+        }
+        Text {
+            x: parent.width - Theme.margin - self.width;
+            width: 16px;
+            height: parent.height;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            text: "R";
+            font-size: 15px;
+            font-weight: 600;
+            color: Theme.label-2;
+        }
+        Rectangle {
+            x: Theme.slider-x;
+            y: (parent.height - self.height) / 2;
+            width: Theme.slider-w;
+            height: 4px;
+            border-radius: 2px;
+            background: #48484a;
+        }
+        Rectangle {
+            x: parent.middle - 1px;
+            y: (parent.height - self.height) / 2;
+            width: 2px;
+            height: 12px;
+            background: #8e8e93;
+        }
+        Rectangle {
+            x: min(parent.middle, parent.thumb);
+            y: (parent.height - self.height) / 2;
+            width: abs((parent.thumb - parent.middle) / 1px) * 1px;
+            height: 4px;
+            background: Theme.accent;
+        }
+        Rectangle {
+            x: parent.thumb - self.width / 2;
+            y: (parent.height - self.height) / 2;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            background: @linear-gradient(180deg, #ffffff 0%, #dcdce2 100%);
+        }
+    }
+
     // Inset separator, starting at the text edge.
     Rectangle {
         x: root.text-x;
@@ -1050,7 +1188,7 @@ component MiniPlayer inherits Rectangle {
         height: 19px;
         text: root.title;
         rtl: root.title-rtl;
-        font-size: 15px;
+        font-size: Theme.mini-title-size;
         font-weight: 600;
         run: root.title-run;
         shift: root.title-shift;
@@ -1064,7 +1202,7 @@ component MiniPlayer inherits Rectangle {
         vertical-alignment: center;
         text: root.artist;
         horizontal-alignment: root.artist-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: 12px;
+        font-size: Theme.mini-artist-size;
         color: Theme.label-2;
         overflow: elide;
     }
@@ -1257,13 +1395,13 @@ component ListScreen inherits Rectangle {
         y: 0px;
 
         Text {
-            x: 44px;
-            width: Theme.nav-text-w;
+            x: (parent.width - self.width) / 2;
+            width: Theme.nav-title-w;
             height: parent.height;
             horizontal-alignment: center;
             vertical-alignment: center;
             text: root.title;
-            font-size: 17px;
+            font-size: Theme.nav-size;
             font-weight: 600;
             color: Theme.label;
             overflow: elide;
@@ -1380,6 +1518,8 @@ component NowPlayingScreen inherits Rectangle {
     in property <length> title-run;
     in property <length> title-shift;
     in property <bool> liked;
+    in property <bool> bit-perfect;
+    in property <bool> equalized;
     callback back();
     callback toggle();
     callback next();
@@ -1484,7 +1624,7 @@ component NowPlayingScreen inherits Rectangle {
         opacity: 1 - root.grown;
         text: root.title;
         rtl: root.title-rtl;
-        font-size: 18px;
+        font-size: Theme.now-title-size;
         font-weight: 700;
         run: root.title-run;
         shift: root.title-shift;
@@ -1499,7 +1639,7 @@ component NowPlayingScreen inherits Rectangle {
         vertical-alignment: center;
         text: root.byline;
         horizontal-alignment: root.byline-rtl ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-        font-size: 13px;
+        font-size: Theme.now-byline-size;
         color: Theme.label-2;
         overflow: elide;
     }
@@ -1510,7 +1650,7 @@ component NowPlayingScreen inherits Rectangle {
     // bright (Slint 1.19 does so with every Path).
     Rectangle {
         y: Theme.now-mode-y - 3px;
-        height: 208px - self.y;
+        height: Theme.now-time-y - 1px - self.y;
         background: #ffffff.with-alpha(root.grown * 0);
     }
 
@@ -1582,7 +1722,7 @@ component NowPlayingScreen inherits Rectangle {
     // The time gone, the bar, and the time left, on one line.
     Text {
         x: Theme.margin;
-        y: 209px;
+        y: Theme.now-time-y;
         width: Theme.now-time-w;
         height: 14px;
         vertical-alignment: center;
@@ -1595,7 +1735,7 @@ component NowPlayingScreen inherits Rectangle {
 
     bar := Rectangle {
         x: Theme.margin + Theme.now-time-w * (1 - root.grown);
-        y: 213px - 3px * root.grown;
+        y: Theme.now-time-y + 4px - 3px * root.grown;
         width: Theme.now-bar-w + 2 * Theme.now-time-w * root.grown;
         height: 6px + 6px * root.grown;
         border-radius: self.height / 2;
@@ -1636,7 +1776,7 @@ component NowPlayingScreen inherits Rectangle {
 
     Text {
         x: parent.width - Theme.margin - self.width;
-        y: 209px;
+        y: Theme.now-time-y;
         width: Theme.now-time-w;
         height: 14px;
         horizontal-alignment: right;
@@ -1645,6 +1785,22 @@ component NowPlayingScreen inherits Rectangle {
         opacity: 1 - root.grown;
         font-size: 12px;
         font-weight: 500;
+        color: Theme.label-2;
+    }
+
+    // The song reaches the DAC as it is in the file. Said only when it is
+    // so; otherwise only that the equaliser is on, which is easily forgotten.
+    if root.bit-perfect || root.equalized: Text {
+        x: (parent.width - self.width) / 2;
+        y: Theme.now-exact-y;
+        width: 90px;
+        height: 12px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: root.equalized ? "Equalizer" : "Bit-Perfect";
+        opacity: 1 - root.grown;
+        font-size: 10px;
+        font-weight: 600;
         color: Theme.label-2;
     }
 
@@ -1737,7 +1893,7 @@ component Bubble inherits Rectangle {
 
     Rectangle {
         border-radius: Theme.bubble-radius;
-        background: root.on ? @linear-gradient(180deg, root.fill.brighter(0.3) 0%, root.fill 55%, root.fill.darker(0.12) 100%) : area.pressed ? @linear-gradient(180deg, #ffffff33 0%, #ffffff33 100%) : @linear-gradient(180deg, transparent 0%, transparent 100%);
+        background: root.on ? @linear-gradient(180deg, Theme.lit(root.fill, 0.3) 0%, root.fill 55%, root.fill.darker(0.12) 100%) : area.pressed ? @linear-gradient(180deg, #ffffff33 0%, #ffffff33 100%) : @linear-gradient(180deg, transparent 0%, transparent 100%);
         border-width: root.focused ? 2px : 0px;
         border-color: Theme.label;
     }
@@ -2162,10 +2318,99 @@ component UpdateIcon inherits Path {
     commands: "M 10 3 L 10 12.5 M 6 8.5 L 10 12.5 L 14 8.5 M 3.5 16.5 L 16.5 16.5";
 }
 
+// A tick.
+component DoneIcon inherits Path {
+    width: 20px;
+    height: 20px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    stroke: #ffffff;
+    stroke-width: 2.4px;
+    commands: "M 4 10.5 L 8.5 15 L 16 6";
+}
+
+// An exclamation mark.
+component FailedIcon inherits Path {
+    width: 20px;
+    height: 20px;
+    viewbox-width: 20;
+    viewbox-height: 20;
+    stroke: #ffffff;
+    stroke-width: 2.4px;
+    commands: "M 10 3.5 L 10 11.5 M 10 14.6 L 10 17";
+}
+
+// What a setting does: its name, what it does, what comes of it, and in grey
+// where it does nothing or what it costs. As high as its text.
+component AboutSheet inherits Rectangle {
+    in property <string> title;
+    in property <string> does;
+    in property <string> brings;
+    in property <string> limits;
+
+    height: lines.preferred-height;
+
+    // Round at the top only: the rest of it is below the screen.
+    Rectangle {
+        y: 0px;
+        height: parent.height + Theme.card-radius;
+        border-radius: Theme.card-radius;
+        background: Theme.bg-elevated;
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 7px;
+        width: 36px;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.label-3;
+    }
+
+    lines := VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 20px;
+        padding-bottom: 16px;
+        spacing: 9px;
+        Text {
+            text: root.title;
+            font-size: Theme.text-size + 2px;
+            font-weight: 600;
+            color: Theme.label;
+        }
+        Text {
+            text: root.does;
+            wrap: word-wrap;
+            font-size: Theme.text-size;
+            color: Theme.label;
+        }
+        Text {
+            text: root.brings;
+            wrap: word-wrap;
+            font-size: Theme.text-size;
+            color: Theme.label;
+        }
+        if root.limits != "": Text {
+            text: root.limits;
+            wrap: word-wrap;
+            font-size: Theme.small-size;
+            color: Theme.label-2;
+        }
+    }
+}
+
 // Something said in passing. The finger on it is followed in Rust.
 component Banner inherits Rectangle {
     in property <string> title;
     in property <string> text;
+    // A tick: it is over and nothing is to be had.
+    in property <bool> done;
+    // Or it could not be done.
+    in property <bool> failed;
 
     border-radius: Theme.card-radius;
     border-width: 1px;
@@ -2179,7 +2424,9 @@ component Banner inherits Rectangle {
         height: 36px;
         border-radius: 9px;
         background: @linear-gradient(180deg, Theme.accent 0%, Theme.accent.darker(0.35) 100%);
-        UpdateIcon { }
+        if !root.done && !root.failed: UpdateIcon { }
+        if root.failed: FailedIcon { }
+        if root.done: DoneIcon { }
     }
 
     Text {
@@ -2321,6 +2568,141 @@ component CodeScreen inherits Rectangle {
         x: Theme.margin + i * (self.each + 8px);
         y: parent.height - self.height - 4px;
         width: self.each;
+        height: 32px;
+        border-radius: self.height / 2;
+        fill: Theme.bg-pressed;
+        focused: root.focus-index == i;
+        clicked => {
+            root.row-tapped(i);
+        }
+        Text {
+            width: parent.width;
+            height: parent.height;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: label;
+            font-size: 14px;
+            font-weight: 600;
+            color: Theme.label;
+        }
+    }
+}
+
+// The sliders of a preset of the equaliser: five, or ten narrow ones. Rust
+// moves them; they are only drawn here.
+component BandsScreen inherits Rectangle {
+    in property <string> title;
+    in property <[BandData]> bands;
+    // The one a finger is on. What it is set to is under the finger then, so
+    // the title says it.
+    in property <int> held: -1;
+    in property <int> focus-index: -1;
+    property <length> step: (Theme.screen-w - 2 * Theme.band-x) / root.bands.length;
+    property <length> thumb: root.bands.length > 5 ? 16px : 24px;
+    callback row-tapped(int);
+    callback back();
+    background: Theme.bg;
+
+    Text {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: Theme.nav-text-w;
+        height: Theme.nav-h;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+        text: root.title;
+        font-size: 17px;
+        font-weight: 600;
+        color: root.held >= 0 ? Theme.accent : Theme.label;
+    }
+
+    BackChevron {
+        x: Theme.margin;
+        y: (Theme.nav-h - self.height) / 2;
+    }
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: 60px;
+        height: Theme.nav-h;
+        clicked => {
+            root.back();
+        }
+    }
+
+    // The middle, where a band changes nothing.
+    Rectangle {
+        x: Theme.margin;
+        y: Theme.band-y + Theme.band-h / 2;
+        width: parent.width - 2 * Theme.margin;
+        height: 1px;
+        background: Theme.separator;
+    }
+
+    for band[i] in root.bands: Rectangle {
+        property <length> middle: Theme.band-y + Theme.band-h / 2;
+        property <length> at: self.middle - band.level * Theme.band-h / 12;
+        x: Theme.band-x + i * root.step;
+        y: 0px;
+        width: root.step;
+        height: parent.height;
+
+        Text {
+            y: 42px;
+            width: parent.width;
+            height: 16px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: band.level > 0 ? "+" + band.level : band.level;
+            font-size: 12px;
+            font-weight: 500;
+            color: band.level == 0 ? Theme.label-2 : Theme.accent;
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: Theme.band-y;
+            width: 4px;
+            height: Theme.band-h;
+            border-radius: 2px;
+            background: Theme.bg-pressed;
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: min(parent.at, parent.middle);
+            width: 4px;
+            height: abs(parent.at - parent.middle);
+            background: Theme.accent;
+        }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: parent.at - self.height / 2;
+            width: root.thumb;
+            height: root.thumb;
+            border-radius: self.width / 2;
+            background: Theme.label;
+        }
+
+        Text {
+            y: 233px;
+            width: parent.width;
+            height: 14px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            text: band.label;
+            font-size: root.bands.length > 5 ? 10px : 12px;
+            color: root.held == i ? Theme.accent : Theme.label-2;
+        }
+    }
+
+    for label[i] in ["Reset", "Options"]: PowerButton {
+        x: Theme.margin + i * (self.width + 8px);
+        y: parent.height - self.height - 4px;
+        width: (parent.width - 2 * Theme.margin - 8px) / 2;
         height: 32px;
         border-radius: self.height / 2;
         fill: Theme.bg-pressed;
@@ -2501,7 +2883,7 @@ component SongScreen inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
         text: root.title;
-        font-size: 18px;
+        font-size: Theme.now-title-size;
         font-weight: 700;
         color: Theme.label;
         overflow: elide;
@@ -2515,7 +2897,7 @@ component SongScreen inherits Rectangle {
         horizontal-alignment: center;
         vertical-alignment: center;
         text: root.artist;
-        font-size: 13px;
+        font-size: Theme.now-byline-size;
         // Lighter than a second line is elsewhere: the light is low here.
         color: #ffffffd0;
         overflow: elide;
@@ -2697,6 +3079,20 @@ export component AppWindow inherits Window {
     in property <bool> banner-moves: true;
     in property <string> banner-title;
     in property <string> banner-text;
+    in property <bool> banner-done;
+    in property <bool> banner-failed;
+
+    // What a setting does, over its page; no title, no panel.
+    in property <string> about-title;
+    in property <string> about-does;
+    in property <string> about-brings;
+    in property <string> about-limits;
+    // Where its upper edge is on the screen.
+    out property <length> about-top: about.y + about-sheet.y;
+
+    in property <string> bands-title;
+    in property <[BandData]> bands;
+    in property <int> band-held: -1;
 
     callback row-tapped(int);
     callback back();
@@ -2709,6 +3105,8 @@ export component AppWindow inherits Window {
     callback next-mode();
     callback like();
     callback open-queue();
+    in property <bool> bit-perfect;
+    in property <bool> equalized;
     in property <bool> liked;
 
     ListScreen {
@@ -2856,6 +3254,8 @@ export component AppWindow inherits Window {
         queue-text: root.queue-text;
         mode: root.play-mode;
         liked: root.liked;
+        bit-perfect: root.bit-perfect;
+        equalized: root.equalized;
         like => {
             root.like();
         }
@@ -2949,6 +3349,23 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.screen == 6: BandsScreen {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        title: root.bands-title;
+        bands: root.bands;
+        held: root.band-held;
+        focus-index: root.panel-focus;
+        row-tapped(i) => {
+            root.row-tapped(i);
+        }
+        back => {
+            root.back();
+        }
+    }
+
     if root.screen == 4: PowerScreen {
         x: 0px;
         y: Theme.status-h;
@@ -2959,6 +3376,25 @@ export component AppWindow inherits Window {
         focus-index: root.panel-focus;
         row-tapped(i) => {
             root.row-tapped(i);
+        }
+    }
+
+    // The page under it is darkened. The finger is followed in Rust.
+    about := Rectangle {
+        x: 0px;
+        y: Theme.status-h;
+        width: parent.width;
+        height: parent.height - Theme.status-h;
+        visible: root.about-title != "" && root.screen == 0;
+        background: #00000099;
+        about-sheet := AboutSheet {
+            x: 0px;
+            y: parent.height - self.height;
+            width: parent.width;
+            title: root.about-title;
+            does: root.about-does;
+            brings: root.about-brings;
+            limits: root.about-limits;
         }
     }
 
@@ -2997,6 +3433,8 @@ export component AppWindow inherits Window {
         height: Theme.banner-h;
         title: root.banner-title;
         text: root.banner-text;
+        done: root.banner-done;
+        failed: root.banner-failed;
         visible: root.banner-title != "";
         animate y {
             duration: root.banner-moves ? 260ms : 0ms;

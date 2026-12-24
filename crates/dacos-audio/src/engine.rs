@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use dacos_ui_model::Balance;
+
 use crate::decode::Decoder;
 use crate::volume::{self, Volume};
 
@@ -61,6 +63,18 @@ pub trait Output {
     fn write(&mut self, samples: Samples<'_>) -> Result<(), String>;
     /// Sets the DAC's attenuation (see [`crate::volume`]).
     fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String>;
+    /// The same for an output that is two ([`crate::Routed`]), each with a
+    /// level of its own.
+    fn set_attenuations(&mut self, main: u8, _other: u8) -> Result<(), String> {
+        self.set_attenuation(main)
+    }
+    /// How loud the two sides are to each other, from the next time a level
+    /// is set.
+    fn set_balance(&mut self, _balance: Balance) {}
+    /// Whether, of two, the main one has the current track.
+    fn on_main(&self) -> bool {
+        true
+    }
     /// Stops the sound at once, keeping the set-up.
     fn pause(&mut self) -> Result<(), String>;
     fn resume(&mut self) -> Result<(), String>;
@@ -76,6 +90,11 @@ pub trait Output {
     /// Called now and then while nothing is playing, for an output that has
     /// something to keep an eye on. Must not wait for anything.
     fn idle(&mut self) {}
+    /// Whether the samples of the current track reach the DAC as they are
+    /// given: not resampled, mixed or scaled on the way.
+    fn exact(&self) -> bool {
+        false
+    }
     /// Times the output ran dry while playing.
     fn dropouts(&self) -> u32 {
         0

@@ -26,6 +26,7 @@ pub mod telegram;
 mod tests;
 
 pub use card::free_on;
+pub use card::space_on;
 pub use job::{Config, KEEP_FREE, PIECE, PLAYED};
 pub use music::{Music, Setup};
 pub use queue::{Fetcher, Hold, Item, Stage, State};

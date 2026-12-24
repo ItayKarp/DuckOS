@@ -10,6 +10,8 @@
 
 mod arrivals;
 mod bt;
+mod card;
+mod charger;
 mod clock;
 mod cost;
 mod covers;
@@ -20,6 +22,7 @@ mod keys;
 mod kinds;
 mod last;
 mod light;
+mod listening;
 mod memory;
 mod play;
 mod playlog;
@@ -243,6 +246,31 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(why) => {
                     eprintln!("dacos update: {why}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("listen") => {
+            let args = std::env::args().skip(2).collect::<Vec<_>>();
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (music, songs) = match args.as_slice() {
+                ["--music", music] => (*music, Some(usize::MAX)),
+                ["--music", music, "--songs", songs] => (*music, songs.parse().ok()),
+                _ => ("", None),
+            };
+            let Some(songs) = songs else {
+                eprintln!("usage: dacos listen --music <folder> [--songs <n>]");
+                return ExitCode::from(64);
+            };
+            run::behind_the_music();
+            let places = listening::Places::on(music.as_ref());
+            match listening::listen(&places, songs, &|| false, &mut |said| println!("{said}")) {
+                Ok(done) => {
+                    println!("{} heard, {} without sound", done.heard, done.nothing);
+                    ExitCode::SUCCESS
+                }
+                Err(why) => {
+                    eprintln!("dacos listen: {why}");
                     ExitCode::FAILURE
                 }
             }
@@ -535,6 +563,10 @@ fn main() -> ExitCode {
             eprintln!(
                 "  {:<10}make the small album covers for --music <folder> now, timed",
                 "covers"
+            );
+            eprintln!(
+                "  {:<10}listen to the songs in --music <folder> that DACOS does not know the sound of yet, or to --songs <n> of them, timed",
+                "listen"
             );
             eprintln!(
                 "  {:<10}the player's Bluetooth (BlueZ): status; scan [--seconds <n>]; connect <address> [--seconds <n>]. The radio is left as found",

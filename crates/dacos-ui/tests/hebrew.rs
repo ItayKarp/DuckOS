@@ -82,10 +82,10 @@ fn hebrew_titles_are_drawn_with_the_font_dacos_carries() {
     ui.advance(16);
     // Home is Artists, Albums, Songs, Settings: open Songs.
     for _ in 0..2 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     ui.advance(TRANSITION_MS as u32 + 50);
     ui.advance(16);
     assert!(!ui.is_animating());

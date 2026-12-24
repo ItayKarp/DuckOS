@@ -128,18 +128,18 @@ fn like_and_hide_by_touch() {
     ui.set_status("9:07", 82);
     ui.advance(16);
     // Albums, and the one album.
-    ui.button(Button::Next, Press::Short);
+    ui.walk(Button::Next, Press::Short);
     ui.advance(16);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(page_title(&ui), "Glass Season");
 
     // The first song, paused, so that the time does not change the pictures.
     tap(&mut ui, row(0));
     assert_eq!(page_title(&ui), "Now Playing");
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     ui.advance(16);
     check(&ui, "taste_now", &mut failures);
 
@@ -168,7 +168,7 @@ fn like_and_hide_by_touch() {
     assert_eq!(ui.app().player_state().track, Some(2));
 
     // In the album it is greyed.
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert_eq!(page_title(&ui), "Glass Season");
     let Page::List(album) = ui.app().page() else {
@@ -177,7 +177,7 @@ fn like_and_hide_by_touch() {
     assert_eq!(album.rows[0].tone, Tone::Muted);
     // The buttons' focus moved off it, so that it shows.
     for _ in 0..3 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     check(&ui, "taste_hidden_row", &mut failures);
@@ -210,7 +210,7 @@ fn like_and_hide_by_touch() {
 
     // The song liked is in Liked Songs, on Home under Now Playing.
     for _ in 0..2 {
-        ui.button(Button::Play, Press::Long);
+        ui.walk(Button::Play, Press::Long);
         settle(&mut ui);
     }
     let Page::List(home) = ui.app().page() else {
@@ -220,14 +220,14 @@ fn like_and_hide_by_touch() {
     assert_eq!(titles[..3], ["Now Playing", "Liked Songs", "Artists"]);
     let at = home.focus;
     for _ in at..1 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     for _ in 1..at {
-        ui.button(Button::Previous, Press::Short);
+        ui.walk(Button::Previous, Press::Short);
         ui.advance(16);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(page_title(&ui), "Liked Songs");
     let Page::List(liked) = ui.app().page() else {

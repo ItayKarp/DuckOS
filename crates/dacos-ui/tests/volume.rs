@@ -37,7 +37,7 @@ fn lit(ui: &Ui) -> usize {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     ui.advance(16);
 }
 

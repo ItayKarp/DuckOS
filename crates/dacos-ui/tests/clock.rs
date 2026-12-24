@@ -78,10 +78,10 @@ fn the_time_is_shown_set_and_kept_up() {
         // The first press after a touch only shows the focus: there is none
         // here.
         for _ in 0..wanted.abs_diff(focus) {
-            ui.button(way, Press::Short);
+            ui.walk(way, Press::Short);
             ui.advance(16);
         }
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         settle(ui);
     };
     choose(&mut ui, "Settings");
@@ -109,7 +109,7 @@ fn the_time_is_shown_set_and_kept_up() {
     touch(&mut ui, Touch::Up, 100.0, 64.0 + 4.5 * 44.0);
     settle(&mut ui);
     check(&ui, "clock_hours", &mut failures);
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
 
     // A minute goes by on its own, and nothing is drawn until it does.

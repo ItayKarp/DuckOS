@@ -19,11 +19,11 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;
 
-use dacos_audio::{Converter, Samples};
+use dacos_audio::{Converter, Equalizer, Samples};
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, build, catalog, demo};
 use dacos_ui::{HEIGHT, TRANSITION_MS, Touch, Ui, WIDTH};
-use dacos_ui_model::{App, Button, FakePlayer, Press};
+use dacos_ui_model::{App, Button, Curve, FakePlayer, Press};
 
 /// A fixed instant, so every run sees the same listening history.
 const NOW: u32 = 20_805 * DAY + 12 * 3600;
@@ -58,6 +58,9 @@ pub struct Report {
     /// CD sound made ready for Bluetooth: the share of the processor, and
     /// the time before each track in ms.
     pub sound: (f64, f64),
+    /// The equaliser, as shares of the processor: five and ten bands at
+    /// 44.1 kHz, then at 192 kHz.
+    pub equalized: [f64; 4],
     /// Peak resident memory of this process, where the system reports it.
     pub peak_memory_kb: Option<u64>,
 }
@@ -111,6 +114,27 @@ fn sound_for_bluetooth() -> (f64, f64) {
     (ms_since(start) / played_ms, ready_ms)
 }
 
+/// The equaliser with every band in use on two seconds of a song: the share
+/// of the processor it takes while the song plays, by its rate and bands.
+pub(crate) fn sound_equalized(rate: u32, ten: bool) -> f64 {
+    let mut curve = if ten {
+        Curve::FLAT.other()
+    } else {
+        Curve::FLAT
+    };
+    for band in 0..curve.bands().len() {
+        curve.set(band, if band % 2 == 0 { 3 } else { -2 });
+    }
+    let block: Vec<i16> = (0..2 * 4096).map(|n| (n * 7919 % 20_000) as i16).collect();
+    let mut equalizer = std::hint::black_box(Equalizer::new(curve));
+    let start = Instant::now();
+    let blocks = 2 * rate as usize / 4096;
+    for _ in 0..blocks {
+        std::hint::black_box(equalizer.shape(Samples::S16(&block), rate, 2));
+    }
+    ms_since(start) / (blocks as f64 * 4096.0 / f64::from(rate) * 1e3)
+}
+
 /// Runs the self-test. `raw` is where to write the home screen, if anywhere:
 /// 240×320 pixels of RGB565, two bytes each, low byte first, no header.
 pub fn run(raw: Option<&Path>) -> Result<Report, String> {
@@ -150,7 +174,7 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
     }
 
     // Open the first mix: every frame of the slide is composed and drawn.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     let mut transition = Vec::new();
     for _ in 0..(TRANSITION_MS as u32 / FRAME_MS + 2) {
         let start = Instant::now();
@@ -165,7 +189,7 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
     let mut steps = Vec::new();
     for _ in 0..30 {
         let start = Instant::now();
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(FRAME_MS);
         steps.push(ms_since(start));
     }
@@ -194,6 +218,13 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
     let panel_checksum = checksum(ui.frame().iter().copied());
     let kinds = crate::kinds::run(ui)?;
     let sound = sound_for_bluetooth();
+    let equalized = [
+        (44_100, false),
+        (44_100, true),
+        (192_000, false),
+        (192_000, true),
+    ]
+    .map(|(rate, ten)| sound_equalized(rate, ten));
 
     Ok(Report {
         target: format!(
@@ -223,6 +254,7 @@ pub fn run(raw: Option<&Path>) -> Result<Report, String> {
         panel_checksum,
         kinds,
         sound,
+        equalized,
         peak_memory_kb: peak_memory_kb(),
     })
 }
@@ -290,6 +322,11 @@ impl Report {
             out,
             "Sound for Bluetooth, 44.1 to 48 kHz: {:.1}% of the processor, {ready:.1} ms before a track\n",
             share * 100.0
+        );
+        let [five, ten, five_fast, ten_fast] = self.equalized.map(|share| share * 100.0);
+        let _ = writeln!(
+            out,
+            "Equaliser: 44.1 kHz {five:.1}% of the processor with five bands, {ten:.1}% with ten; 192 kHz {five_fast:.1}% and {ten_fast:.1}%\n"
         );
         match self.peak_memory_kb {
             Some(kb) => {

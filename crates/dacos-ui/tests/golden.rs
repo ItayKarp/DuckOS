@@ -86,7 +86,7 @@ fn settle(ui: &mut Ui) {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     ui.advance(16);
 }
 
@@ -112,7 +112,7 @@ fn screens_match_their_golden_images() {
     check(&ui, "02_home_focus_artists", &mut failures);
 
     // Play selects: push Artists. Catch the slide a third of the way through.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     ui.advance(100);
     assert!(ui.is_animating());
     check(&ui, "03_push_midway", &mut failures);
@@ -126,17 +126,17 @@ fn screens_match_their_golden_images() {
     check(&ui, "05_artists_scrolled", &mut failures);
 
     // Into an artist, then an album.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     check(&ui, "06_artist_albums", &mut failures);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     check(&ui, "07_album_tracks", &mut failures);
 
     // Play the third track: Now Playing.
     press(&mut ui, Button::Next);
     press(&mut ui, Button::Next);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     check(&ui, "08_now_playing", &mut failures);
@@ -151,7 +151,7 @@ fn screens_match_their_golden_images() {
 
     // Long-press Play goes back: Now Playing drops away, midway, and the
     // album at rest with the mini player.
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     ui.advance(100);
     check(&ui, "11_pop_midway", &mut failures);
     settle(&mut ui);
@@ -257,9 +257,7 @@ fn screens_match_their_golden_images() {
     ui.advance(16);
     assert_eq!(ui.app().bluetooth().devices.len(), 4);
     check(&ui, "23_bluetooth_page_connected", &mut failures);
-    // With the buttons: the focus shows on the device, then goes up to
-    // the switch.
-    press(&mut ui, Button::Next);
+    // Row by row: from the device up to the switch.
     press(&mut ui, Button::Previous);
     check(&ui, "24_bluetooth_page_focus_on_the_switch", &mut failures);
 
@@ -267,19 +265,19 @@ fn screens_match_their_golden_images() {
     for _ in 0..6 {
         press(&mut ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Known Devices"));
     check(&ui, "25_known_devices", &mut failures);
     // One of them: what is known about it, and what can be done with it.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert!(matches!(ui.app().page(), Page::List(l) if l.title == "Kitchen Speaker"));
     check(&ui, "26_device", &mut failures);
 
     // Back three times is the panel again. Wi-Fi goes on beside it.
     for _ in 0..3 {
-        ui.button(Button::Play, Press::Long);
+        ui.walk(Button::Play, Press::Long);
         settle(&mut ui);
     }
     assert!(matches!(ui.app().page(), Page::Controls(_)));
@@ -324,7 +322,7 @@ fn screens_match_their_golden_images() {
     {
         press(&mut ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     check(&ui, "32_settings", &mut failures);
     // At its end, which build this is.

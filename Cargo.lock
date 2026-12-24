@@ -813,6 +813,7 @@ dependencies = [
  "dacos-events",
  "dacos-fetch",
  "dacos-library",
+ "dacos-listen",
  "dacos-net",
  "dacos-ui",
  "dacos-ui-model",
@@ -873,6 +874,14 @@ dependencies = [
  "jpeg-decoder",
  "lofty",
  "png",
+]
+
+[[package]]
+name = "dacos-listen"
+version = "0.5.0"
+dependencies = [
+ "cc",
+ "dacos-audio",
 ]
 
 [[package]]

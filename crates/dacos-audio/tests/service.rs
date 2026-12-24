@@ -1,11 +1,14 @@
 //! The playback thread, on WAV files made here and an output that records.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dacos_audio::{End, Output, Request, Samples, Service, Status, Volume};
-use dacos_ui_model::{Edit, Order, PlayMode};
+use dacos_audio::{
+    End, Goes, Output, Request, Routed, Samples, Service, Status, Switch, Volume, volume,
+};
+use dacos_ui_model::{Balance, Edit, Order, PlayMode};
 
 fn wav(name: &str, seconds: f64) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("dacos-service-{}", std::process::id()));
@@ -193,6 +196,19 @@ fn pause_next_previous_and_volume() {
     service.send(Request::Volume(-4));
     wait(&service, "quieter", |s| s.volume_step == 16);
 
+    // A limit put lower while it plays brings the level down, and holds for
+    // the keys and for a bar. The ceiling it began with stays the highest.
+    service.send(Request::VolumeLimit(12));
+    wait(&service, "the limit", |s| {
+        (s.volume_step, s.volume_ceiling) == (12, 12)
+    });
+    service.send(Request::Volume(9));
+    service.send(Request::VolumeTo(90));
+    service.send(Request::VolumeLimit(100));
+    let lifted = wait(&service, "the limit to go", |s| s.volume_ceiling == 20);
+    assert_eq!(lifted.volume_step, 12);
+    assert!(lifted.playing, "the music went on");
+
     service.send(Request::Next);
     // Its length is known once it is open, which is after it is shown.
     let second = wait(&service, "the second track", |s| {
@@ -221,6 +237,197 @@ fn pause_next_previous_and_volume() {
     );
     assert!(seen.levels.contains(&100) && seen.levels.contains(&108));
     assert_eq!(seen.finishes, 0);
+}
+
+/// Bluetooth headphones: `start` fails, and is counted, until they are ready.
+struct Headphones {
+    sound: Slow,
+    ready: Arc<AtomicBool>,
+    tries: Arc<AtomicU32>,
+}
+
+impl Output for Headphones {
+    fn start(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
+        self.tries.fetch_add(1, Ordering::SeqCst);
+        if !self.ready.load(Ordering::SeqCst) {
+            return Err("not ready".into());
+        }
+        self.sound.start(rate, channels, wide)
+    }
+
+    fn write(&mut self, samples: Samples<'_>) -> Result<(), String> {
+        self.sound.write(samples)
+    }
+
+    fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String> {
+        self.sound.set_attenuation(attenuation)
+    }
+
+    fn pause(&mut self) -> Result<(), String> {
+        self.sound.pause()
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        self.sound.resume()
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        self.sound.finish()
+    }
+}
+
+#[test]
+fn each_output_keeps_its_own_volume() {
+    let sockets = Arc::new(Mutex::new(Seen::default()));
+    let headphones = Arc::new(Mutex::new(Seen::default()));
+    let (ready, tries) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU32::new(0)),
+    );
+    let switch = Arc::new(Switch::default());
+    let (main, other) = (sockets.clone(), Arc::clone(&headphones));
+    let (is_ready, tried, way) = (ready.clone(), tries.clone(), switch.clone());
+    let block = Duration::from_millis(60);
+    let service = Service::spawn_routed(
+        move || {
+            Ok(Box::new(Routed::new(
+                Box::new(Slow(main.clone(), block)),
+                Box::new(Headphones {
+                    sound: Slow(other.clone(), block),
+                    ready: is_ready.clone(),
+                    tries: tried.clone(),
+                }),
+                way.clone(),
+            )) as Box<dyn Output>)
+        },
+        Volume::new(50, 100),
+        Volume::new(20, 100),
+        switch.clone(),
+    );
+    let step = |what: &str, step: u8| wait(&service, what, |s| s.volume_step == step);
+
+    // With nothing playing, the one that would be heard.
+    assert_eq!(service.status().volume_step, 50);
+    switch.set(Goes::Other);
+    step("the headphones'", 20);
+    service.send(Request::Volume(4));
+    assert_eq!(step("louder", 24).levels, (50, Some(24)));
+    switch.set(Goes::Main);
+    step("the sockets'", 50);
+
+    // Connected during a song: the sockets go on at their own level, and
+    // have the keys, until the headphones take the sound.
+    service.send(Request::Play {
+        queue: vec![wav("two.wav", 600.0)],
+        start: 0,
+        up: 0,
+    });
+    wait(&service, "it to start", |s| s.position_ms > 0);
+    switch.set(Goes::Other);
+    let start = Instant::now();
+    while tries.load(Ordering::SeqCst) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "they are tried");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(service.status().volume_step, 50);
+    service.send(Request::Volume(1));
+    step("the sockets' louder", 51);
+    ready.store(true, Ordering::SeqCst);
+    assert_eq!(step("the headphones to take it", 24).levels, (51, Some(24)));
+    service.send(Request::VolumeTo(30));
+    step("a bar", 30);
+
+    // Gone: the song is paused, and what is shown is what it would go on at.
+    switch.set(Goes::Main);
+    let gone = step("the sockets' again", 51);
+    assert_eq!(gone.levels, (51, Some(30)));
+    // A limit is for both.
+    service.send(Request::VolumeLimit(25));
+    assert_eq!(step("the limit", 25).levels, (25, Some(25)));
+
+    drop(service);
+    let given = |seen: &Mutex<Seen>| {
+        let mut levels = seen.lock().unwrap().levels.clone();
+        levels.dedup();
+        levels
+    };
+    let steps = |steps: &[u8]| {
+        steps
+            .iter()
+            .map(|&s| volume::attenuation(s))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(given(&sockets), steps(&[50, 51, 25]));
+    assert_eq!(given(&headphones), steps(&[24, 30, 25]));
+}
+
+/// Notes the balance it has each time a level is set.
+struct Sides(Arc<Mutex<Vec<(i8, u8)>>>, Balance);
+
+impl Output for Sides {
+    fn start(&mut self, _rate: u32, _channels: u16, _wide: bool) -> Result<(), String> {
+        Ok(())
+    }
+    fn write(&mut self, _samples: Samples<'_>) -> Result<(), String> {
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(())
+    }
+    fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push((self.1.at(), attenuation));
+        Ok(())
+    }
+    fn set_balance(&mut self, balance: Balance) {
+        self.1 = balance;
+    }
+    fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn resume(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn both_outputs_have_the_balance_from_the_first_sound_on() {
+    let (sockets, bluetooth) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+    let (main, other) = (sockets.clone(), bluetooth.clone());
+    let switch = Arc::new(Switch::default());
+    let way = switch.clone();
+    let service = Service::spawn_routed(
+        move || {
+            Ok(Box::new(Routed::new(
+                Box::new(Sides(main.clone(), Balance::default())),
+                Box::new(Sides(other.clone(), Balance::default())),
+                way.clone(),
+            )) as Box<dyn Output>)
+        },
+        Volume::new(100, 100),
+        Volume::new(100, 100),
+        switch,
+    );
+    service.send(Request::Balance(Balance::new(-4)));
+    service.send(Request::Play {
+        queue: vec![wav("balance.wav", 600.0)],
+        start: 0,
+        up: 0,
+    });
+    wait(&service, "it to start", |s| s.position_ms > 0);
+    // Another while it plays: it plays on, and the volume is as it was.
+    service.send(Request::Balance(Balance::new(2)));
+    let has = |seen: &Mutex<Vec<(i8, u8)>>| seen.lock().unwrap().last() == Some(&(2, 0));
+    let start = Instant::now();
+    while !has(&sockets) || !has(&bluetooth) {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(service.status().playing);
+    for seen in [sockets, bluetooth] {
+        assert_eq!(*seen.lock().unwrap(), [(-4, 0), (2, 0)]);
+    }
 }
 
 #[test]
@@ -1468,4 +1675,88 @@ fn a_song_added_after_the_end_waits_to_be_played() {
         (played[1].played_ms, played[1].end.clone()),
         (200, End::Finished)
     );
+}
+
+#[test]
+fn it_fades_out_and_pauses_and_comes_back_as_it_was() {
+    let queue = vec![wav("fade1.wav", 1.0), wav("fade2.wav", 60.0)];
+    let (service, seen) = service(1, Volume::new(10, 20));
+    service.send(Request::FadeOut(Some(500)));
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
+    wait(&service, "it to start", |s| s.playing && s.position_ms > 0);
+    // Over the end of the first song into the second.
+    service.send(Request::FadeOut(Some(3_000)));
+    let quiet = wait(&service, "the pause", |s| s.loaded && !s.playing);
+    assert_eq!(quiet.index, 1);
+    // From some place in the first second it takes three.
+    assert!(
+        (2_000..3_600).contains(&quiet.position_ms),
+        "paused at {} ms",
+        quiet.position_ms
+    );
+    assert_eq!(seen.lock().unwrap().pauses, 1);
+    // It is there to be played again, and not to be paused again.
+    service.send(Request::Toggle);
+    wait(&service, "it to go on", |s| {
+        s.playing && s.position_ms > quiet.position_ms + 5_000
+    });
+
+    // Paused by hand on the way down, that is over.
+    service.send(Request::FadeOut(Some(3_000)));
+    service.send(Request::Toggle);
+    let paused = wait(&service, "the pause", |s| !s.playing);
+    service.send(Request::Toggle);
+    wait(&service, "it to go on", |s| {
+        s.playing && s.position_ms > paused.position_ms + 6_000
+    });
+    // And so it is when it is taken back.
+    service.send(Request::FadeOut(Some(3_000)));
+    service.send(Request::FadeOut(None));
+    let on = service.status().position_ms;
+    wait(&service, "it to go on", |s| {
+        s.playing && s.position_ms > on + 6_000
+    });
+}
+
+#[test]
+fn it_stops_once_at_the_end_of_a_song_with_the_next_one_waiting() {
+    let queue = vec![
+        wav("stop1.wav", 0.5),
+        wav("stop2.wav", 0.5),
+        wav("stop3.wav", 0.5),
+    ];
+    let (service, seen) = service(1, Volume::new(10, 20));
+    service.send(Request::Crossfade(2));
+    service.send(Request::StopAfter(true));
+    // Nothing was on: that has been carried out already.
+    wait(&service, "the first stop", |s| s.stops == 1);
+    service.send(Request::Play {
+        queue,
+        start: 0,
+        up: 0,
+    });
+    service.send(Request::StopAfter(true));
+    let stopped = wait(&service, "the stop", |s| s.stops == 2);
+    assert!(stopped.loaded && !stopped.playing);
+    assert_eq!((stopped.index, stopped.position_ms), (1, 0));
+    // All of the song was heard, and nothing of the next one.
+    assert_eq!(seen.lock().unwrap().samples, 4_000);
+    assert_eq!(seen.lock().unwrap().finishes, 1);
+    let played = service.take_played();
+    assert_eq!(played.len(), 1);
+    assert_eq!((played[0].played_ms, &played[0].end), (500, &End::Finished));
+    // The next day the other two play through.
+    service.send(Request::Toggle);
+    let end = wait(&service, "the end", |s| !s.loaded);
+    assert_eq!((end.index, end.stops), (2, 2));
+
+    // After the last song there is none to wait. It rests as it always does.
+    service.send(Request::Toggle);
+    service.send(Request::StopAfter(true));
+    let end = wait(&service, "the last end", |s| s.stops == 3);
+    assert_eq!((end.index, end.loaded), (2, false));
 }

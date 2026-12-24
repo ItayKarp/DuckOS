@@ -25,6 +25,16 @@ pub fn gain(attenuation: u8) -> f32 {
     }
 }
 
+/// The attenuation of the left and the right side, of which one is so many
+/// decibels quieter or off (`Balance::quieter`).
+pub fn sides(attenuation: u8, quieter: [Option<u8>; 2]) -> [u8; 2] {
+    quieter.map(|by| {
+        by.map_or(SILENT, |by| {
+            attenuation.saturating_add(by.saturating_mul(2))
+        })
+    })
+}
+
 /// The multiplier for a step of the scale on a Bluetooth device whose own
 /// volume is left alone: half a decibel a step all the way down, so 50 dB
 /// in all, which is about what a phone does. The scale of the DAC goes
@@ -91,6 +101,8 @@ pub fn decibels(step: u8) -> Option<f32> {
 pub struct Volume {
     step: u8,
     ceiling: u8,
+    /// As high as the ceiling can be put.
+    highest: u8,
 }
 
 impl Volume {
@@ -99,6 +111,7 @@ impl Volume {
         Volume {
             step: step.min(ceiling),
             ceiling,
+            highest: ceiling,
         }
     }
 
@@ -129,6 +142,14 @@ impl Volume {
         self.step != before
     }
 
+    /// Puts the ceiling here, though never higher than it was at first. A
+    /// level above it comes down to it; one below it stays, also when the
+    /// ceiling goes up again. Returns whether the level changed.
+    pub fn limit(&mut self, ceiling: u8) -> bool {
+        self.ceiling = ceiling.min(self.highest);
+        self.set(self.step)
+    }
+
     /// One step quieter. Returns whether it changed.
     pub fn down(&mut self) -> bool {
         let before = self.step;
@@ -149,6 +170,17 @@ mod tests {
         // Between two steps: the quieter one.
         assert_eq!(step(attenuation(50) + 1), 49);
         assert_eq!(step(254), 0);
+    }
+
+    #[test]
+    fn a_side_is_turned_down_and_never_up() {
+        let same = [Some(0), Some(0)];
+        assert_eq!(sides(100, same), [100, 100]);
+        assert_eq!(sides(100, [Some(3), Some(0)]), [106, 100], "half decibels");
+        assert_eq!(sides(0, [Some(0), None]), [0, SILENT]);
+        assert_eq!(sides(SILENT, same), [SILENT; 2], "silence stays silence");
+        // Past the quiet end it is off, and does not come round to loud.
+        assert_eq!(sides(230, [Some(20), Some(0)]), [SILENT, 230]);
     }
 
     #[test]
@@ -225,5 +257,18 @@ mod tests {
         assert!(!quiet.down(), "nothing below silence");
 
         assert_eq!(Volume::new(10, 200).ceiling(), MAX_STEP);
+    }
+
+    #[test]
+    fn the_ceiling_can_be_put_lower_and_back() {
+        let mut v = Volume::new(50, 80);
+        assert!(v.limit(30));
+        assert_eq!((v.step(), v.ceiling()), (30, 30));
+        assert!(!v.up() && !v.set(90));
+        // Nothing gets louder by itself.
+        assert!(!v.limit(70));
+        assert_eq!((v.step(), v.ceiling()), (30, 70));
+        v.limit(MAX_STEP);
+        assert_eq!(v.ceiling(), 80, "never over the first");
     }
 }

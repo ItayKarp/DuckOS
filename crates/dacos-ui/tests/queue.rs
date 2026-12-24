@@ -101,7 +101,7 @@ fn tap(ui: &mut Ui, (x, y): (f32, f32)) {
 }
 
 fn press(ui: &mut Ui, button: Button, press: Press) {
-    ui.button(button, press);
+    ui.walk(button, press);
     settle(ui);
 }
 
@@ -177,8 +177,7 @@ fn the_queue_by_touch_and_by_key() {
     // Near the end there is less under it: the list stops at its last song.
     check(&ui, "queue_near_its_end", &mut failures);
 
-    // With the buttons: up to the song before, and play.
-    press(&mut ui, Button::Previous, Press::Short);
+    // Row by row: up to the song before, and play.
     press(&mut ui, Button::Previous, Press::Short);
     check(&ui, "queue_focus", &mut failures);
     press(&mut ui, Button::Play, Press::Short);

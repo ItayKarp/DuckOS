@@ -277,11 +277,11 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
         if list.rows[list.focus].title == "Songs" {
             break;
         }
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     pictures(&mut ui, 1_000);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     pictures(&mut ui, 1_000);
     assert!(ui.app().player_state().playing);
     let lit = ui.frame().to_vec();
@@ -297,9 +297,9 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
     ui.touch(Touch::Up, 120.0, 160.0);
     ui.button(Button::VolumeUp, Press::Short);
     battery.set((40, false));
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     assert_eq!(pictures(&mut ui, 2_000), 0);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     assert_eq!(pictures(&mut ui, 30_000), 0);
     assert!(!ui.app().screen_on() && ui.frame() == picture);
     battery.set((82, false));
@@ -322,7 +322,7 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
     // is drawn without, and the song before does not stay.
     let track = ui.app().player_state().track.unwrap();
     assert_eq!(ui.dark_song(), Some((track, false)));
-    ui.button(Button::Next, Press::Short);
+    ui.walk(Button::Next, Press::Short);
     let track = ui.app().player_state().track.unwrap();
     assert_eq!(pictures(&mut ui, 380), 0);
     assert_eq!(pictures(&mut ui, 60), 1);
@@ -339,7 +339,7 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
     assert_eq!(ui.dark_song(), Some((track, false)));
     seen.push(titled(&ui));
     check(&ui, &format!("song_stays_{track}_covered"));
-    ui.button(Button::Next, Press::Short);
+    ui.walk(Button::Next, Press::Short);
     assert_eq!(pictures(&mut ui, 20_000), 1);
     seen.push(titled(&ui));
     check(
@@ -358,7 +358,7 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
     ui.button(Button::Power, Press::Short);
     assert!(ui.advance(20) && ui.frame() == picture);
     // Paused, it is dark altogether; also if Power comes after the pause.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     assert_eq!(pictures(&mut ui, 30_000), 1);
     assert!(!ui.shows_song() && ui.frame().iter().all(|&p| p == 0));
     ui.button(Button::Power, Press::Short);
@@ -371,7 +371,7 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
 
     // Where it is switched on.
     while ui.app().depth() > 1 {
-        ui.button(Button::Play, Press::Long);
+        ui.walk(Button::Play, Press::Long);
         pictures(&mut ui, 500);
     }
     for title in ["Settings", "Display"] {
@@ -386,9 +386,9 @@ fn the_song_is_drawn_once_on_a_dark_screen() {
             } else {
                 Button::Next
             };
-            ui.button(way, Press::Short);
+            ui.walk(way, Press::Short);
         }
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         pictures(&mut ui, 1_000);
     }
     check(&ui, "song_stays_setting");

@@ -14,6 +14,7 @@
 //! built <unix seconds>
 //! cold <0|1>
 //! clustered_on <day>
+//! sounds <songs whose sound was known then>
 //! inputs <library next_id> <library tracks> <events>
 //! cluster <slot> <track id> <track id> ...
 //! left_out <track id> <track id> ...
@@ -28,6 +29,7 @@
 use std::path::Path;
 
 use dacos_rec::{Pool, TrackId};
+use dacos_ui_model::Adventurousness;
 
 const HEADER: &str = "#dacos-today v1";
 
@@ -89,6 +91,8 @@ pub struct Inputs {
     pub library_tracks: u32,
     /// Dated events only; see [`crate::job::inputs_of`].
     pub events: u64,
+    /// How new they were asked to be.
+    pub adventurousness: Adventurousness,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -101,6 +105,8 @@ pub struct Today {
     pub cold: bool,
     /// The day of the last full clustering.
     pub clustered_on: u32,
+    /// Songs whose sound was known then.
+    pub sounds: u32,
     pub inputs: Inputs,
     /// Ordered by slot.
     pub clusters: Vec<Cluster>,
@@ -171,12 +177,19 @@ impl Today {
         let _ = writeln!(out, "built\t{}", self.built_at);
         let _ = writeln!(out, "cold\t{}", u8::from(self.cold));
         let _ = writeln!(out, "clustered_on\t{}", self.clustered_on);
+        if self.sounds > 0 {
+            let _ = writeln!(out, "sounds\t{}", self.sounds);
+        }
         let i = &self.inputs;
         let _ = writeln!(
             out,
             "inputs\t{}\t{}\t{}",
             i.library_next_id, i.library_tracks, i.events
         );
+        // Only if it was chosen: a file without it is as it always was.
+        if i.adventurousness != Adventurousness::default() {
+            let _ = writeln!(out, "adventurousness\t{}", i.adventurousness.word());
+        }
         for c in &self.clusters {
             let _ = writeln!(out, "cluster\t{}\t{}", c.slot, ids(&c.anchors));
         }
@@ -238,12 +251,19 @@ impl Today {
                 "built" => today.built_at = num(1)? as u32,
                 "cold" => today.cold = num(1)? != 0,
                 "clustered_on" => today.clustered_on = num(1)? as u32,
+                "sounds" => today.sounds = num(1)? as u32,
                 "inputs" => {
                     today.inputs = Inputs {
                         library_next_id: num(1)? as u32,
                         library_tracks: num(2)? as u32,
                         events: num(3)?,
+                        ..today.inputs
                     }
+                }
+                "adventurousness" => {
+                    let word = f.get(1).copied().unwrap_or("");
+                    today.inputs.adventurousness =
+                        Adventurousness::from_word(word).unwrap_or_default();
                 }
                 "cluster" => today.clusters.push(Cluster {
                     slot: num(1)? as u8,
@@ -330,10 +350,12 @@ mod tests {
             built_at: 1_797_600_000,
             cold: false,
             clustered_on: 20_800,
+            sounds: 940,
             inputs: Inputs {
                 library_next_id: 1_300,
                 library_tracks: 1_250,
                 events: 2_711,
+                adventurousness: Adventurousness::Familiar,
             },
             clusters: vec![
                 Cluster {

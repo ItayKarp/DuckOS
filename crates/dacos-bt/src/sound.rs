@@ -46,6 +46,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dacos_audio::{Converter, Output, Samples, volume};
+use dacos_ui_model::Balance;
 
 use crate::bus::Bus;
 use crate::records::{self, Level};
@@ -667,6 +668,7 @@ pub struct BluealsaOutput {
     track: (u32, u16),
     /// The level asked for, as the DAC would be given it.
     attenuation: u8,
+    balance: Balance,
     paused: bool,
     samples: Vec<i16>,
     bytes: Vec<u8>,
@@ -681,6 +683,7 @@ impl BluealsaOutput {
             track: (0, 0),
             // Silent until a level has been set, as with the DAC.
             attenuation: volume::SILENT,
+            balance: Balance::default(),
             paused: false,
             samples: Vec::new(),
             bytes: Vec::new(),
@@ -798,6 +801,9 @@ impl BluealsaOutput {
         };
         if let Some(converter) = self.converter.as_mut() {
             converter.set_gain(gain);
+            // Headphones have one volume for both sides: this is always in
+            // the sound.
+            converter.set_sides(volume::sides(0, self.balance.quieter()).map(volume::gain));
         }
     }
 
@@ -959,6 +965,10 @@ impl Output for BluealsaOutput {
         self.attenuation = attenuation;
         self.level();
         Ok(())
+    }
+
+    fn set_balance(&mut self, balance: Balance) {
+        self.balance = balance;
     }
 
     /// A pause is silence being sent in place of the music: BlueALSA plays

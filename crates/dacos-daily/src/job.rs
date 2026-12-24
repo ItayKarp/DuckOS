@@ -5,11 +5,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use dacos_events::Event;
-use dacos_library::{Copies, LibIndex, LibTrack};
+use dacos_library::{Copies, LibIndex, LibTrack, Sounds};
 use dacos_rec::{
     AlbumId, BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, DailyParams, Library, Reason,
-    ScoreParams, Scores, Slot, TrackId, build_daily,
+    ScoreParams, Scores, Slot, Sound, TrackId, build_daily,
 };
+
+use dacos_ui_model::Adventurousness;
 
 use crate::date::DAY;
 use crate::names;
@@ -27,6 +29,10 @@ pub struct Params {
     /// How many of a slot's earlier mixes count as "recent" for the limit on
     /// repeats, and are kept in the saved file.
     pub recent_mixes: usize,
+    /// How the songs sound, as far as DACOS has listened to them.
+    pub sounds: Sounds,
+    /// Moves the split of `daily.mix`.
+    pub adventurousness: Adventurousness,
 }
 
 impl Default for Params {
@@ -36,6 +42,8 @@ impl Default for Params {
             coplay: CoPlayParams::default(),
             daily: DailyParams::default(),
             recent_mixes: 3,
+            sounds: Sounds::default(),
+            adventurousness: Adventurousness::default(),
         }
     }
 }
@@ -63,11 +71,12 @@ pub fn day_start(day: u32, utc_offset_s: i32) -> u32 {
 /// the day turns (PRD FR-MIX-2); the next day's are built from all of them.
 /// The owner's player logs every play undated, its clock never having been
 /// set, and its mixes changed on a second start the same day (2026-12-19).
-pub fn inputs_of(index: &LibIndex, events: &[Event]) -> Inputs {
+pub fn inputs_of(index: &LibIndex, events: &[Event], params: &Params) -> Inputs {
     Inputs {
         library_next_id: index.next_id(),
         library_tracks: index.tracks.iter().filter(|t| !t.missing).count() as u32,
         events: events.iter().filter(|e| !e.clock_untrusted).count() as u64,
+        adventurousness: params.adventurousness,
     }
 }
 
@@ -99,12 +108,22 @@ pub fn build(
     // Tags where there are tags, and what is played together everywhere:
     // a library built from a streaming history has only the second.
     let coplay = CoPlay::compute(&lib, &scores, settled(), &params.coplay);
-    let sim = BlendedSimilarity::new(&lib, &coplay);
+    let sound = Sound::compute(&lib, params.sounds.numbers, |id| params.sounds.of(id));
+    let sim = BlendedSimilarity::new(&lib, &coplay).with_sound(&sound);
 
     // A saved result from a later day (the clock went back, or a preview of
     // another date) is not history.
     let prev = prev.filter(|p| p.day <= day);
-    let prev_state = prev.and_then(|p| cluster_state(p, &lib, &copies));
+    let mut prev_state = prev.and_then(|p| cluster_state(p, &lib, &copies));
+    // Much more is known of how the music sounds than when it was grouped:
+    // it is grouped again, and not only at the end of the week.
+    let grouped_by = prev.map_or(0, |p| p.sounds);
+    let heard = sound.known() as u32;
+    if heard > grouped_by + grouped_by / 4
+        && let Some(state) = &mut prev_state
+    {
+        state.clustered_on = 0;
+    }
     let mut past = prev.map_or(Vec::new(), |p| earlier_mixes(p, day, params.recent_mixes));
     for mix in &mut past {
         for track in &mut mix.tracks {
@@ -113,6 +132,11 @@ pub fn build(
     }
     let recent = per_slot(&past);
 
+    let mut asked = params.daily.clone();
+    if params.adventurousness != Adventurousness::default() {
+        let amount = params.adventurousness.amount();
+        asked.mix = asked.mix.with_adventurousness(amount);
+    }
     let daily = build_daily(
         &lib,
         &scores,
@@ -120,7 +144,7 @@ pub fn build(
         prev_state.as_ref(),
         &recent,
         day,
-        &params.daily,
+        &asked,
     );
 
     // A slot keeps its title between full clusterings, so a mix does not
@@ -213,7 +237,8 @@ pub fn build(
         built_at: now,
         cold: daily.state.cold,
         clustered_on: daily.state.clustered_on,
-        inputs: inputs_of(index, events),
+        sounds: if daily.reclustered { heard } else { grouped_by },
+        inputs: inputs_of(index, events, params),
         clusters,
         left_out,
         mixes,
@@ -322,7 +347,7 @@ pub struct Refreshed {
 }
 
 /// Today's mixes: the saved ones if they are for today and were built from
-/// the same library and event log, otherwise new ones (saved in their place).
+/// the same library, event log and setting, otherwise new ones (saved in their place).
 ///
 /// A saved file that cannot be read never blocks the job: the mixes are built
 /// as if there were none, and the problem is reported in
@@ -350,7 +375,7 @@ pub fn refresh(
     if let Some(prev) = &prev
         && !options.force
         && prev.day == day
-        && prev.inputs == inputs_of(index, events)
+        && prev.inputs == inputs_of(index, events, params)
     {
         return Ok(Refreshed {
             today: prev.clone(),

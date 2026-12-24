@@ -81,7 +81,10 @@ enum Within<'a> {
 
 fn within(page: &Page) -> Option<Within<'_>> {
     if let Page::Keyboard(keyboard) = page {
-        let signs_in = !matches!(keyboard.wanted, Wanted::Network | Wanted::Search);
+        let signs_in = !matches!(
+            keyboard.wanted,
+            Wanted::Network | Wanted::Search | Wanted::Preset
+        );
         return signs_in.then_some(Within::SignIn(&keyboard.id));
     }
     match page.list()?.live.as_ref()? {

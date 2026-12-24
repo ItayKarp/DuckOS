@@ -112,10 +112,10 @@ fn check(ui: &Ui, name: &str) {
 /// The songs are this long.
 const LENGTH_MS: u32 = 222_000;
 /// The middle of the progress bar, across the screen.
-const BAR: f32 = 240.0;
+const BAR: f32 = 236.0;
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     settle(ui);
 }
 
@@ -364,7 +364,7 @@ fn a_place_in_the_song_is_chosen_by_finger_and_by_key() {
 
     // Another song comes all the same, by a key: the finger had the old one.
     drag(&mut ui, (90.0, BAR), (120.0, BAR));
-    ui.button(Button::Next, Press::Short);
+    ui.walk(Button::Next, Press::Short);
     ui.advance(16);
     ui.touch(Touch::Move, 150.0, BAR);
     ui.advance(16);
@@ -389,12 +389,12 @@ fn a_place_in_the_song_is_chosen_by_finger_and_by_key() {
     // A skip key held shows the same, ten seconds at a time.
     play_at(&mut ui, 75_000);
     let before = at(&ui);
-    ui.button(Button::Next, Press::Long);
-    ui.button(Button::Next, Press::Repeat);
+    ui.walk(Button::Next, Press::Long);
+    ui.walk(Button::Next, Press::Repeat);
     frames(&mut ui, 20);
     assert_eq!(ui.app().choosing(), Some(before + 20_000));
     check(&ui, "seek_by_key");
-    ui.button(Button::Next, Press::Release);
+    ui.walk(Button::Next, Press::Release);
     settle(&mut ui);
     assert!((before + 20_000..before + 22_000).contains(&at(&ui)));
 }

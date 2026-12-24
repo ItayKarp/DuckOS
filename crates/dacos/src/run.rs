@@ -27,9 +27,17 @@ use dacos_events::Event;
 use dacos_library::{LibIndex, ScanOptions, scan};
 use dacos_ui_model::battery::{Charge, Gauge};
 use dacos_ui_model::catalog::TrackId;
-use dacos_ui_model::{Edit, Order, PlayMode, PlayedFrom, Player, PlayerState, Said, Taste};
+use dacos_ui_model::charging::Habit;
+use dacos_ui_model::clock::Hours;
+use dacos_ui_model::{
+    Accent, Adventurousness, Balance, ChargeLimit, Curve, DacFilter, DarkButtons, DoublePress,
+    Edit, Equalizer, Order, PlayMode, PlayedFrom, Player, PlayerState, Said, Space, Taste,
+    TextSize,
+};
 
 use crate::arrivals::{self, Library, NewSongs, Paths};
+#[cfg(target_os = "linux")]
+use crate::charger::Chip;
 use crate::last::{Keeper, Last};
 use crate::playlog::{self, About, PlayLog};
 
@@ -75,6 +83,8 @@ pub struct RealPlayer {
     /// Which of them it was last seen to play.
     round_seen: u64,
     log: Option<PlayLog>,
+    /// How long until what could not be written to it is tried again.
+    log_again_ms: Option<u32>,
     /// Seconds local time is ahead of UTC: it follows the clock.
     ahead: Arc<AtomicI32>,
     /// The order of playing the audio thread last told of, or will: places
@@ -92,6 +102,8 @@ pub struct RealPlayer {
     /// The tracks sent, for `keeper`.
     tracks: Arc<[TrackId]>,
     keeper: Option<Keeper>,
+    /// The volume of the sockets, and of Bluetooth.
+    levels: (u8, Option<u8>),
     /// What `keeper` was last given, and how long until it is given more.
     kept: Last,
     keep_in_ms: Option<u32>,
@@ -102,6 +114,8 @@ pub struct RealPlayer {
     sought: Option<Sought>,
     /// How many times a track of the queue was gone to.
     jumps_sent: u64,
+    /// It is to stop at the end of a song, and had stopped so often before.
+    stops_seen: Option<u32>,
     /// Counts the queues and the orders of playing them.
     queue_version: u64,
 }
@@ -129,16 +143,20 @@ fn told_of(state: &PlayerState) -> Playing {
 const LOUDEST_START: u8 = 40;
 /// Another song, a pause or another mode is kept this soon.
 const KEEP_CHANGE_MS: u32 = 1_000;
+/// After the listening log could not be written.
+const LOG_AGAIN_MS: u32 = 5_000;
 /// The place in the song and the volume are kept this often while they
 /// change.
 const KEEP_PLACE_MS: u32 = 15_000;
 
-/// The volume to begin at, if the listener did not say one.
+/// The volume an output begins at, if the command did not say one: the one
+/// chosen in Settings, or how it was.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn first_volume(last: Option<&Last>) -> u8 {
-    last.map_or(crate::play::DEFAULT_VOLUME, |last| {
-        last.volume.min(LOUDEST_START)
-    })
+fn first_volume(chosen: Option<u8>, was: Option<u8>) -> u8 {
+    chosen
+        .or(was)
+        .unwrap_or(crate::play::DEFAULT_VOLUME)
+        .min(LOUDEST_START)
 }
 
 /// One queue as it was sent to the audio thread.
@@ -175,6 +193,7 @@ impl RealPlayer {
             paths: Arc::new(Mutex::new(paths)),
             queue: Vec::new(),
             sent: Vec::new(),
+            levels: status.levels,
             state: PlayerState {
                 volume: status.volume_step,
                 ..PlayerState::default()
@@ -184,6 +203,7 @@ impl RealPlayer {
             rounds: VecDeque::new(),
             round_seen: 0,
             log: None,
+            log_again_ms: None,
             ahead: Arc::default(),
             order: Arc::default(),
             next: 0,
@@ -199,6 +219,7 @@ impl RealPlayer {
             seeks_sent: 0,
             sought: None,
             jumps_sent: 0,
+            stops_seen: None,
             queue_version: 0,
         }
     }
@@ -286,6 +307,7 @@ impl RealPlayer {
         self.state.queue_index = order.at();
         self.state.queue_len = self.order.len();
         self.state.up_next = self.next;
+        self.state.from_up_next = self.extra;
     }
 
     /// The order is not known before the audio thread has shuffled it; `up`
@@ -296,6 +318,7 @@ impl RealPlayer {
         self.state.queue_index = 0;
         self.state.queue_len = self.sent.len();
         self.state.up_next = up;
+        self.state.from_up_next = false;
     }
 
     /// The places of those put in by hand, of the ones sent.
@@ -337,7 +360,8 @@ impl RealPlayer {
         let state = &self.state;
         let ended = !state.playing && state.position_ms >= state.duration_ms;
         Last {
-            volume: state.volume,
+            volume: self.levels.0,
+            bluetooth: self.levels.1,
             mode: state.mode,
             from: self.from,
             tracks: self.tracks.clone(),
@@ -407,15 +431,43 @@ impl RealPlayer {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs().min(u64::from(u32::MAX)) as u32);
         let event = playlog::feedback_for(track, said, time, self.ahead.load(Ordering::Relaxed));
-        match log.write(&event).and_then(|()| log.sync()) {
-            Ok(()) => println!("  logged: {}", playlog::describe(&event)),
+        let written = log.write(&event).and_then(|()| log.sync());
+        if written.is_ok() {
+            println!("  logged: {}", playlog::describe(&event));
+        }
+        self.log_went(written);
+    }
+
+    /// Says when the log could not be written, and when it could again: once
+    /// each, and not at every try.
+    fn log_went(&mut self, written: Result<(), String>) {
+        match written {
+            Ok(()) => {
+                if self.log_again_ms.take().is_some() {
+                    println!("  the listening log can be written again; it has what waited");
+                }
+            }
             Err(why) => {
-                println!(
-                    "  the listening log cannot be written ({why}): plays are no longer logged"
-                );
-                self.log = None;
+                // Music goes on without the log, but not silently.
+                if self.log_again_ms.is_none() {
+                    println!("  the listening log cannot be written ({why}): plays wait");
+                }
+                self.log_again_ms = Some(LOG_AGAIN_MS);
             }
         }
+    }
+
+    /// Tries the log again, when it is time to.
+    fn log_again(&mut self, elapsed_ms: u32) {
+        let (Some(left), Some(log)) = (self.log_again_ms, self.log.as_mut()) else {
+            return;
+        };
+        if left > elapsed_ms {
+            self.log_again_ms = Some(left - elapsed_ms);
+            return;
+        }
+        let written = log.sync();
+        self.log_went(written);
     }
 
     /// Writes the plays that have ended since the last call to the log.
@@ -434,7 +486,7 @@ impl RealPlayer {
         let Some(log) = self.log.as_mut() else {
             return;
         };
-        let mut failed = None;
+        let mut written = Ok(());
         for played in &played {
             let Some(round) = self.rounds.iter_mut().find(|r| r.play == played.play) else {
                 continue;
@@ -468,26 +520,20 @@ impl RealPlayer {
             );
             match log.write(&event) {
                 Ok(()) => println!("  logged: {}", playlog::describe(&event)),
-                Err(why) => {
-                    failed = Some(why);
-                    break;
-                }
+                // It waits there. The next is still to be told.
+                Err(why) => written = Err(why),
             }
         }
-        if failed.is_none() {
-            failed = log.sync().err();
-        }
-        if let Some(why) = failed {
-            // Music goes on without the log, but not silently.
-            println!("  the listening log cannot be written ({why}): plays are no longer logged");
-            self.log = None;
-        }
+        let written = written.and_then(|()| log.sync());
+        self.log_went(written);
     }
 
     fn refresh(&mut self) {
         let status = self.service.status();
         self.state.volume = status.volume_step;
+        self.levels = status.levels;
         self.round_seen = status.plays;
+        self.state.stops_after_song = self.stops_seen == Some(status.stops);
         if let Some(wanted) = self.awaiting {
             if status.plays < wanted {
                 // Still describes what was playing before. Keep the guess.
@@ -516,7 +562,13 @@ impl RealPlayer {
         self.state.queue_index = status.at;
         self.state.queue_len = self.order.len();
         self.state.up_next = self.next;
+        self.state.from_up_next = self.extra;
         self.state.playing = status.playing;
+        // Between two songs it stays as it was until the next is open, so
+        // that it does not go out and come back at every skip.
+        if let Some(exact) = status.exact {
+            self.state.bit_perfect = exact;
+        }
         self.state.duration_ms = if status.length_ms > 0 {
             status.length_ms
         } else {
@@ -585,7 +637,7 @@ impl Player for RealPlayer {
 
     fn edit_queue(&mut self, mut edit: Edit) {
         // Only what has a file can be sent.
-        if let Edit::Add { tracks, .. } = &mut edit {
+        if let Edit::Add { tracks, .. } | Edit::Extend(tracks) = &mut edit {
             tracks.retain(|&(track, _)| self.path(track).is_some());
             if tracks.is_empty() {
                 return;
@@ -756,6 +808,38 @@ impl Player for RealPlayer {
         self.service.send(Request::VolumeTo(level));
     }
 
+    fn limit_volume(&mut self, most: u8) {
+        self.service.send(Request::VolumeLimit(most));
+    }
+
+    fn set_balance(&mut self, balance: Balance) {
+        self.service.send(Request::Balance(balance));
+    }
+
+    fn set_equalizer(&mut self, curve: Option<Curve>) {
+        self.service.send(Request::Equalizer(curve));
+    }
+
+    fn set_mono(&mut self, on: bool) {
+        self.service.send(Request::Mono(on));
+    }
+
+    fn set_crossfade(&mut self, seconds: u8) {
+        self.service.send(Request::Crossfade(seconds));
+    }
+
+    fn fade_out(&mut self, ms: Option<u32>) {
+        self.service.send(Request::FadeOut(ms));
+    }
+
+    fn stop_after_song(&mut self, on: bool) {
+        // Told apart from the stops before it by their number.
+        let stops = self.service.status().stops;
+        self.stops_seen = on.then_some(stops);
+        self.state.stops_after_song = on;
+        self.service.send(Request::StopAfter(on));
+    }
+
     fn set_mode(&mut self, mode: PlayMode) {
         self.state.mode = mode;
         // Shuffled or not, the same places mean other songs.
@@ -765,7 +849,6 @@ impl Player for RealPlayer {
             && let Err(why) = std::fs::write(file, mode.name())
         {
             println!("  the play mode cannot be kept ({why})");
-            self.mode_file = None;
         }
     }
 
@@ -775,6 +858,7 @@ impl Player for RealPlayer {
             announcer.say(told_of(&self.state));
         }
         self.log_played();
+        self.log_again(elapsed_ms);
         // Whatever ended in the queues before it had been told by then.
         self.rounds.retain(|round| round.play >= self.round_seen);
         self.keep_place(elapsed_ms);
@@ -795,6 +879,7 @@ impl Drop for RealPlayer {
         // the recommender does not hold against the track.
         self.service.stop();
         self.log_played();
+        self.log_again(u32::MAX);
     }
 }
 
@@ -885,6 +970,9 @@ pub struct Start {
     /// from any day, and what is not for a mix from today's mixes only.
     pub said: Vec<(TrackId, Said)>,
     pub log: Option<PlayLog>,
+    /// When the listener listens, of late.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub habit: Habit,
     pub utc_offset_s: i32,
 }
 
@@ -900,6 +988,9 @@ pub fn data_folder(options: &Options) -> PathBuf {
 /// anybody has the listener's account, so it must not travel with a card.
 #[cfg(target_os = "linux")]
 const SIGNED_IN: &str = "/usr/data/dacos/telegram";
+
+/// Where plays wait that the card could not take: in the player's own memory.
+const ASIDE: &str = "/usr/data/dacos";
 
 /// Where the index is kept.
 fn library_file(options: &Options) -> PathBuf {
@@ -929,7 +1020,7 @@ pub fn start_from(
     utc_offset_s: i32,
 ) -> Start {
     let log_path = data.join("events.log");
-    let (events, log_readable): (Vec<Event>, bool) = match playlog::read(&log_path) {
+    let (mut events, log_readable): (Vec<Event>, bool) = match playlog::read(&log_path) {
         Ok(events) => (events, true),
         Err(why) => {
             println!("events   the listening log cannot be read ({why}); it is left alone");
@@ -943,6 +1034,12 @@ pub fn start_from(
         None
     } else {
         match PlayLog::open(&log_path) {
+            // Only the player has such a place.
+            Ok(log) if Path::new(ASIDE).parent().is_some_and(Path::exists) => {
+                let (log, waited) = log.putting_aside(Path::new(ASIDE));
+                events.extend(waited);
+                Some(log)
+            }
             Ok(log) => Some(log),
             Err(why) => {
                 println!("events   plays are not logged ({why})");
@@ -961,7 +1058,8 @@ pub fn start_from(
         }
     );
 
-    let today = todays_mixes(&index, &events, data, now, utc_offset_s);
+    let asked = adventurousness(&data.join(HOW_NEW));
+    let today = todays_mixes(&index, &events, data, now, utc_offset_s, asked);
     // A mix's slot is today's: a song kept out of it yesterday may well
     // belong in the mix that has its number today. The day is that of the
     // mixes: a clock that has lost the time does not know it.
@@ -981,8 +1079,16 @@ pub fn start_from(
         heard: events.len(),
         said,
         log,
+        habit: habit(&events, now, utc_offset_s),
         utc_offset_s,
     }
+}
+
+/// From the plays on this player: when another one was used, or another
+/// service, says nothing about its cable.
+fn habit(events: &[Event], now: u32, utc_offset_s: i32) -> Habit {
+    let here = events.iter().filter(|e| !e.imported && !e.clock_untrusted);
+    Habit::of(here.map(|e| (e.time, e.listened_s)), now, utc_offset_s)
 }
 
 /// The mixes of the day `now` is in: those kept in the data folder if they
@@ -1000,9 +1106,14 @@ pub fn todays_mixes(
     data: &Path,
     now: u32,
     utc_offset_s: i32,
+    asked: Adventurousness,
 ) -> Today {
     let started = Instant::now();
-    let params = Params::default();
+    let params = Params {
+        sounds: crate::listening::sounds(data),
+        adventurousness: asked,
+        ..Params::default()
+    };
     let state = data.join("today.tsv");
     if now < playlog::CLOCK_FLOOR
         && let Ok(last) = Today::read(&state)
@@ -1125,6 +1236,9 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
         println!("fonts    {why} (Hebrew titles will be blank)");
     }
 
+    // Before anything there is read or kept.
+    crate::card::watch(&options.music, options.alone, behind_the_music);
+
     // Started again by itself while nobody was there: nothing is to be seen
     // or heard of that.
     let unseen = crate::itself::times_again() > 0;
@@ -1176,6 +1290,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 today,
                 log,
                 said,
+                habit,
                 ..
             } = start(options, now, offset)?;
             let mut library = Library {
@@ -1185,22 +1300,48 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 today,
                 ids: Ids::default(),
                 ahead: ahead.clone(),
+                asked: Arc::new(Mutex::new(adventurousness(
+                    &data_folder(options).join(HOW_NEW),
+                ))),
             };
+            let asked = library.asked.clone();
             let shown = arrivals::begin(&mut library, &index, now);
             // Set by the radio code while headphones are connected; read by
             // the playback thread, which then plays to them and not the DAC.
             let to_bluetooth = Arc::new(dacos_audio::Switch::default());
-            let switch = to_bluetooth.clone();
+            let (switch, way) = (to_bluetooth.clone(), to_bluetooth.clone());
             let last_file = data_folder(options).join("last");
             let last = Last::read(&last_file);
-            let volume = options
-                .volume
-                .or(last.as_ref().filter(|_| unseen).map(|last| last.volume))
-                .unwrap_or_else(|| first_volume(last.as_ref()));
-            println!("volume   {volume}");
-            let service = Service::spawn(
+            let start_file = data_folder(options).join(START_VOLUME);
+            let start = start_volume(&start_file);
+            let begins = |was: Option<u8>| {
+                options
+                    .volume
+                    .or(was.filter(|_| unseen))
+                    .unwrap_or_else(|| first_volume(start, was))
+            };
+            let was = last.as_ref();
+            let limit_file = data_folder(options).join(VOLUME_LIMIT);
+            let limit = volume_limit(&limit_file);
+            let mut volume = Volume::new(begins(was.map(|l| l.volume)), options.ceiling);
+            let mut to_ears = Volume::new(begins(was.map(Last::over_bluetooth)), options.ceiling);
+            // Before anything can sound.
+            volume.limit(limit);
+            to_ears.limit(limit);
+            println!(
+                "volume   {} of {}, over Bluetooth {}",
+                volume.step(),
+                volume.ceiling(),
+                to_ears.step()
+            );
+            let filter_file = data_folder(options).join(DAC_FILTER);
+            let filter_chosen = dac_filter(&filter_file);
+            let nos_file = data_folder(options).join("nos");
+            let filter = dacos_audio::Filter::new(filter_chosen, nos_file.exists());
+            let for_the_dac = filter.clone();
+            let service = Service::spawn_routed(
                 move || {
-                    let dac = AlsaOutput::open("hw:0", "hw:0,0")?;
+                    let dac = AlsaOutput::open("hw:0", "hw:0,0")?.with_filter(for_the_dac.clone());
                     let bluetooth = dacos_bt::BluealsaOutput::new(dacos_bt::SoundConfig::default());
                     Ok(Box::new(dacos_audio::Routed::new(
                         Box::new(dac),
@@ -1208,8 +1349,23 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                         switch.clone(),
                     )) as Box<dyn Output>)
                 },
-                Volume::new(volume, options.ceiling),
+                volume,
+                to_ears,
+                way,
             );
+            // Before anything can sound.
+            let balance_file = data_folder(options).join(BALANCE);
+            let balanced = balance(&balance_file);
+            service.send(Request::Balance(balanced));
+            let mono_file = data_folder(options).join("mono");
+            let mono = mono_file.exists();
+            service.send(Request::Mono(mono));
+            let crossfade_file = data_folder(options).join(CROSSFADE);
+            let fade_s = crossfade(&crossfade_file);
+            service.send(Request::Crossfade(fade_s));
+            let equalizer_file = data_folder(options).join(EQUALIZER);
+            let equalizer = equalizer(&equalizer_file);
+            service.send(Request::Equalizer(equalizer.curve()));
             let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
             if let Some(log) = log {
                 player = player.logging_to(log, ahead);
@@ -1239,7 +1395,9 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 // Without the commit, which is for the log.
                 .with_version(env!("DACOS_VERSION").split(' ').next().unwrap_or(""))
                 .with_clock(Box::new(time))
-                .with_battery(Box::new(supplies()));
+                .with_battery(Box::new(supplies()))
+                .with_space(space_of(options.music.clone()))
+                .with_card(Box::new(crate::card::is_stuck));
             if options.alone {
                 app = app.with_stock();
                 match crate::itself::watch(behind_the_music) {
@@ -1252,13 +1410,108 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             let timeout = data_folder(options).join("screen-off-after");
             app = app.with_screen_off_after(
                 screen_off_after(&timeout),
-                Box::new(move |after_s| keep_screen_off_after(&timeout, after_s)),
+                Box::new(move |after_s| keep_time(&timeout, after_s)),
+            );
+            app = app.with_sleep_timer().with_reset();
+            let dark = data_folder(options).join(DARK_BUTTONS);
+            app = app.with_dark_buttons(
+                DarkButtons::named(&kept_word(&dark)).unwrap_or_default(),
+                Box::new(move |now| keep_word(&dark, now.name(), "which buttons work")),
+            );
+            let twice = data_folder(options).join(DOUBLE_PRESS);
+            app = app.with_double_press(
+                DoublePress::named(&kept_word(&twice)).unwrap_or_default(),
+                Box::new(move |now| keep_word(&twice, now.name(), "what Play does twice")),
+            );
+            let alone = data_folder(options).join("power-off-after");
+            app = app.with_power_off_after(
+                power_off_after(&alone),
+                Box::new(move |after_s| keep_time(&alone, after_s)),
+            );
+            let how_new = data_folder(options).join(HOW_NEW);
+            app = app.with_adventurousness(
+                adventurousness(&how_new),
+                Box::new(move |chosen| {
+                    keep_adventurousness(&how_new, chosen);
+                    // The thread behind the music makes the mixes anew.
+                    *asked.lock().unwrap_or_else(PoisonError::into_inner) = chosen;
+                }),
+            );
+            let for_nos = filter.clone();
+            app = app.with_nos(
+                nos_file.exists(),
+                Box::new(move |on| {
+                    keep_nos(&nos_file, on);
+                    for_nos.set_nos(on);
+                }),
+            );
+            app = app.with_volume_limit(
+                limit,
+                Box::new(move |most| keep_volume_limit(&limit_file, most)),
+            );
+            app = app.with_start_volume(
+                start,
+                Box::new(move |at| keep_start_volume(&start_file, at)),
+            );
+            app = app.with_mono(mono, Box::new(move |on| keep_mono(&mono_file, on)));
+            let next_album = data_folder(options).join(NEXT_ALBUM);
+            app = app.with_next_album(
+                next_album.exists(),
+                Box::new(move |on| keep_next_album(&next_album, on)),
+            );
+            app = app.with_crossfade(
+                fade_s,
+                Box::new(move |seconds| keep_crossfade(&crossfade_file, seconds)),
+            );
+            app = app.with_equalizer(
+                equalizer,
+                Box::new(move |now| keep_equalizer(&equalizer_file, now)),
+            );
+            app = app.with_balance(
+                balanced,
+                Box::new(move |at| keep_balance(&balance_file, at)),
+            );
+            app = app.with_dac_filter(
+                filter_chosen,
+                Box::new(move |chosen| {
+                    keep_dac_filter(&filter_file, chosen);
+                    filter.choose(chosen);
+                }),
             );
             // Not unless it was asked for: the light costs battery.
             let stays = data_folder(options).join("song-stays");
             app = app.with_song_staying(
                 stays.exists(),
                 Box::new(move |on| keep_song_staying(&stays, on)),
+            );
+            let hours = data_folder(options).join(HOURS);
+            app = app.with_hours(
+                kept_hours(&hours),
+                Box::new(move |now| keep_hours(&hours, now)),
+            );
+            let plain = data_folder(options).join(PLAIN_BATTERY);
+            app = app.with_battery_percentage(
+                !plain.exists(),
+                Box::new(move |shown| keep_battery_percentage(&plain, shown)),
+            );
+            if let Some(chip) = Chip::at(Path::new(crate::charger::SWITCH)) {
+                let limit = data_folder(options).join(CHARGE_LIMIT);
+                app = app.with_charge_limit(
+                    ChargeLimit::named(&kept_word(&limit)).unwrap_or_default(),
+                    habit,
+                    Box::new(chip),
+                    Box::new(move |now| keep_word(&limit, now.name(), "the charge limit")),
+                );
+            }
+            let size = data_folder(options).join(TEXT_SIZE);
+            app = app.with_text_size(
+                TextSize::named(&kept_word(&size)).unwrap_or_default(),
+                Box::new(move |now| keep_word(&size, now.name(), "the size of the text")),
+            );
+            let accent = data_folder(options).join(ACCENT);
+            app = app.with_accent(
+                Accent::named(&kept_word(&accent)).unwrap_or_default(),
+                Box::new(move |now| keep_word(&accent, now.name(), "the accent colour")),
             );
             let light = data_folder(options).join("song-light");
             app = app.with_song_light(
@@ -1345,6 +1598,15 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 Some(data_folder(options).join("covers")),
                 behind_the_music,
             );
+            // Without a kept index the songs have other ids at every start.
+            if index_kept {
+                let places = crate::listening::Places {
+                    music: options.music.clone(),
+                    library: library.file.clone(),
+                    data: library.data.clone(),
+                };
+                crate::listening::start(places, behind_the_music);
+            }
             if index_kept {
                 let (send, fetched) = std::sync::mpsc::channel();
                 match dacos_fetch::Api::built_in() {
@@ -1417,31 +1679,323 @@ pub fn run(_options: &Options) -> Result<crate::fbdemo::Report, String> {
 
 /// How long the screen stays on that nobody touches, unless something else
 /// was chosen in Settings.
-const USUAL_SCREEN_OFF_AFTER: Option<u32> = Some(30);
+const USUAL_SCREEN_OFF_AFTER: Option<u32> = Some(dacos_ui_model::DARK_S);
 
 /// The time kept in `file`, in seconds, or "never".
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn screen_off_after(file: &Path) -> Option<u32> {
+    let choices = &dacos_ui_model::SCREEN_OFF_AFTER;
+    kept_time(file, choices, USUAL_SCREEN_OFF_AFTER)
+}
+
+/// How long the player can be left alone before it turns itself off, kept
+/// the same way.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn power_off_after(file: &Path) -> Option<u32> {
+    let choices = &dacos_ui_model::POWER_OFF_AFTER;
+    kept_time(file, choices, Some(dacos_ui_model::REST_S))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn kept_time(file: &Path, choices: &[(Option<u32>, &str)], usual: Option<u32>) -> Option<u32> {
     let kept = std::fs::read_to_string(file).unwrap_or_default();
     let kept = match kept.trim() {
         "never" => Some(None),
         seconds => seconds.parse().ok().map(Some),
     };
     // Only what could have been chosen: a spoilt file must not leave a
-    // screen that goes off at once.
-    kept.filter(|kept| {
-        dacos_ui_model::SCREEN_OFF_AFTER
-            .iter()
-            .any(|(s, _)| s == kept)
-    })
-    .unwrap_or(USUAL_SCREEN_OFF_AFTER)
+    // screen, or a player, that goes off at once.
+    kept.filter(|kept| choices.iter().any(|(s, _)| s == kept))
+        .unwrap_or(usual)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn keep_screen_off_after(file: &Path, after_s: Option<u32>) {
+fn keep_time(file: &Path, after_s: Option<u32>) {
     let text = after_s.map_or("never".to_string(), |s| s.to_string());
     if let Err(why) = std::fs::write(file, text) {
-        println!("  the time until the screen goes off is not kept: {why}");
+        println!("  {} is not kept: {why}", file.display());
+    }
+}
+
+/// How much room the card has that `folder` is on.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn space_of(folder: PathBuf) -> Box<dyn Fn() -> Option<Space>> {
+    Box::new(move || match dacos_fetch::space_on(&folder) {
+        Ok((free, all)) => Some(Space { free, all }),
+        Err(why) => {
+            println!("  the room on the card is not known: {why}");
+            None
+        }
+    })
+}
+
+/// The file that says how much new music the mixes are to have.
+const HOW_NEW: &str = "adventurousness";
+
+/// What was chosen in Settings, as kept in `file`.
+fn adventurousness(file: &Path) -> Adventurousness {
+    let kept = std::fs::read_to_string(file).unwrap_or_default();
+    Adventurousness::from_word(kept.trim()).unwrap_or_default()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_adventurousness(file: &Path, chosen: Adventurousness) {
+    if let Err(why) = std::fs::write(file, chosen.word()) {
+        println!("  how new the mixes are to be is not kept: {why}");
+    }
+}
+
+/// The file that says how loud it can get, of 100. Without it there is no
+/// limit.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const VOLUME_LIMIT: &str = "volume-limit";
+
+/// What was chosen in Settings, as kept in `file`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn volume_limit(file: &Path) -> u8 {
+    let Ok(kept) = std::fs::read_to_string(file) else {
+        return 100;
+    };
+    // Somebody wanted one, but which is not to be read: it is there for the
+    // ears, so it is not simply gone.
+    kept.trim()
+        .parse()
+        .map_or(LOUDEST_START, |most: u8| most.min(100))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_volume_limit(file: &Path, most: u8) {
+    let kept = match most {
+        100.. => std::fs::remove_file(file),
+        most => std::fs::write(file, most.to_string()),
+    };
+    if let Err(why) = kept {
+        println!("  the volume limit is not kept: {why}");
+    }
+}
+
+/// The file that says how loud DACOS is to begin, of 100. Without it, it
+/// begins as it was.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const START_VOLUME: &str = "start-volume";
+
+/// What was chosen in Settings, as kept in `file`. Never louder than
+/// [`LOUDEST_START`], whatever is in it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn start_volume(file: &Path) -> Option<u8> {
+    let kept = std::fs::read_to_string(file).ok()?;
+    let at: u8 = kept.trim().parse().ok()?;
+    Some(at.min(LOUDEST_START))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_start_volume(file: &Path, at: Option<u8>) {
+    let kept = match at {
+        None => std::fs::remove_file(file),
+        Some(at) => std::fs::write(file, at.to_string()),
+    };
+    if let Err(why) = kept {
+        println!("  the volume to begin at is not kept: {why}");
+    }
+}
+
+/// The file that says how loud the two sides are to each other: a place from
+/// left to right. Without it they are the same.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const BALANCE: &str = "balance";
+
+/// What was chosen in Settings, as kept in `file`. The middle for anything
+/// that is not a place: a side must not go silent by a spoilt file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn balance(file: &Path) -> Balance {
+    let kept = std::fs::read_to_string(file).unwrap_or_default();
+    let at = kept.trim().parse().ok();
+    let at = at.filter(|at| (-Balance::END..=Balance::END).contains(at));
+    at.map_or(Balance::default(), Balance::new)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_balance(file: &Path, balance: Balance) {
+    let kept = match balance.at() {
+        0 => std::fs::remove_file(file),
+        at => std::fs::write(file, at.to_string()),
+    };
+    if let Err(why) = kept {
+        println!("  the balance is not kept: {why}");
+    }
+}
+
+/// An album that ends is followed by the next one if there is this file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NEXT_ALBUM: &str = "next-album";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_next_album(file: &Path, on: bool) {
+    keep_switch(file, on, "whether the next album follows");
+}
+
+/// The file that says for how many seconds songs fade into each other.
+/// Without it they do not.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CROSSFADE: &str = "crossfade";
+
+/// What was chosen in Settings, as kept in `file`: one of the choices there
+/// are, or 0.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn crossfade(file: &Path) -> u8 {
+    let kept = std::fs::read_to_string(file).unwrap_or_default();
+    let seconds = kept.trim().parse().unwrap_or(0);
+    if dacos_ui_model::CROSSFADES.contains(&seconds) {
+        seconds
+    } else {
+        0
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_crossfade(file: &Path, seconds: u8) {
+    let kept = match seconds {
+        0 => std::fs::remove_file(file),
+        seconds => std::fs::write(file, seconds.to_string()),
+    };
+    if let Err(why) = kept {
+        println!("  the crossfade is not kept: {why}");
+    }
+}
+
+/// The file with the equaliser: the name of the preset that is on, and the
+/// presets that were made here.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const EQUALIZER: &str = "equalizer";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn equalizer(file: &Path) -> Equalizer {
+    Equalizer::from_text(&std::fs::read_to_string(file).unwrap_or_default())
+}
+
+/// Written beside it first: a preset somebody made must not be lost if the
+/// player goes off in the middle.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_equalizer(file: &Path, now: &Equalizer) {
+    let new = file.with_extension("new");
+    let kept = std::fs::File::create(&new)
+        .and_then(|mut to| {
+            std::io::Write::write_all(&mut to, now.to_text().as_bytes())?;
+            to.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&new, file));
+    if let Err(why) = kept {
+        println!("  the equaliser is not kept: {why}");
+    }
+}
+
+/// The file that says which filter the DAC is to use.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DAC_FILTER: &str = "dac-filter";
+
+/// What was chosen in Settings, as kept in `file`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dac_filter(file: &Path) -> DacFilter {
+    let kept = std::fs::read_to_string(file).unwrap_or_default();
+    DacFilter::from_word(kept.trim()).unwrap_or_default()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_dac_filter(file: &Path, chosen: DacFilter) {
+    if let Err(why) = std::fs::write(file, chosen.word()) {
+        println!("  the DAC's filter is not kept: {why}");
+    }
+}
+
+/// The DAC works without oversampling if there is this file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_nos(file: &Path, on: bool) {
+    keep_switch(file, on, "whether the DAC is without oversampling");
+}
+
+/// Both sides are played together if there is this file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_mono(file: &Path, on: bool) {
+    keep_switch(file, on, "whether both sides are played together");
+}
+
+/// A file that is there while something is on.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_switch(file: &Path, on: bool, what: &str) {
+    let kept = if on {
+        std::fs::write(file, "")
+    } else {
+        std::fs::remove_file(file)
+    };
+    if let Err(why) = kept {
+        println!("  {what} is not kept: {why}");
+    }
+}
+
+/// The files with the names of the size of text and of the accent colour.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const TEXT_SIZE: &str = "text-size";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const ACCENT: &str = "accent";
+/// And with how far the battery is charged.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const CHARGE_LIMIT: &str = "charge-limit";
+
+/// Which buttons work while the screen is off.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DARK_BUTTONS: &str = "buttons-screen-off";
+/// What Play does, pressed twice.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DOUBLE_PRESS: &str = "play-twice";
+
+/// Whether the hours are counted to 12 or to 24.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const HOURS: &str = "clock-hours";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn kept_hours(file: &Path) -> Hours {
+    match kept_word(file).as_str() {
+        "12" => Hours::Twelve,
+        _ => Hours::TwentyFour,
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_hours(file: &Path, now: Hours) {
+    let word = match now {
+        Hours::Twelve => "12",
+        Hours::TwentyFour => "24",
+    };
+    keep_word(file, word, "how the hours are counted");
+}
+
+/// The battery has no figure in it if there is this file.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const PLAIN_BATTERY: &str = "no-battery-percentage";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_battery_percentage(file: &Path, shown: bool) {
+    let kept = if shown {
+        std::fs::remove_file(file)
+    } else {
+        std::fs::write(file, "")
+    };
+    if let Err(why) = kept {
+        println!("  whether the battery has its figure is not kept: {why}");
+    }
+}
+
+/// The one word in a file, or none.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn kept_word(file: &Path) -> String {
+    let kept = std::fs::read_to_string(file).unwrap_or_default();
+    kept.trim().to_string()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn keep_word(file: &Path, word: &str, what: &str) {
+    if let Err(why) = std::fs::write(file, word) {
+        println!("  {what} is not kept: {why}");
     }
 }
 
@@ -1608,6 +2162,7 @@ impl Gauge for Supplies {
 mod tests {
     use super::*;
     use dacos_audio::{Output, Samples};
+    use dacos_ui_model::charging::Plan;
     use std::time::Duration;
 
     #[test]
@@ -1739,18 +2294,30 @@ mod tests {
     }
 
     #[test]
+    fn the_room_on_the_card_is_asked_of_the_system() {
+        let space = space_of(std::env::temp_dir())().unwrap();
+        assert!(space.free > 0 && space.free <= space.all);
+        assert_eq!(space_of("/nowhere/at/all".into())(), None);
+    }
+
+    #[test]
     fn the_time_until_the_screen_goes_off_is_kept() {
         let name = format!("dacos-screen-off-{}", std::process::id());
         let file = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&file);
         assert_eq!(screen_off_after(&file), Some(30), "before any was chosen");
         for (after_s, _) in dacos_ui_model::SCREEN_OFF_AFTER {
-            keep_screen_off_after(&file, after_s);
+            keep_time(&file, after_s);
             assert_eq!(screen_off_after(&file), after_s);
+        }
+        for (after_s, _) in dacos_ui_model::POWER_OFF_AFTER {
+            keep_time(&file, after_s);
+            assert_eq!(power_off_after(&file), after_s);
         }
         for spoilt in ["", "0", "1", "-5", "soon"] {
             std::fs::write(&file, spoilt).unwrap();
             assert_eq!(screen_off_after(&file), Some(30), "{spoilt:?}");
+            assert_eq!(power_off_after(&file), Some(1_800), "{spoilt:?}");
         }
         std::fs::remove_file(&file).unwrap();
     }
@@ -1838,6 +2405,50 @@ mod tests {
     }
 
     #[test]
+    fn what_is_played_and_said_while_the_card_is_read_only_is_logged_after() {
+        let data = folder("run-read-only");
+        let log_path = data.join("events.log");
+        let paths = (0..4).map(|t| (t, wav(&format!("read-only-{t}.wav"), 30)));
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let writable = std::rc::Rc::new(std::cell::Cell::new(false));
+        let asks = writable.clone();
+        let log = PlayLog::open(&log_path)
+            .unwrap()
+            .on_card(move || asks.get());
+        let mut player =
+            RealPlayer::new(service, paths.collect()).logging_to(log, Arc::new(0.into()));
+        let tracks = (0..4).map(|t| (t, 30_000)).collect();
+        player.play_queue(tracks, 0, PlayedFrom::Album);
+        for track in 0..3 {
+            until(&mut player, "the song", |s| {
+                s.track == Some(track) && s.position_ms > 0
+            });
+            player.tell(track, Said::Like);
+            player.next();
+        }
+        until(&mut player, "the last song", |s| {
+            s.track == Some(3) && s.position_ms > 0
+        });
+        assert_eq!(playlog::read(&log_path).unwrap(), []);
+
+        writable.set(true);
+        player.tick(LOG_AGAIN_MS);
+        let logged = playlog::read(&log_path).unwrap();
+        let of = |play: bool| -> Vec<u32> {
+            let events = logged.iter().filter(|e| e.kind.is_play() == play);
+            events.map(|e| e.subject).collect()
+        };
+        assert_eq!((of(true), of(false)), (vec![0, 1, 2], vec![0, 1, 2]));
+        drop(player);
+        let logged = playlog::read(&log_path).unwrap();
+        assert_eq!(logged.len(), 7, "and it goes on: the last song, stopped");
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
     fn a_song_of_the_queue_is_gone_to_and_shows_at_once() {
         use dacos_events::{Context, Kind};
 
@@ -1909,6 +2520,34 @@ mod tests {
             ]
         );
         assert!(events.iter().all(|e| e.context == Context::Mix));
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_next_album_goes_on_with_no_break() {
+        use dacos_events::Context;
+
+        let data = folder("run-next-album");
+        let log_path = data.join("events.log");
+        // Track 9 has no file.
+        let paths = (0..4).map(|t| (t, wav(&format!("next-{t}.wav"), 1)));
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let mut player = RealPlayer::new(service, paths.collect())
+            .logging_to(PlayLog::open(&log_path).unwrap(), Arc::new(0.into()));
+        player.play_queue(vec![(0, 1_000), (1, 1_000)], 1, PlayedFrom::Album);
+        let before = until(&mut player, "the last song", |s| s.position_ms > 0);
+        player.edit_queue(Edit::Extend(vec![(9, 1_000), (2, 1_000), (3, 1_000)]));
+        let now = player.state();
+        assert_eq!((now.track, now.queue_len, now.up_next), (Some(1), 4, 0));
+        assert!(now.position_ms >= before.position_ms);
+        until(&mut player, "the end", |s| s.track == Some(3) && !s.playing);
+        drop(player);
+        let events = playlog::read(&log_path).unwrap();
+        let heard: Vec<_> = events.iter().map(|e| (e.subject, e.context)).collect();
+        assert_eq!(heard, [1, 2, 3].map(|t| (t, Context::Album)));
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -2199,7 +2838,7 @@ mod tests {
             let last = Last::read(&file);
             let service = Service::spawn(
                 || Ok(Box::new(Quiet) as Box<dyn Output>),
-                Volume::new(first_volume(last.as_ref()), 100),
+                Volume::new(first_volume(None, last.as_ref().map(|l| l.volume)), 100),
             );
             RealPlayer::new(service, paths)
                 .logging_to(PlayLog::open(&log_path).unwrap(), Arc::default())
@@ -2285,6 +2924,36 @@ mod tests {
         assert_eq!(none.state().track, None);
         drop(none);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_player_sleeps_at_the_end_of_a_song_or_fades_out() {
+        let paths = HashMap::from([
+            (1, wav("sleep-one.wav", 3)),
+            (2, wav("sleep-two.wav", 3)),
+            (3, wav("sleep-three.wav", 600)),
+        ]);
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let mut player = RealPlayer::new(service, paths);
+        let songs = vec![(1, 3_000), (2, 3_000), (3, 600_000)];
+        player.play_queue(songs, 0, PlayedFrom::Library);
+        // Twice: the second is not taken for done because the first is.
+        for next in [2, 3] {
+            player.stop_after_song(true);
+            assert!(player.state().stops_after_song, "at once");
+            let state = until(&mut player, "the stop", |s| !s.stops_after_song);
+            assert_eq!((state.track, state.playing), (Some(next), false));
+            assert_eq!(state.position_ms, 0);
+            player.toggle();
+            until(&mut player, "it to go on", |s| s.playing);
+        }
+        player.fade_out(Some(2_000));
+        let state = until(&mut player, "the pause", |s| !s.playing);
+        assert_eq!(state.track, Some(3));
+        assert!(state.position_ms >= 2_000 && state.position_ms < 600_000);
     }
 
     #[test]
@@ -2463,14 +3132,387 @@ mod tests {
             today: without.today,
             ids: Ids::default(),
             ahead: Arc::default(),
+            asked: Arc::default(),
         };
         assert!(!library.is_new_day(lost));
         assert!(!library.is_new_day(evening + 60), "it was not off for long");
         assert!(library.is_new_day(evening + 11 * 3600));
-        library.new_day(evening + 11 * 3600).unwrap();
+        // Asked for meanwhile, other mixes wait for the clock too.
+        *library.asked.lock().unwrap() = Adventurousness::Familiar;
+        assert!(!library.is_asked_otherwise(lost));
+        assert!(library.is_asked_otherwise(evening + 60));
+        library.mixes_again(evening + 11 * 3600).unwrap().unwrap();
+        assert!(!library.is_asked_otherwise(evening + 11 * 3600));
         assert_eq!(library.today.day, last.day + 1);
         assert_ne!(library.today.mixes, last.mixes);
         let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[test]
+    fn mixes_are_made_again_at_once_when_settings_asks_for_others() {
+        let index = dacos_daily::demo::library();
+        use dacos_daily::today::Why;
+        let data = folder("run-how-new").join(".dacos");
+        let evening = 1_797_976_800;
+        std::fs::create_dir_all(&data).unwrap();
+        let mut log = PlayLog::open(&data.join("events.log")).unwrap();
+        for event in &dacos_daily::demo::history(&index, evening) {
+            log.write(event).unwrap();
+        }
+        drop(log);
+        let start = |now| start_from(index.clone(), true, &data, now, 0).today;
+        let first = start(evening);
+        let file = data.join("library.tsv");
+        index.write(&file).unwrap();
+        let mut library = Library {
+            music: data.clone(),
+            file,
+            data: data.clone(),
+            today: first.clone(),
+            ids: Ids::default(),
+            ahead: Arc::default(),
+            asked: Arc::default(),
+        };
+        assert!(!library.is_asked_otherwise(evening + 60));
+
+        let how_new = data.join(HOW_NEW);
+        keep_adventurousness(&how_new, Adventurousness::Familiar);
+        *library.asked.lock().unwrap() = adventurousness(&how_new);
+        assert!(library.is_asked_otherwise(evening + 60));
+        library.mixes_again(evening + 60).unwrap().unwrap();
+        let new = |why: &Why| matches!(why, Why::KnownArtist | Why::SimilarTo { .. } | Why::New);
+        let unheard = |today: &Today| {
+            let picks = today.mixes.iter().flat_map(|m| &m.picks);
+            picks.filter(|p| new(&p.why)).count()
+        };
+        assert_eq!(library.today.day, first.day);
+        assert!(unheard(&library.today) < unheard(&first) * 2 / 3);
+        assert!(!library.is_asked_otherwise(evening + 90), "once");
+        assert_eq!(start(evening + 120), library.today, "and at the next start");
+
+        // Back again, they are the ones there were. A spoilt file is nothing
+        // chosen.
+        std::fs::write(&how_new, "?").unwrap();
+        *library.asked.lock().unwrap() = adventurousness(&how_new);
+        library.mixes_again(evening + 180).unwrap().unwrap();
+        assert_eq!(library.today.mixes, first.mixes);
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[test]
+    fn bit_perfect_stays_said_from_one_song_to_the_next() {
+        /// Leaves the samples as they are, and is slow to start.
+        struct Exact;
+        impl Output for Exact {
+            fn start(&mut self, _: u32, _: u16, _: bool) -> Result<(), String> {
+                std::thread::sleep(Duration::from_millis(60));
+                Ok(())
+            }
+            fn write(&mut self, _: dacos_audio::Samples<'_>) -> Result<(), String> {
+                std::thread::sleep(Duration::from_millis(5));
+                Ok(())
+            }
+            fn set_attenuation(&mut self, _: u8) -> Result<(), String> {
+                Ok(())
+            }
+            fn pause(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn resume(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn exact(&self) -> bool {
+                true
+            }
+        }
+        let paths = HashMap::from([(1, wav("exact-1.wav", 60)), (2, wav("exact-2.wav", 60))]);
+        let service = Service::spawn(
+            || Ok(Box::new(Exact) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let mut player = RealPlayer::new(service, paths);
+        assert!(!player.state().bit_perfect, "nothing plays");
+        player.play_queue(vec![(1, 60_000), (2, 60_000)], 0, PlayedFrom::Library);
+        until(&mut player, "the first", |s| s.bit_perfect);
+        player.next();
+        until(&mut player, "the second", |s| {
+            assert!(s.bit_perfect, "it does not go out between them");
+            s.queue_index == 1 && s.position_ms > 0
+        });
+    }
+
+    #[test]
+    fn the_volume_of_each_output_is_kept() {
+        use dacos_audio::{Goes, Routed, Switch};
+
+        let data = folder("run-two-volumes");
+        std::fs::create_dir_all(&data).unwrap();
+        let file = data.join("last");
+        let songs = HashMap::from([(1, wav("two-volumes.wav", 30))]);
+        let switch = Arc::new(Switch::default());
+        let player = || {
+            let last = Last::read(&file);
+            let was = last.as_ref();
+            let begins = |was| Volume::new(first_volume(None, was), 100);
+            let (sockets, bluetooth) = (
+                begins(was.map(|l| l.volume)),
+                begins(was.map(Last::over_bluetooth)),
+            );
+            let routes = switch.clone();
+            let service = Service::spawn_routed(
+                move || {
+                    Ok(Box::new(Routed::new(
+                        Box::new(Quiet),
+                        Box::new(Quiet),
+                        routes.clone(),
+                    )) as Box<dyn Output>)
+                },
+                sockets,
+                bluetooth,
+                switch.clone(),
+            );
+            RealPlayer::new(service, songs.clone())
+                .remembering_place(file.clone(), last, |_| 30_000)
+        };
+
+        // From a DACOS that had one volume: both begin there.
+        let one = "dacos-last 1\nvolume 28\nend\n";
+        std::fs::write(&file, one).unwrap();
+        assert_eq!(Last::read(&file).map(|l| l.volume), Some(28));
+        let mut first = player();
+        assert_eq!(first.state().volume, 28);
+        switch.set(Goes::Other);
+        first.set_volume(28);
+        first.volume_by(-9);
+        until(&mut first, "Bluetooth's", |s| s.volume == 19);
+        switch.set(Goes::Main);
+        until(&mut first, "the sockets'", |s| s.volume == 28);
+        first.volume_by(5);
+        until(&mut first, "louder", |s| s.volume == 33);
+        first.tick(KEEP_PLACE_MS);
+        drop(first);
+
+        let kept = Last::read(&file).unwrap();
+        assert_eq!((kept.volume, kept.bluetooth), (33, Some(19)));
+        let mut second = player();
+        assert_eq!(second.state().volume, 33);
+        switch.set(Goes::Other);
+        until(&mut second, "Bluetooth's again", |s| s.volume == 19);
+        drop(second);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn the_equaliser_and_its_presets_are_kept() {
+        let folder = folder("run-equalizer");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(EQUALIZER);
+        assert_eq!(equalizer(&file), Equalizer::default());
+        let mut now = Equalizer::default();
+        assert!(now.add("Gym") && now.change(|curve| curve.set(0, 4)));
+        for name in ["Gym", "Off"] {
+            keep_equalizer(&file, &now);
+            assert_eq!(equalizer(&file), now);
+            assert_eq!(now.name(), name);
+            now.choose(None);
+        }
+        // Not a word of it is needed to play.
+        std::fs::write(&file, [0xff, 0, 0x80, b'\n']).unwrap();
+        assert_eq!(equalizer(&file), Equalizer::default());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_balance_is_kept() {
+        let folder = folder("run-balance");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(BALANCE);
+        assert_eq!(balance(&file), Balance::default());
+        for at in [-Balance::END, -1, Balance::END, 0] {
+            keep_balance(&file, Balance::new(at));
+            assert_eq!(balance(&file).at(), at);
+        }
+        assert!(!file.exists(), "the middle needs none");
+        for spoilt in ["", "left", "11", "-128", "300"] {
+            std::fs::write(&file, spoilt).unwrap();
+            assert_eq!(balance(&file), Balance::default(), "{spoilt:?}");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn it_begins_at_the_volume_chosen_and_never_loud() {
+        let folder = folder("run-start-volume");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(START_VOLUME);
+        let begins = |volume| first_volume(start_volume(&file), Some(volume));
+        assert_eq!((begins(28), begins(90)), (28, LOUDEST_START), "as it was");
+        for at in dacos_ui_model::START_VOLUMES.into_iter().rev() {
+            keep_start_volume(&file, at);
+            assert_eq!(start_volume(&file), at, "as it is offered");
+            assert_eq!(begins(7), at.unwrap_or(7));
+        }
+        assert!(!file.exists());
+        // The first time there is, and with a file that says something else.
+        assert_eq!(first_volume(None, None), crate::play::DEFAULT_VOLUME);
+        for (kept, begun) in [("", 7), ("?", 7), ("95", LOUDEST_START)] {
+            std::fs::write(&file, kept).unwrap();
+            assert_eq!(begins(7), begun, "{kept:?}");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn the_volume_limit_is_kept() {
+        let folder = folder("run-volume-limit");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(VOLUME_LIMIT);
+        assert_eq!(volume_limit(&file), 100, "none was chosen");
+        for most in dacos_ui_model::VOLUME_LIMITS.into_iter().rev() {
+            keep_volume_limit(&file, most);
+            assert_eq!(volume_limit(&file), most);
+        }
+        assert!(!file.exists());
+        // Spoilt, or cut short: a limit all the same.
+        for spoilt in ["", "?", "900"] {
+            std::fs::write(&file, spoilt).unwrap();
+            assert_eq!(volume_limit(&file), LOUDEST_START, "{spoilt:?}");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn that_the_battery_has_no_figure_and_how_hours_are_counted_is_kept() {
+        let folder = folder("run-battery-figure");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(PLAIN_BATTERY);
+        for shown in [false, true, false, true] {
+            keep_battery_percentage(&file, shown);
+            assert_eq!(!file.exists(), shown);
+        }
+        let file = folder.join(HOURS);
+        assert_eq!(kept_hours(&file), Hours::TwentyFour, "none was chosen");
+        for now in [Hours::Twelve, Hours::TwentyFour] {
+            keep_hours(&file, now);
+            assert_eq!(kept_hours(&file), now);
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn the_text_size_and_the_accent_colour_are_kept() {
+        let folder = folder("run-look");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (size, accent) = (folder.join(TEXT_SIZE), folder.join(ACCENT));
+        assert_eq!(TextSize::named(&kept_word(&size)), None, "none was chosen");
+        for now in TextSize::ALL {
+            keep_word(&size, now.name(), "");
+            assert_eq!(TextSize::named(&kept_word(&size)), Some(now));
+        }
+        for now in Accent::ALL {
+            keep_word(&accent, now.name(), "");
+            assert_eq!(Accent::named(&kept_word(&accent)), Some(now));
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn the_charge_limit_is_kept_and_only_plays_here_make_a_habit() {
+        let folder = folder("run-charge");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(CHARGE_LIMIT);
+        assert_eq!(ChargeLimit::named(&kept_word(&file)), None);
+        for now in ChargeLimit::ALL {
+            keep_word(&file, now.name(), "");
+            assert_eq!(ChargeLimit::named(&kept_word(&file)), Some(now));
+        }
+        for now in DarkButtons::ALL {
+            keep_word(&file, now.name(), "");
+            assert_eq!(DarkButtons::named(&kept_word(&file)), Some(now));
+        }
+        for now in DoublePress::ALL {
+            keep_word(&file, now.name(), "");
+            assert_eq!(DoublePress::named(&kept_word(&file)), Some(now));
+        }
+        let _ = std::fs::remove_dir_all(folder);
+
+        // An hour at 13:00 on each of ten days.
+        let now = 1_797_976_800; // 2026-12-22 22:00 UTC
+        let play = |day: u32| {
+            Event::play(
+                1,
+                now - 9 * 3_600 - day * 86_400,
+                3_600,
+                3_600,
+                dacos_events::Kind::Finished,
+            )
+        };
+        let clock = dacos_ui_model::clock::State {
+            utc: now,
+            offset_s: 0,
+            zone: None,
+        };
+        let says = |events: &[Event]| {
+            Plan::of(&habit(events, now, 0), Some(&clock)).says(Hours::TwentyFour)
+        };
+        let mut events: Vec<Event> = (0..10).map(play).collect();
+        assert_eq!(says(&events), "80%, full by 13:00");
+        for event in &mut events[..5] {
+            event.imported = true;
+        }
+        events[5].clock_untrusted = true;
+        assert_eq!(says(&events), "Learning: 4 of 7 days");
+    }
+
+    #[test]
+    fn the_crossfade_is_kept() {
+        let folder = folder("run-crossfade");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(CROSSFADE);
+        assert_eq!(crossfade(&file), 0, "none was chosen");
+        for seconds in dacos_ui_model::CROSSFADES.into_iter().rev() {
+            keep_crossfade(&file, seconds);
+            assert_eq!(crossfade(&file), seconds);
+        }
+        assert!(!file.exists());
+        for spoilt in ["", "?", "200", "-4"] {
+            std::fs::write(&file, spoilt).unwrap();
+            assert_eq!(crossfade(&file), 0, "{spoilt:?}");
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn the_dacs_filter_and_the_switches_are_kept() {
+        let folder = folder("run-dac-filter");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(DAC_FILTER);
+        assert_eq!(dac_filter(&file), DacFilter::FastLowLatency);
+        for chosen in DacFilter::ALL {
+            keep_dac_filter(&file, chosen);
+            assert_eq!(dac_filter(&file), chosen);
+        }
+        std::fs::write(&file, "?").unwrap();
+        assert_eq!(dac_filter(&file), DacFilter::FastLowLatency, "spoilt");
+        let nos = folder.join("nos");
+        keep_nos(&nos, true);
+        assert!(nos.exists());
+        keep_nos(&nos, false);
+        assert!(!nos.exists());
+        let mono = folder.join("mono");
+        keep_mono(&mono, true);
+        assert!(mono.exists());
+        keep_mono(&mono, false);
+        assert!(!mono.exists());
+        let next = folder.join(NEXT_ALBUM);
+        keep_next_album(&next, true);
+        assert!(next.exists());
+        keep_next_album(&next, false);
+        assert!(!next.exists());
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

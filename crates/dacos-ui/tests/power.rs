@@ -59,9 +59,9 @@ fn choose(ui: &mut Ui, title: &str) {
             Ordering::Equal => break,
             Ordering::Greater => Button::Next,
         };
-        ui.button(way, Press::Short);
+        ui.walk(way, Press::Short);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(ui);
 }
 
@@ -72,6 +72,11 @@ fn on_the_menu(ui: &Ui) -> bool {
 #[test]
 fn the_screen_goes_off_by_itself_and_power_is_asked_about() {
     let app = App::new(catalog::demo(), Box::new(FakePlayer::new()))
+        .with_adventurousness(Default::default(), Box::new(|_| ()))
+        .with_volume_limit(100, Box::new(|_| ()))
+        .with_start_volume(Some(25), Box::new(|_| ()))
+        .with_dac_filter(Default::default(), Box::new(|_| ()))
+        .with_nos(false, Box::new(|_| ()))
         .with_screen_off_after(Some(30), Box::new(|_| ()));
     let mut ui = Ui::new(app).unwrap();
     ui.set_status("9:07", 82);
@@ -93,7 +98,7 @@ fn the_screen_goes_off_by_itself_and_power_is_asked_about() {
     ui.touch(Touch::Up, 120.0, 200.0);
     settle(&mut ui);
     while ui.app().depth() > 1 {
-        ui.button(Button::Play, Press::Long);
+        ui.walk(Button::Play, Press::Long);
         settle(&mut ui);
     }
 
@@ -101,7 +106,48 @@ fn the_screen_goes_off_by_itself_and_power_is_asked_about() {
     choose(&mut ui, "Settings");
     choose(&mut ui, "Display");
     check(&ui, "power_display", &mut failures);
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
+    settle(&mut ui);
+    check(&ui, "settings", &mut failures);
+    choose(&mut ui, "Adventurousness");
+    check(&ui, "settings_adventurousness", &mut failures);
+    choose(&mut ui, "Familiar");
+    ui.walk(Button::Next, Press::Short);
+    settle(&mut ui);
+    check(&ui, "settings_adventurousness_chosen", &mut failures);
+    ui.walk(Button::Play, Press::Long);
+    settle(&mut ui);
+    choose(&mut ui, "Sound");
+    check(&ui, "settings_sound", &mut failures);
+    choose(&mut ui, "Volume Limit");
+    choose(&mut ui, "30");
+    // As a finger sees it, and once the volume bar is gone: it was at 40.
+    tap(&mut ui, 120.0, 40.0);
+    for _ in 0..100 {
+        ui.advance(16);
+    }
+    assert_eq!(ui.app().player_state().volume, 30);
+    check(&ui, "settings_volume_limit", &mut failures);
+    ui.walk(Button::Play, Press::Long);
+    settle(&mut ui);
+    choose(&mut ui, "Starting Volume");
+    tap(&mut ui, 120.0, 40.0);
+    check(&ui, "settings_starting_volume", &mut failures);
+    ui.walk(Button::Play, Press::Long);
+    settle(&mut ui);
+    choose(&mut ui, "DAC Filter");
+    // As a finger sees it: no bar.
+    ui.touch(Touch::Down, 120.0, 40.0);
+    ui.touch(Touch::Up, 120.0, 40.0);
+    settle(&mut ui);
+    check(&ui, "settings_dac_filter", &mut failures);
+    ui.walk(Button::Play, Press::Long);
+    settle(&mut ui);
+    // The switch, by finger.
+    tap(&mut ui, 208.0, 249.0);
+    settle(&mut ui);
+    check(&ui, "settings_nos_on", &mut failures);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
 
     // Over a list, with a finger: Cancel, and a touch beside the buttons.
@@ -113,12 +159,12 @@ fn the_screen_goes_off_by_itself_and_power_is_asked_about() {
         assert!(!on_the_menu(&ui), "a touch at {x},{y}");
     }
     assert_eq!(ui.app().page().list().unwrap().title, "Settings");
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
 
     // Over a song, with the keys: where they are is to be seen.
     choose(&mut ui, "Songs");
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert!(matches!(ui.app().page(), Page::NowPlaying));
     ui.button(Button::Power, Press::Long);
@@ -144,7 +190,7 @@ fn the_screen_goes_off_by_itself_and_power_is_asked_about() {
         assert!(on_the_menu(&ui), "a swipe from {from:?}");
     }
     check(&ui, "power_menu", &mut failures);
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert!(matches!(ui.app().page(), Page::NowPlaying));
 
@@ -162,6 +208,17 @@ fn the_screen_goes_off_by_itself_and_power_is_asked_about() {
     tap(&mut ui, 120.0, 248.0);
     assert!(matches!(ui.app().page(), Page::Controls(_)));
     assert!(ui.frame() == panel, "the panel is as it was");
+    // Its volume bar stops at the limit, and shows that it does.
+    let volume = 24.0 + 8.0 + 128.0 + 8.0 + 28.0 + 8.0 + 14.0;
+    ui.touch(Touch::Down, 60.0, volume);
+    for x in [120.0, 230.0] {
+        ui.touch(Touch::Move, x, volume);
+        ui.advance(16);
+    }
+    assert_eq!(ui.app().player_state().volume, 30);
+    assert!(ui.frame() == panel, "nor does it go there under the finger");
+    ui.touch(Touch::Up, 230.0, volume);
+    settle(&mut ui);
 
     // With the screen off it comes on for it.
     ui.button(Button::Power, Press::Short);

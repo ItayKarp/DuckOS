@@ -1,0 +1,14 @@
+[package]
+name = "dacos-listen"
+description = "DACOS listens to a song: a small neural network, on the player itself, that turns how it sounds into 128 numbers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dacos-audio.workspace = true
+
+[build-dependencies]
+# As old as what `ring` asks for: nothing new in the lock file.
+cc = "1"

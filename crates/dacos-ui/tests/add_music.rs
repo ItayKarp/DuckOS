@@ -131,7 +131,7 @@ fn press_to(ui: &mut Ui, title: &str, button: Button) {
         if list(ui).rows[list(ui).focus].title == title {
             return;
         }
-        ui.button(button, Press::Short);
+        ui.walk(button, Press::Short);
         ui.advance(16);
     }
     panic!("never on {title}: {:?}", titles(ui));
@@ -189,13 +189,13 @@ fn songs_are_chosen_from_a_chat_and_downloaded() {
 
     // Home, with the buttons.
     let at = row(&ui, "Add Music").unwrap();
-    assert_eq!(titles(&ui)[at - 1..], ["Search", "Add Music", "Settings"]);
+    assert_eq!(titles(&ui)[at - 1..], ["Songs", "Add Music", "Settings"]);
     for _ in 0..at {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
     }
     pass(&mut ui, 50);
     pictures.check(&ui, "on_home");
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(titles(&ui), ["Telegram"]);
 
@@ -278,7 +278,7 @@ fn songs_are_chosen_from_a_chat_and_downloaded() {
     tap(&mut ui, x, y(2.0));
     pictures.check(&ui, "one_marked");
     press_to(&mut ui, "Copper", Button::Next);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     pass(&mut ui, 50);
     pictures.check(&ui, "two_marked");
     // The row at the top does it for the buttons, and the button at the
@@ -328,7 +328,7 @@ fn songs_are_chosen_from_a_chat_and_downloaded() {
     // Signed out from the phone: the chat goes, and its page says why.
     tap(&mut ui, 20.0, 40.0);
     press_to(&mut ui, "Add Music", Button::Next);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     choose(&mut ui, "Telegram");
     choose(&mut ui, "My Music Bot");

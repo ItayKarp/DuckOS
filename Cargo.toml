@@ -20,6 +20,7 @@ dacos-daily = { path = "crates/dacos-daily" }
 dacos-events = { path = "crates/dacos-events" }
 dacos-fetch = { path = "crates/dacos-fetch" }
 dacos-library = { path = "crates/dacos-library" }
+dacos-listen = { path = "crates/dacos-listen" }
 dacos-net = { path = "crates/dacos-net" }
 dacos-rec = { path = "crates/dacos-rec" }
 dacos-ui = { path = "crates/dacos-ui" }

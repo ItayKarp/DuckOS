@@ -7,6 +7,11 @@ use std::path::Path;
 
 /// How many bytes are free where `folder` is.
 pub fn free_on(folder: &Path) -> io::Result<u64> {
+    Ok(space_on(folder)?.0)
+}
+
+/// How many bytes are free where `folder` is, and how many there are in all.
+pub fn space_on(folder: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(folder.as_os_str().as_bytes())?;
     // SAFETY: zeroes are a valid `statvfs`, which is plain numbers, and the
@@ -19,7 +24,9 @@ pub fn free_on(folder: &Path) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     #[allow(clippy::unnecessary_cast)] // Their sizes differ between systems.
-    Ok(says.f_bavail as u64 * says.f_frsize as u64)
+    let bytes = |blocks: u64| blocks * says.f_frsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    Ok((bytes(says.f_bavail as u64), bytes(says.f_blocks as u64)))
 }
 
 /// Has the system forget what it remembers of a file: there is little memory,

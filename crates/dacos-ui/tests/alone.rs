@@ -96,8 +96,8 @@ fn the_battery_and_the_way_to_the_other_system() {
         pass(&mut ui, 600);
         assert!(matches!(ui.app().page(), Page::Power(_)));
         if ending.is_none() {
-            ui.button(Button::Next, Press::Short);
-            ui.button(Button::Next, Press::Short);
+            ui.walk(Button::Next, Press::Short);
+            ui.walk(Button::Next, Press::Short);
             pass(&mut ui, 100);
             check(&ui, "alone_menu", &mut failures);
         }

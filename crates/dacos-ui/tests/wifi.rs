@@ -77,14 +77,14 @@ fn a_password_is_typed_with_a_finger_and_with_the_buttons() {
     };
     let settings = home.rows.iter().position(|r| r.title == "Settings");
     for _ in 0..settings.unwrap() {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     for _ in 0..2 {
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         settle(&mut ui);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     for _ in 0..60 {
         ui.advance(100);
     }
@@ -148,15 +148,14 @@ fn a_password_is_typed_with_a_finger_and_with_the_buttons() {
     touch(&mut ui, Touch::Up, delete.0, delete.1);
     assert_eq!(typed(&ui), held, "lifting it takes no more");
 
-    // With the buttons: the first press shows where they are.
-    ui.button(Button::Next, Press::Short);
-    ui.button(Button::Next, Press::Short);
-    ui.button(Button::Play, Press::Short);
+    // Key by key, without a finger.
+    ui.walk(Button::Next, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     assert_eq!(typed(&ui), format!("{held}2"));
     ui.advance(16);
     check(&ui, "wifi_keyboard_buttons", &mut failures);
     for _ in 0..8 {
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
     }
     // Join, and the network is joined.
     tap(&mut ui, (220.0, 294.0));

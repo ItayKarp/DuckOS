@@ -13,6 +13,7 @@ dacos-daily.workspace = true
 dacos-events.workspace = true
 dacos-fetch.workspace = true
 dacos-library.workspace = true
+dacos-listen.workspace = true
 dacos-ui.workspace = true
 dacos-ui-model.workspace = true
 # The framebuffer calls of `dacos fbdemo`, and the local time zone.

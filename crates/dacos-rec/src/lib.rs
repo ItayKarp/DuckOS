@@ -1,4 +1,4 @@
-//! The DACOS recommender, v0: tags and listening history only (no audio analysis).
+//! The DACOS recommender: tags, listening history, and how the songs sound.
 //!
 //! Pure Rust with no OS dependencies beyond `std`, so the identical code runs
 //! on the player and in the Mac replay harness. The design, with the reasons
@@ -14,6 +14,8 @@
 //!     └───────► CoPlay::compute ──► BlendedSimilarity
 //!               (which artists are   (tags + co-play;
 //!                played together)     MetadataSimilarity is tags alone)
+//! how songs ───► Sound::compute ───────┘
+//! sound          (from the middle of this library)
 //! ```
 //!
 //! ```
@@ -48,8 +50,7 @@
 //! assert!(!today.mixes.is_empty());
 //! ```
 //!
-//! Not in v0 (see the roadmap in the design doc): audio similarity and
-//! style-based mix names, calibration on sub-styles, tempo/energy/key
+//! Not yet (see the roadmap in the design doc): style-based mix names, calibration on sub-styles, tempo/energy/key
 //! sequencing, track-level co-play, the per-track weekly exposure cap, the
 //! "listening days" fallback for an untrusted clock, and discovery.
 
@@ -63,6 +64,7 @@ pub mod reward;
 pub mod rng;
 pub mod scores;
 pub mod similarity;
+pub mod sound;
 
 pub use cluster::{ClusterParams, ClusterState, Slot};
 pub use coplay::{CoPlay, CoPlayParams};
@@ -73,3 +75,4 @@ pub use mix::{Mix, MixParams, Pick, Pool, Reason};
 pub use reward::{Outcome, Reward, RewardParams};
 pub use scores::{ScoreParams, Scores, TrackScore};
 pub use similarity::{BlendedSimilarity, MetadataSimilarity, Similarity};
+pub use sound::Sound;

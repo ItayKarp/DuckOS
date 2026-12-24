@@ -1,6 +1,8 @@
 //! Playback state as the interface sees it.
 
+use crate::balance::Balance;
 use crate::catalog::TrackId;
+use crate::equalizer::Curve;
 use crate::order::{Edit, GoesOn, Order, PlayMode};
 use crate::taste::Said;
 
@@ -18,7 +20,13 @@ pub struct PlayerState {
     /// How many after it were put in by hand, and are played before the
     /// rest of what was started (Up Next).
     pub up_next: usize,
+    /// The one that is on was put in by hand.
+    pub from_up_next: bool,
     pub mode: PlayMode,
+    /// The DAC receives exactly the samples that are stored in the file.
+    pub bit_perfect: bool,
+    /// Asked to stop at the end of the song that is on, and has not yet.
+    pub stops_after_song: bool,
 }
 
 /// What the interface needs from the audio engine. On the device this talks
@@ -83,6 +91,23 @@ pub trait Player {
     fn volume_by(&mut self, steps: i8);
     /// Sets it to a level, 0..=100: a finger on a volume bar.
     fn set_volume(&mut self, level: u8);
+    /// No louder than this from now on, whoever asks, and at once if it is
+    /// louder. It never makes it louder.
+    fn limit_volume(&mut self, most: u8);
+    /// How loud the left and the right side are to each other, from now on.
+    fn set_balance(&mut self, balance: Balance);
+    /// Plays the two sides together in both ears, or each in its own.
+    fn set_mono(&mut self, on: bool);
+    /// For how many seconds a song that ends and the next one are heard
+    /// together; 0 for not at all.
+    fn set_crossfade(&mut self, seconds: u8);
+    /// Gets quieter for so many milliseconds and then pauses; nothing takes
+    /// that back. Paused before, that is over.
+    fn fade_out(&mut self, _ms: Option<u32>) {}
+    /// Stops once at the end of a song, with the next one waiting.
+    fn stop_after_song(&mut self, _on: bool) {}
+    /// Raises and lowers parts of the sound from now on, or leaves it alone.
+    fn set_equalizer(&mut self, curve: Option<Curve>);
     /// Changes what comes after the track that is on, which plays on. It
     /// holds for the queues after this one too.
     fn set_mode(&mut self, _mode: PlayMode) {}
@@ -107,6 +132,11 @@ pub struct FakePlayer {
     playing: bool,
     staying: bool,
     volume: u8,
+    most: u8,
+    bit_perfect: bool,
+    stops: bool,
+    /// Until it has faded out.
+    fades_ms: Option<u32>,
 }
 
 impl Default for FakePlayer {
@@ -120,6 +150,10 @@ impl Default for FakePlayer {
             playing: false,
             staying: false,
             volume: 40,
+            most: 100,
+            bit_perfect: false,
+            stops: false,
+            fades_ms: None,
         }
     }
 }
@@ -127,6 +161,14 @@ impl Default for FakePlayer {
 impl FakePlayer {
     pub fn new() -> FakePlayer {
         FakePlayer::default()
+    }
+
+    /// One whose songs all reach the DAC as they are.
+    pub fn bit_perfect() -> FakePlayer {
+        FakePlayer {
+            bit_perfect: true,
+            ..FakePlayer::default()
+        }
     }
 }
 
@@ -171,7 +213,10 @@ impl Player for FakePlayer {
             queue_index: self.order.at(),
             queue_len: self.order.places().len(),
             up_next: self.order.up_next(),
+            from_up_next: self.order.from_up_next(),
             mode: self.order.mode(),
+            bit_perfect: self.bit_perfect && current.is_some(),
+            stops_after_song: self.stops,
         }
     }
 
@@ -228,6 +273,7 @@ impl Player for FakePlayer {
             self.play_again();
         } else if !self.queue.is_empty() {
             self.playing = !self.playing;
+            self.fades_ms = None;
         }
     }
 
@@ -237,6 +283,7 @@ impl Player for FakePlayer {
         } else {
             // End of the queue: stop on the last track.
             self.playing = false;
+            self.stops = false;
             self.position_ms = self.queue.get(self.order.index()).map_or(0, |&(_, d)| d);
         }
     }
@@ -271,11 +318,32 @@ impl Player for FakePlayer {
 
     fn volume_by(&mut self, steps: i8) {
         let v = i16::from(self.volume) + i16::from(steps) * VOLUME_STEP;
-        self.volume = v.clamp(0, 100) as u8;
+        self.volume = v.clamp(0, i16::from(self.most)) as u8;
     }
 
     fn set_volume(&mut self, level: u8) {
-        self.volume = level.min(100);
+        self.volume = level.min(self.most);
+    }
+
+    fn limit_volume(&mut self, most: u8) {
+        self.most = most.min(100);
+        self.volume = self.volume.min(self.most);
+    }
+
+    fn set_balance(&mut self, _balance: Balance) {}
+
+    fn set_mono(&mut self, _on: bool) {}
+
+    fn set_crossfade(&mut self, _seconds: u8) {}
+
+    fn set_equalizer(&mut self, _curve: Option<Curve>) {}
+
+    fn fade_out(&mut self, ms: Option<u32>) {
+        self.fades_ms = ms.filter(|_| self.playing);
+    }
+
+    fn stop_after_song(&mut self, on: bool) {
+        self.stops = on;
     }
 
     fn set_mode(&mut self, mode: PlayMode) {
@@ -303,6 +371,16 @@ impl Player for FakePlayer {
                 } else {
                     self.next();
                 }
+                if std::mem::take(&mut self.stops) {
+                    self.playing = false;
+                }
+            }
+        }
+        if let Some(ms) = &mut self.fades_ms {
+            *ms = ms.saturating_sub(elapsed_ms);
+            if *ms == 0 {
+                self.fades_ms = None;
+                self.playing = false;
             }
         }
     }

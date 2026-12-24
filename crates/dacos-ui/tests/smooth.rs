@@ -106,15 +106,15 @@ fn nothing_is_made_while_the_screen_moves() {
     }));
     ui.advance(16);
     // Songs.
-    ui.button(Button::Next, Press::Short);
-    ui.button(Button::Next, Press::Short);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Next, Press::Short);
+    ui.walk(Button::Next, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     rest(&mut ui);
 
     // A song whose cover comes 64 ms late: the list stays until it is there,
     // and then Now Playing comes up with it.
     let list = ui.frame().to_vec();
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     for _ in 0..4 {
         assert!(!ui.advance(16), "held");

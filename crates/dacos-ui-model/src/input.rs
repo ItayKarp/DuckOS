@@ -1,10 +1,11 @@
-//! Buttons first, touch as an accelerator.
+//! The keys are the music's, and the lists are the finger's.
 //!
-//! The device has six keys. Every screen must be fully usable with them, so
-//! all input is reduced to a small vocabulary of [`Command`]s and the mapping
-//! from key to command depends only on what kind of screen is showing.
-//! This is the default mapping of docs/software-architecture.md §11; it is a
-//! starting proposal to test with real thumbs.
+//! The device has six keys. Previous, Play and Next mean the same on every
+//! screen and with the screen off, so that they can be pressed without
+//! looking; nothing in a list moves by them (the owner, 2026-12-23: "it
+//! doesnt move in lists its purely for songs"). All input is reduced to a
+//! small vocabulary of [`Command`]s. The mapping is that of
+//! docs/software-architecture.md §11.
 
 /// The six physical keys of the Variations V1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,9 +38,87 @@ pub enum Context {
     ScreenOff,
 }
 
+/// Which keys do something while the screen is off. Power always does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DarkButtons {
+    #[default]
+    All,
+    Volume,
+    None,
+}
+
+impl DarkButtons {
+    pub const ALL: [DarkButtons; 3] = [DarkButtons::All, DarkButtons::Volume, DarkButtons::None];
+
+    /// Its name in Settings, and in the file it is kept in.
+    pub fn name(self) -> &'static str {
+        match self {
+            DarkButtons::All => "All Buttons",
+            DarkButtons::Volume => "Volume Only",
+            DarkButtons::None => "None",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<DarkButtons> {
+        Self::ALL.into_iter().find(|which| which.name() == name)
+    }
+
+    /// Whether this press is to do anything.
+    pub fn lets(self, button: Button, press: Press) -> bool {
+        match button {
+            Button::Power => true,
+            // Letting go ends what was begun while the screen was on.
+            _ if press == Press::Release => true,
+            Button::VolumeUp | Button::VolumeDown => self != DarkButtons::None,
+            Button::Previous | Button::Play | Button::Next => self == DarkButtons::All,
+        }
+    }
+}
+
+/// What pressing Play twice, quickly, does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DoublePress {
+    /// Two single presses, each at once.
+    #[default]
+    Off,
+    Like,
+    Shuffle,
+}
+
+impl DoublePress {
+    pub const ALL: [DoublePress; 3] = [DoublePress::Off, DoublePress::Like, DoublePress::Shuffle];
+
+    /// Its name in Settings, and in the file it is kept in.
+    pub fn name(self) -> &'static str {
+        match self {
+            DoublePress::Off => "Off",
+            DoublePress::Like => "Like Song",
+            DoublePress::Shuffle => "Shuffle",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<DoublePress> {
+        Self::ALL.into_iter().find(|which| which.name() == name)
+    }
+
+    pub(crate) fn command(self) -> Option<Command> {
+        match self {
+            DoublePress::Off => None,
+            DoublePress::Like => Some(Command::LikeOnly),
+            DoublePress::Shuffle => Some(Command::Shuffle),
+        }
+    }
+}
+
+/// The second press comes within this long after the first was let go. A
+/// single one waits for it that long, if two are to mean something.
+pub const DOUBLE_PRESS_MS: u32 = 350;
+
 /// Everything the interface can be asked to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Command {
+    /// Up, Down and Select go through a list row by row. No key has them:
+    /// see [`walk`].
     Up,
     Down,
     Select,
@@ -61,12 +140,17 @@ pub enum Command {
     PowerMenu,
     /// Likes the song that is on, or takes the like back. No key has it.
     Like,
+    /// Likes it, and never takes a like back: pressed in a pocket, there is
+    /// no telling which it would be. Play pressed twice may have it.
+    LikeOnly,
+    /// Shuffle, or in order again. Play pressed twice may have it.
+    Shuffle,
     /// Opens what can be said about the song that is on: like it, hide it,
     /// hide its artist, or keep it out of its mix. No key has it.
     SongMenu,
 }
 
-/// The default key mapping.
+/// What a key does.
 pub fn map(button: Button, press: Press, context: Context) -> Option<Command> {
     use Button::*;
     use Command as C;
@@ -82,31 +166,35 @@ pub fn map(button: Button, press: Press, context: Context) -> Option<Command> {
         // Whatever is on screen by then.
         (Previous | Next, Press::Release, _) => C::SeekDone,
 
-        // Lists: Previous / Next move the focus, Play selects, long Play goes back.
-        (Previous, Press::Short | Press::Repeat, Context::List) => C::Up,
-        (Next, Press::Short | Press::Repeat, Context::List) => C::Down,
-        (Play, Press::Short, Context::List) => C::Select,
-        (Play, Press::Long, Context::List) => C::Back,
-        (Previous | Next, Press::Long, Context::List) => return None,
-
-        // Now Playing and screen off: the same three keys are transport.
         (Previous, Press::Short, _) => C::PreviousTrack,
         (Next, Press::Short, _) => C::NextTrack,
         (Previous, Press::Long | Press::Repeat, _) => C::Seek(-10),
         (Next, Press::Long | Press::Repeat, _) => C::Seek(10),
         (Play, Press::Short, _) => C::PlayPause,
-        (Play, Press::Long, Context::NowPlaying) => C::Back,
+        (Play, Press::Long, Context::List | Context::NowPlaying) => C::Back,
         (Play, _, _) => return None,
+    })
+}
+
+/// Goes through lists without a finger: Previous and Next move the focus and
+/// Play chooses, and elsewhere the keys do what they do. For tests, and for
+/// the demos and measurements that run by themselves. The player's own keys
+/// go by [`map`].
+pub fn walk(button: Button, press: Press, context: Context) -> Option<Command> {
+    use Button::*;
+    Some(match (button, press, context) {
+        (Previous, Press::Short | Press::Repeat, Context::List) => Command::Up,
+        (Next, Press::Short | Press::Repeat, Context::List) => Command::Down,
+        (Play, Press::Short, Context::List) => Command::Select,
+        _ => return map(button, press, context),
     })
 }
 
 /// Hold a key this long for a long press.
 pub const LONG_PRESS_MS: u64 = 450;
-/// A key that acts on the way down starts repeating after this long …
+/// A held volume key starts repeating after this long.
 pub const REPEAT_DELAY_MS: u64 = 400;
-/// … at this interval.
-pub const REPEAT_EVERY_MS: u64 = 110;
-/// A held volume key speeds up: (held this long, a step this often). A tap
+/// It speeds up: (held this long, a step this often). A tap
 /// is one step and nothing more happens until [`REPEAT_DELAY_MS`]; then a
 /// few steps slow enough to count, and from about a second and a half on
 /// the scale runs: end to end in under four seconds.
@@ -116,16 +204,11 @@ pub const VOLUME_REPEAT: [(u64, u64); 3] = [(0, 120), (900, 60), (1_600, 25)];
 /// make it jump.
 const VOLUME_CATCH_UP: usize = 4;
 
-/// How often a key held for `held_for_ms` repeats.
-fn repeat_every(button: Button, held_for_ms: u64) -> u64 {
-    if !matches!(button, Button::VolumeUp | Button::VolumeDown) {
-        return REPEAT_EVERY_MS;
-    }
-    VOLUME_REPEAT
-        .iter()
-        .rev()
-        .find(|&&(from, _)| held_for_ms >= from)
-        .map_or(REPEAT_EVERY_MS, |&(_, every)| every)
+/// How often a volume key held for `held_for_ms` repeats.
+fn repeat_every(held_for_ms: u64) -> u64 {
+    let mut stages = VOLUME_REPEAT.iter().rev();
+    let stage = stages.find(|&&(from, _)| held_for_ms >= from);
+    stage.unwrap_or(&VOLUME_REPEAT[0]).1
 }
 
 /// Interval of repeats after a long press (seeking).
@@ -151,10 +234,8 @@ struct Held {
 
 /// Turns raw key-down and key-up edges into [`Press`]es.
 ///
-/// Keys that move something (volume everywhere, Previous and Next in lists)
-/// act the moment they go down and repeat while held, so the interface never
-/// waits for a release. Keys that have a long press (Play, Power, and the
-/// transport keys outside lists) act on release, or at the long-press
+/// The volume keys act the moment they go down and repeat while held. The
+/// others have a long press, and act on release or at the long-press
 /// threshold, whichever comes first.
 ///
 /// The caller supplies the time, so the same code runs on the device and in
@@ -164,9 +245,8 @@ pub struct PressDetector {
     held: [Option<Held>; 6],
 }
 
-fn acts_on_down(button: Button, context: Context) -> bool {
+fn acts_on_down(button: Button) -> bool {
     matches!(button, Button::VolumeUp | Button::VolumeDown)
-        || (context == Context::List && matches!(button, Button::Previous | Button::Next))
 }
 
 impl PressDetector {
@@ -182,12 +262,12 @@ impl PressDetector {
     }
 
     /// A key went down. Returns the press to act on now, if any.
-    pub fn down(&mut self, button: Button, now_ms: u64, context: Context) -> Option<Press> {
+    pub fn down(&mut self, button: Button, now_ms: u64) -> Option<Press> {
         let slot = Self::slot(button);
         if self.held[slot].is_some() {
             return None; // already down: ignore a duplicate edge
         }
-        let fired_on_down = acts_on_down(button, context);
+        let fired_on_down = acts_on_down(button);
         self.held[slot] = Some(Held {
             since_ms: now_ms,
             last_fire_ms: now_ms,
@@ -215,13 +295,13 @@ impl PressDetector {
             let button = BUTTONS[slot];
             let held_for = now_ms.saturating_sub(h.since_ms);
             let since_fire = now_ms.saturating_sub(h.last_fire_ms);
-            if matches!(button, Button::VolumeUp | Button::VolumeDown) {
+            if h.fired_on_down {
                 // Each step is due a set time after the one before it was
                 // due, not after it was noticed: the keys are looked at once
                 // a frame, which is slower than the fastest steps.
                 let mut steps = 0;
                 loop {
-                    let every = repeat_every(button, h.last_fire_ms - h.since_ms);
+                    let every = repeat_every(h.last_fire_ms - h.since_ms);
                     let next = (h.last_fire_ms + every).max(h.since_ms + REPEAT_DELAY_MS);
                     if now_ms < next {
                         break;
@@ -232,11 +312,6 @@ impl PressDetector {
                     }
                     h.last_fire_ms = next;
                     steps += 1;
-                    due.push((button, Press::Repeat));
-                }
-            } else if h.fired_on_down {
-                if held_for >= REPEAT_DELAY_MS && since_fire >= repeat_every(button, held_for) {
-                    h.last_fire_ms = now_ms;
                     due.push((button, Press::Repeat));
                 }
             } else if !h.long_fired {
@@ -266,28 +341,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_keys_act_on_the_way_down_and_repeat_while_held() {
-        let mut d = PressDetector::new();
-        assert_eq!(
-            d.down(Button::Next, 1_000, Context::List),
-            Some(Press::Short)
-        );
-        assert!(d.poll(1_300).is_empty(), "not held long enough to repeat");
-        assert_eq!(d.poll(1_400), vec![(Button::Next, Press::Repeat)]);
-        assert!(d.poll(1_450).is_empty(), "repeats are spaced out");
-        assert_eq!(d.poll(1_510), vec![(Button::Next, Press::Repeat)]);
-        assert_eq!(d.up(Button::Next), None, "it already acted");
-        assert!(!d.any_held());
-    }
-
-    #[test]
     fn play_acts_on_release_or_at_the_long_press_threshold() {
         let mut d = PressDetector::new();
-        assert_eq!(d.down(Button::Play, 0, Context::List), None);
+        assert_eq!(d.down(Button::Play, 0), None);
         assert!(d.poll(200).is_empty());
         assert_eq!(d.up(Button::Play), Some(Press::Short));
 
-        assert_eq!(d.down(Button::Play, 1_000, Context::List), None);
+        assert_eq!(d.down(Button::Play, 1_000), None);
         assert_eq!(d.poll(1_450), vec![(Button::Play, Press::Long)]);
         assert!(d.poll(2_500).is_empty(), "a long press fires once");
         assert_eq!(d.up(Button::Play), None, "no short press after a long one");
@@ -297,10 +357,10 @@ mod tests {
     fn transport_keys_skip_on_a_tap_and_seek_when_held() {
         let mut d = PressDetector::new();
         // A tap: skip, on release.
-        assert_eq!(d.down(Button::Next, 0, Context::NowPlaying), None);
+        assert_eq!(d.down(Button::Next, 0), None);
         assert_eq!(d.up(Button::Next), Some(Press::Short));
         // A hold: seek at the threshold, then keep seeking; never a skip.
-        assert_eq!(d.down(Button::Next, 1_000, Context::NowPlaying), None);
+        assert_eq!(d.down(Button::Next, 1_000), None);
         assert_eq!(d.poll(1_450), vec![(Button::Next, Press::Long)]);
         assert!(d.poll(1_600).is_empty());
         assert_eq!(d.poll(1_750), vec![(Button::Next, Press::Repeat)]);
@@ -312,21 +372,16 @@ mod tests {
     }
 
     #[test]
-    fn volume_acts_on_the_way_down_everywhere() {
+    fn volume_acts_on_the_way_down() {
         let mut d = PressDetector::new();
-        for ctx in [Context::List, Context::NowPlaying, Context::ScreenOff] {
-            assert_eq!(d.down(Button::VolumeUp, 0, ctx), Some(Press::Short));
-            assert_eq!(d.up(Button::VolumeUp), None);
-        }
+        assert_eq!(d.down(Button::VolumeUp, 0), Some(Press::Short));
+        assert_eq!(d.up(Button::VolumeUp), None);
     }
 
     #[test]
     fn a_held_volume_key_speeds_up() {
         let mut d = PressDetector::new();
-        assert_eq!(
-            d.down(Button::VolumeUp, 0, Context::NowPlaying),
-            Some(Press::Short)
-        );
+        assert_eq!(d.down(Button::VolumeUp, 0), Some(Press::Short));
         // Polled every 5 ms for seven seconds, as the device does.
         let mut steps_in_half = [0u32; 8];
         for now in (5..=4_000u64).step_by(5) {
@@ -341,25 +396,16 @@ mod tests {
         assert!(1 + steps_in_half.iter().sum::<u32>() > 100);
         // Let go and press again: it starts slowly again.
         d.up(Button::VolumeUp);
-        d.down(Button::VolumeUp, 7_100, Context::NowPlaying);
+        d.down(Button::VolumeUp, 7_100);
         assert!(d.poll(7_400).is_empty());
         assert_eq!(d.poll(7_500).len(), 1);
         assert!(d.poll(7_600).is_empty(), "120 ms apart at first");
-
-        // The list keys keep their one pace however long they are held.
-        let mut d = PressDetector::new();
-        d.down(Button::Next, 0, Context::List);
-        let mut steps = [0u32; 7];
-        for now in (5..=7_000u64).step_by(5) {
-            steps[((now - 1) / 1_000) as usize] += d.poll(now).len() as u32;
-        }
-        assert!(steps[1..].iter().all(|n| (9..=10).contains(n)), "{steps:?}");
     }
 
     /// How many steps a key held for `hold` ms makes, looked at every `look`.
     fn steps_when_held(hold: u64, look: u64) -> usize {
         let mut d = PressDetector::new();
-        d.down(Button::VolumeDown, 0, Context::List);
+        d.down(Button::VolumeDown, 0);
         let looks = (1..).map(|n| n * look).take_while(|&now| now <= hold);
         1 + looks.map(|now| d.poll(now).len()).sum::<usize>()
     }
@@ -378,7 +424,7 @@ mod tests {
         }
         // A frame that hangs is not made up for in one leap.
         let mut d = PressDetector::new();
-        d.down(Button::VolumeUp, 0, Context::List);
+        d.down(Button::VolumeUp, 0);
         for now in (5..=2_000).step_by(5) {
             d.poll(now);
         }
@@ -389,9 +435,9 @@ mod tests {
     #[test]
     fn duplicate_edges_are_ignored() {
         let mut d = PressDetector::new();
-        assert_eq!(d.down(Button::Next, 0, Context::List), Some(Press::Short));
-        assert_eq!(d.down(Button::Next, 5, Context::List), None);
-        assert_eq!(d.up(Button::Next), None);
+        assert_eq!(d.down(Button::Next, 0), None);
+        assert_eq!(d.down(Button::Next, 5), None);
+        assert_eq!(d.up(Button::Next), Some(Press::Short));
         assert_eq!(d.up(Button::Next), None, "already up");
     }
 
@@ -409,17 +455,19 @@ mod tests {
     }
 
     #[test]
-    fn lists_are_driven_by_previous_next_and_play() {
+    fn a_walk_goes_through_lists_and_leaves_the_rest_to_the_keys() {
         let l = Context::List;
-        assert_eq!(map(Button::Previous, Press::Short, l), Some(Command::Up));
-        assert_eq!(map(Button::Next, Press::Repeat, l), Some(Command::Down));
-        assert_eq!(map(Button::Play, Press::Short, l), Some(Command::Select));
-        assert_eq!(map(Button::Play, Press::Long, l), Some(Command::Back));
+        assert_eq!(walk(Button::Previous, Press::Short, l), Some(Command::Up));
+        assert_eq!(walk(Button::Next, Press::Repeat, l), Some(Command::Down));
+        assert_eq!(walk(Button::Play, Press::Short, l), Some(Command::Select));
+        assert_eq!(walk(Button::Play, Press::Long, l), Some(Command::Back));
+        let next = walk(Button::Next, Press::Short, Context::NowPlaying);
+        assert_eq!(next, Some(Command::NextTrack));
     }
 
     #[test]
-    fn the_same_keys_are_transport_on_now_playing_and_with_the_screen_off() {
-        for ctx in [Context::NowPlaying, Context::ScreenOff] {
+    fn previous_play_and_next_are_the_musics_on_every_screen() {
+        for ctx in [Context::List, Context::NowPlaying, Context::ScreenOff] {
             assert_eq!(
                 map(Button::Previous, Press::Short, ctx),
                 Some(Command::PreviousTrack)
@@ -438,10 +486,9 @@ mod tests {
                 Some(Command::Seek(-10))
             );
         }
-        assert_eq!(
-            map(Button::Play, Press::Long, Context::NowPlaying),
-            Some(Command::Back)
-        );
+        for ctx in [Context::List, Context::NowPlaying] {
+            assert_eq!(map(Button::Play, Press::Long, ctx), Some(Command::Back));
+        }
         assert_eq!(map(Button::Play, Press::Long, Context::ScreenOff), None);
     }
 

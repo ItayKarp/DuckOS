@@ -241,6 +241,48 @@ pub fn sheet(
     }
 }
 
+/// Writes one frame of a panel over the lower part of a screen, coming up or
+/// going down.
+///
+/// * `bare` is the screen without it, and `covered` the same with the panel in
+///   its place, from row `top` down, and the rest of it darkened by
+///   [`SHADE`].
+/// * `shown` is how far up the panel is: 0.0 not at all, 1.0 in its place.
+/// * The top `fixed_rows` rows (the status bar) are the same with both.
+///
+/// All three buffers are `width` pixels wide and the same length.
+pub fn cover(
+    out: &mut [u16],
+    bare: &[u16],
+    covered: &[u16],
+    width: usize,
+    top: usize,
+    shown: f32,
+    fixed_rows: usize,
+) {
+    debug_assert!(out.len() == bare.len() && out.len() == covered.len());
+    let shown = shown.clamp(0.0, 1.0);
+    let height = out.len() / width;
+    let top = top.min(height);
+    let edge = height - ((height - top) as f32 * shown).round() as usize;
+    let shade = (shown * SHADE * 32.0 + 0.5) as u32;
+    for (y, out) in out.chunks_exact_mut(width).enumerate() {
+        if y < fixed_rows {
+            out.copy_from_slice(&covered[y * width..(y + 1) * width]);
+        } else if y < edge {
+            for (out, &pixel) in out.iter_mut().zip(&bare[y * width..]) {
+                *out = mix(pixel, 0, shade);
+            }
+        } else {
+            let row = top + (y - edge);
+            out.copy_from_slice(&covered[row * width..(row + 1) * width]);
+        }
+    }
+}
+
+/// How dark the screen is beside such a panel, as `app.slint` draws it.
+const SHADE: f32 = 0.6;
+
 /// `a` and `b` mixed, `weight` parts of `b` in 32. Both are RGB565.
 ///
 /// The three colours are spread into one 32-bit word with room between them,
@@ -421,6 +463,22 @@ fn dissolve_by(out: &mut [u16], from: &[u16], to: &[u16], weight: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_covers_the_lower_part_and_darkens_the_rest() {
+        let bare = vec![0xffff; 4 * 10];
+        let covered: Vec<u16> = (0..40u16).collect();
+        let mut out = vec![0; 40];
+        cover(&mut out, &bare, &covered, 4, 6, 0.0, 1);
+        assert_eq!(out[..4], covered[..4], "the status bar");
+        assert_eq!(out[4..], bare[4..]);
+        // Half way up its upper edge is two rows below its place.
+        cover(&mut out, &bare, &covered, 4, 6, 0.5, 1);
+        assert!(out[4..32].iter().all(|&p| p != 0xffff && p > 0x7000));
+        assert_eq!(out[32..], covered[24..32]);
+        cover(&mut out, &bare, &covered, 4, 6, 1.0, 1);
+        assert_eq!(out[24..], covered[24..]);
+    }
 
     const W: usize = 8;
     const H: usize = 4;

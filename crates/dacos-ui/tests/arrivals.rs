@@ -12,7 +12,7 @@ use std::sync::mpsc::{Sender, channel};
 use dacos_ui::{Touch, Ui};
 use dacos_ui_model::catalog::{Album, AlbumId, Artist, Track};
 use dacos_ui_model::covers::{Cover, Covers, Sides, Size};
-use dacos_ui_model::{App, Arrival, Button, Catalog, Command, FakePlayer, Page, Press};
+use dacos_ui_model::{App, Arrival, Button, Catalog, Command, FakePlayer, Mixes, Page, Press};
 
 /// The album new songs are on.
 const NEW: AlbumId = 50;
@@ -105,7 +105,7 @@ fn settle(ui: &mut Ui) {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     settle(ui);
 }
 
@@ -146,11 +146,11 @@ fn first_row(ui: &Ui) -> String {
 fn come(send: &Sender<Arrival>, songs: &[&str], albums: &[AlbumId]) {
     let catalog = library(songs);
     let albums = albums.to_vec();
-    let new_day = false;
+    let mixes = Mixes::Same;
     let arrival = Arrival {
         catalog,
         albums,
-        new_day,
+        mixes,
     };
     send.send(arrival).unwrap();
 }
@@ -276,7 +276,7 @@ fn songs_come_in_without_disturbing_anything() {
             vec![mix],
         ),
         albums: Vec::new(),
-        new_day: true,
+        mixes: Mixes::NewDay,
     };
     ui.touch(Touch::Down, 120.0, 150.0);
     send.send(arrival).unwrap();

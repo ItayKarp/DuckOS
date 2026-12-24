@@ -68,15 +68,19 @@ impl Battery {
         }
     }
 
-    pub fn tick(&mut self, elapsed_ms: u32) {
+    /// Whether it was read just now.
+    pub fn tick(&mut self, elapsed_ms: u32) -> bool {
         if self.next_ms > elapsed_ms {
             self.next_ms -= elapsed_ms;
-            if self.gauge.changed() {
+            let changed = self.gauge.changed();
+            if changed {
                 self.read(false);
             }
+            changed
         } else {
             self.next_ms = EVERY_MS;
             self.read(true);
+            true
         }
     }
 

@@ -31,11 +31,11 @@ fn a_message_is_not_left_on_the_dark_screen() {
     ui.set_battery(82);
     // A song plays, and the listener is in Songs again.
     for _ in 0..6 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     pass(&mut ui, 400);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     pass(&mut ui, 400);
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     ui.command(Command::Back);
@@ -60,12 +60,12 @@ fn a_message_is_not_left_on_the_dark_screen() {
     let choose = |ui: &mut Ui, title: &str| {
         let (row, focus) = find(ui, title);
         for _ in focus..row {
-            ui.button(Button::Next, Press::Short);
+            ui.walk(Button::Next, Press::Short);
         }
         for _ in row..focus {
-            ui.button(Button::Previous, Press::Short);
+            ui.walk(Button::Previous, Press::Short);
         }
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         pass(ui, 400);
     };
     choose(&mut ui, "Settings");

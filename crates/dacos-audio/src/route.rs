@@ -26,12 +26,15 @@
 //!   through the new device once that takes sound. If the new one does not
 //!   come, the music stays where it is, paused, until it is asked for again.
 //!
-//! The level is given to both outputs every time, so whichever plays next
-//! is already at the level the listener set.
+//! Each output has a level of its own. Both are given every time, so
+//! whichever plays next is already at its level, and the main one stays at
+//! its own until the other has taken the sound.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+
+use dacos_ui_model::Balance;
 
 use crate::engine::{Output, Ready, Samples};
 
@@ -372,11 +375,24 @@ impl Output for Routed {
     }
 
     fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String> {
+        self.set_attenuations(attenuation, attenuation)
+    }
+
+    fn set_attenuations(&mut self, main: u8, other: u8) -> Result<(), String> {
         // Both, always: the one that is not playing is the one that plays
         // next, and it must not start at some older level.
-        let other = self.other.set_attenuation(attenuation);
-        self.main.set_attenuation(attenuation)?;
+        let other = self.other.set_attenuation(other);
+        self.main.set_attenuation(main)?;
         other
+    }
+
+    fn set_balance(&mut self, balance: Balance) {
+        self.main.set_balance(balance);
+        self.other.set_balance(balance);
+    }
+
+    fn on_main(&self) -> bool {
+        self.on == On::Main
     }
 
     fn pause(&mut self) -> Result<(), String> {
@@ -433,6 +449,10 @@ impl Output for Routed {
         }
         self.main.idle();
         self.other.idle();
+    }
+
+    fn exact(&self) -> bool {
+        self.on_main() && self.main.exact()
     }
 
     fn dropouts(&self) -> u32 {

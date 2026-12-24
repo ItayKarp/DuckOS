@@ -114,10 +114,10 @@ fn the_mode_button_and_names_that_scroll() {
     ui.set_status("9:07", 82);
     ui.advance(16);
     for _ in 0..2 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     // Into Songs, and the one called Yellow.
     let Page::List(songs) = ui.app().page() else {
@@ -125,14 +125,14 @@ fn the_mode_button_and_names_that_scroll() {
     };
     let yellow = songs.rows.iter().position(|r| r.title == "Yellow").unwrap();
     for _ in 0..yellow {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     // Paused, so that the time does not change the pictures.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     ui.advance(16);
     check(&ui, "mode_now_in_order", &mut failures);
     assert_eq!(
@@ -162,7 +162,7 @@ fn the_mode_button_and_names_that_scroll() {
     assert_eq!(*ui.app().page(), Page::NowPlaying);
 
     // The same on the mini player, where it neither pauses nor opens.
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     check(&ui, "mode_mini_in_order", &mut failures);
     tap(&mut ui, 169.0, 291.0);
@@ -216,7 +216,7 @@ fn the_mode_button_and_names_that_scroll() {
         assert!(!ui.is_animating(), "nothing waits for it");
         ui.advance(SCROLL_PIXEL_MS as u32 * 60);
         // Pausing lets it finish its round, and then all is still.
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         ui.advance(16);
         check(&ui, &format!("scroll_now_{name}_on_its_way"), &mut failures);
         for _ in 0..3_000 {
@@ -229,13 +229,13 @@ fn the_mode_button_and_names_that_scroll() {
         assert_eq!(frames_changed(&mut ui, 10_000), 0);
 
         // On the mini player too.
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         ui.advance(16);
-        ui.button(Button::Play, Press::Long);
+        ui.walk(Button::Play, Press::Long);
         settle(&mut ui);
         ui.advance(SCROLL_REST_MS as u32 + SCROLL_PIXEL_MS as u32 * 50);
         check(&ui, &format!("scroll_mini_{name}"), &mut failures);
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     assert!(failures.is_empty(), "{failures:#?}");

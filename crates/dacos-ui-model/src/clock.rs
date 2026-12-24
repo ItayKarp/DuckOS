@@ -269,6 +269,49 @@ impl Local {
     }
 }
 
+/// How the hours of a day are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hours {
+    #[default]
+    TwentyFour,
+    Twelve,
+}
+
+impl Hours {
+    /// The hour's figure alone: midnight and noon are 12 to those who count
+    /// to twelve.
+    fn figure(self, hour: u32) -> u32 {
+        match self {
+            Hours::TwentyFour => hour,
+            Hours::Twelve => (hour + 11) % 12 + 1,
+        }
+    }
+
+    /// An hour by itself, `20` or `8 PM`.
+    pub fn hour(self, hour: u32) -> String {
+        format!("{}{}", self.figure(hour), self.half(hour))
+    }
+
+    /// `20:15`, or `8:15 PM`.
+    pub fn time(self, hour: u32, minute: u32) -> String {
+        format!("{}{}", self.short(hour, minute), self.half(hour))
+    }
+
+    /// `20:15`, or `8:15`: for the status bar, where there is no room for
+    /// more, and where phones leave it out too.
+    pub fn short(self, hour: u32, minute: u32) -> String {
+        format!("{}:{minute:02}", self.figure(hour))
+    }
+
+    fn half(self, hour: u32) -> &'static str {
+        match self {
+            Hours::TwentyFour => "",
+            Hours::Twelve if hour < 12 => " AM",
+            Hours::Twelve => " PM",
+        }
+    }
+}
+
 /// How the clock stands. It changes once a minute, or when it is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct State {
@@ -292,8 +335,19 @@ impl State {
 
     /// `9:07`, or nothing from a clock that was never set.
     pub fn text(&self) -> Option<String> {
+        self.text_in(Hours::TwentyFour)
+    }
+
+    /// The same, or `9:07 AM`.
+    pub fn text_in(&self, hours: Hours) -> Option<String> {
         let Local { hour, minute, .. } = self.local();
-        self.is_set().then(|| format!("{hour}:{minute:02}"))
+        self.is_set().then(|| hours.time(hour, minute))
+    }
+
+    /// The same for the status bar.
+    pub fn short(&self, hours: Hours) -> Option<String> {
+        let Local { hour, minute, .. } = self.local();
+        self.is_set().then(|| hours.short(hour, minute))
     }
 }
 
@@ -448,5 +502,23 @@ mod tests {
         assert_eq!(clock.state().zone.as_deref(), Some("America/New_York"));
         clock.tick(60_000);
         assert_eq!(clock.state().text().as_deref(), Some("13:16"));
+    }
+
+    #[test]
+    fn hours_are_counted_to_twelve_or_to_twenty_four() {
+        for (hour, says) in [
+            (0, "12:05 AM"),
+            (1, "1:05 AM"),
+            (11, "11:05 AM"),
+            (12, "12:05 PM"),
+            (13, "1:05 PM"),
+            (23, "11:05 PM"),
+        ] {
+            assert_eq!(Hours::Twelve.time(hour, 5), says);
+            assert_eq!(Hours::TwentyFour.time(hour, 5), format!("{hour}:05"));
+        }
+        assert_eq!(Hours::Twelve.hour(20), "8 PM");
+        assert_eq!(Hours::Twelve.short(20, 15), "8:15");
+        assert_eq!(Hours::TwentyFour.hour(20), "20");
     }
 }

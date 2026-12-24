@@ -65,11 +65,11 @@ fn a_twenty_thousand_track_library() {
         _ => unreachable!(),
     };
     for _ in 0..songs_at {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
     }
     ui.advance(16);
     let t = Instant::now();
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     println!(
         "open Songs       {:>8.1} ms",
         t.elapsed().as_secs_f64() * 1e3
@@ -86,7 +86,7 @@ fn a_twenty_thousand_track_library() {
     let t = Instant::now();
     let steps = 200;
     for _ in 0..steps {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     println!(

@@ -149,6 +149,9 @@ if [ -e "$RESTS" ]; then
 	rm -f "$RESTS"
 	(bt_suspend; bt_resume) > /dev/null 2>&1 &
 fi
+# If it crashed while it held the charging, the battery would never fill.
+CHARGER=${DACOS_CHARGER:-/sys/class/power_supply/axp_battery/charger}
+[ -w "$CHARGER" ] && echo 1 > "$CHARGER"
 # However DACOS ended, the screen is on for what comes next.
 FB=/sys/class/graphics/fb0/blank
 LIGHT=/sys/class/backlight/backlight_pwm0/brightness

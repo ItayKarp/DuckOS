@@ -3,11 +3,13 @@
 use std::path::Path;
 
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{
+    CODEC_TYPE_NULL, CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_MULAW, DecoderOptions,
+};
 use symphonia::core::errors::Error;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
@@ -23,6 +25,11 @@ pub struct Format {
     pub bits: u16,
     /// Samples for each channel in the whole file, if the file says.
     pub frames: Option<u64>,
+    /// The samples given out are those that are stored in the file, every
+    /// bit of them. Not of a lossy file, which stores none; nor of one with
+    /// more than 24 bits, which loses the rest; nor of one that was found
+    /// to be damaged, from there on.
+    pub exact: bool,
 }
 
 impl Format {
@@ -36,10 +43,50 @@ impl Format {
     }
 }
 
+/// Where on which album a song says it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Place {
+    album: String,
+    /// The album's artist, if the file says.
+    artist: String,
+    /// 0 if the file does not say.
+    disc: u32,
+    number: u32,
+}
+
+impl Place {
+    fn read(&mut self, tags: &MetadataRevision) {
+        for tag in tags.tags() {
+            let value = tag.value.to_string();
+            // Some are filled up with zeros.
+            let value = value.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+            // "3", or "3/12".
+            let number = value.split('/').next().and_then(|n| n.trim().parse().ok());
+            match tag.std_key {
+                Some(StandardTagKey::DiscNumber) => self.disc = number.unwrap_or(0),
+                Some(StandardTagKey::TrackNumber) => self.number = number.unwrap_or(0),
+                Some(StandardTagKey::Album) => self.album = value.to_string(),
+                Some(StandardTagKey::AlbumArtist) => self.artist = value.to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    fn leads_to(&self, next: &Place) -> bool {
+        let disc = self.disc.max(1);
+        !self.album.is_empty()
+            && (&self.album, &self.artist) == (&next.album, &next.artist)
+            && self.number > 0
+            && ((next.disc.max(1), next.number) == (disc, self.number + 1)
+                || (next.disc, next.number) == (disc + 1, 1))
+    }
+}
+
 pub struct Decoder {
     reader: Box<dyn FormatReader>,
     decoder: Box<dyn symphonia::core::codecs::Decoder>,
     track: u32,
+    place: Place,
     format: Format,
     narrow: Option<SampleBuffer<i16>>,
     wide: Option<SampleBuffer<i32>>,
@@ -58,7 +105,7 @@ impl Decoder {
         if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(extension);
         }
-        let probed = symphonia::default::get_probe()
+        let mut probed = symphonia::default::get_probe()
             .format(
                 &hint,
                 stream,
@@ -72,7 +119,16 @@ impl Decoder {
                 &MetadataOptions::default(),
             )
             .map_err(|e| format!("{}: not a file this can play ({e})", path.display()))?;
-        let reader = probed.format;
+        let mut place = Place::default();
+        if let Some(tags) = probed.metadata.get()
+            && let Some(tags) = tags.current()
+        {
+            place.read(tags);
+        }
+        let mut reader = probed.format;
+        if let Some(tags) = reader.metadata().current() {
+            place.read(tags);
+        }
         let track = reader
             .tracks()
             .iter()
@@ -84,6 +140,7 @@ impl Decoder {
             .map_err(|e| format!("{}: no decoder for it ({e})", path.display()))?;
         let mut this = Decoder {
             track: track.id,
+            place,
             reader,
             decoder,
             format: Format {
@@ -91,6 +148,8 @@ impl Decoder {
                 channels: params.channels.map_or(0, |c| c.count() as u16),
                 bits: params.bits_per_sample.unwrap_or(16) as u16,
                 frames: params.n_frames,
+                exact: matches!(params.bits_per_sample, Some(1..=24))
+                    && ![CODEC_TYPE_PCM_ALAW, CODEC_TYPE_PCM_MULAW].contains(&params.codec),
             },
             narrow: None,
             wide: None,
@@ -110,6 +169,12 @@ impl Decoder {
 
     pub fn format(&self) -> Format {
         self.format
+    }
+
+    /// Whether `next` comes right after this song on the same album, by what
+    /// the two files say.
+    pub fn leads_to(&self, next: &Decoder) -> bool {
+        self.place.leads_to(&next.place)
     }
 
     /// Goes to `position_ms`, as near as the file lets it without reading
@@ -164,7 +229,10 @@ impl Decoder {
             let decoded = match self.decoder.decode(&packet) {
                 Ok(decoded) => decoded,
                 // A damaged packet is skipped, as a CD player skips a scratch.
-                Err(Error::DecodeError(_)) => continue,
+                Err(Error::DecodeError(_)) => {
+                    self.format.exact = false;
+                    continue;
+                }
                 Err(e) => return Err(format!("decoding: {e}")),
             };
             if decoded.frames() == 0 {
@@ -186,6 +254,7 @@ impl Decoder {
             ) {
                 // Floating point out of the decoder: a lossy format.
                 self.format.bits = 16;
+                self.format.exact = false;
             }
             let capacity = decoded.capacity() as u64;
             if self.format.wide() {

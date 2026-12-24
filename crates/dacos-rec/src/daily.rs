@@ -162,7 +162,14 @@ pub fn build_daily<S: Similarity>(
             albums,
         })
         .collect();
-    let mut mixes = mix::build_mixes(lib, scores, sim, &inputs, recent, day, &params.mix);
+    // Before there is anything known, nothing can be kept to what is.
+    let no_most = MixParams {
+        unheard_most: 1.0,
+        heard_most: 1.0,
+        ..params.mix.clone()
+    };
+    let mix_params = if cold { &no_most } else { &params.mix };
+    let mut mixes = mix::build_mixes(lib, scores, sim, &inputs, recent, day, mix_params);
     mixes.extend(fresh::build(
         lib,
         scores,

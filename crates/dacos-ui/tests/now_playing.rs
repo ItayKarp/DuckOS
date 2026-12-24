@@ -31,11 +31,11 @@ fn the_three_blocks_answer_wherever_they_are_touched() {
     ui.advance(16);
     // Home lists four mixes, then Artists, Albums and Songs: a song.
     for _ in 0..6 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     for _ in 0..2 {
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         settle(&mut ui);
     }
     assert_eq!(*ui.app().page(), Page::NowPlaying);

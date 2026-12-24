@@ -20,8 +20,10 @@ const FOOT: &str = "end";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Last {
-    /// 0 to 100.
+    /// 0 to 100, of the headphone sockets.
     pub volume: u8,
+    /// The same for Bluetooth. `None` from a DACOS that had one for both.
+    pub bluetooth: Option<u8>,
     pub mode: PlayMode,
     pub from: PlayedFrom,
     /// The queue. Empty if nothing had been played.
@@ -51,8 +53,11 @@ impl Last {
             PlayedFrom::Album => "album".to_string(),
             PlayedFrom::Mix(slot) => format!("mix {slot}"),
         };
+        let bluetooth = self
+            .bluetooth
+            .map_or(String::new(), |level| format!("bluetooth {level}\n"));
         format!(
-            "{HEAD}\nvolume {}\nmode {}\nfrom {from}\nat {}\nposition {}\ntracks {}\norder {}\nup {} {}\n{FOOT}\n",
+            "{HEAD}\nvolume {}\n{bluetooth}mode {}\nfrom {from}\nat {}\nposition {}\ntracks {}\norder {}\nup {} {}\n{FOOT}\n",
             self.volume,
             self.mode.name(),
             self.at,
@@ -76,6 +81,9 @@ impl Last {
             let (name, value) = line.split_once(' ').unwrap_or((line, ""));
             match name {
                 "volume" => last.volume = value.parse().ok().filter(|&v| v <= 100)?,
+                "bluetooth" => {
+                    last.bluetooth = Some(value.parse().ok().filter(|&v| v <= 100)?);
+                }
                 "mode" => last.mode = PlayMode::named(value)?,
                 "from" => {
                     last.from = match value.split_once(' ') {
@@ -107,6 +115,12 @@ impl Last {
             return None;
         }
         Some(last)
+    }
+
+    /// The volume over Bluetooth.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn over_bluetooth(&self) -> u8 {
+        self.bluetooth.unwrap_or(self.volume)
     }
 
     /// The record at `path`. The one being written when the power went is
@@ -227,6 +241,7 @@ mod tests {
     fn record() -> Last {
         Last {
             volume: 34,
+            bluetooth: Some(21),
             mode: PlayMode::Shuffle,
             from: PlayedFrom::Mix(2),
             tracks: [50, 60, 70, 80].into(),
@@ -259,6 +274,16 @@ mod tests {
             ..record()
         };
         assert_eq!(Last::parse(&from_up_next.to_text()), Some(from_up_next));
+
+        // One from when there was one volume for everything.
+        let one = record().to_text().replace("bluetooth 21\n", "");
+        assert_eq!(
+            Last::parse(&one),
+            Some(Last {
+                bluetooth: None,
+                ..record()
+            })
+        );
 
         // One from before there was Up Next.
         let old = record().to_text().replace("up 1 0\n", "added 1 3\n");

@@ -1,13 +1,13 @@
 //! How alike two tracks or two albums are, on a 0..=1 scale.
 //!
-//! v0 has no audio analysis, so similarity comes from tags
-//! ([`MetadataSimilarity`]) and from which artists are played together
-//! ([`BlendedSimilarity`], which adds [`CoPlay`] to the tags). v1 adds an
-//! implementation backed by the 64-d int8 vectors the Mac companion writes;
-//! clustering and mix building only see the [`Similarity`] trait.
+//! It comes from tags ([`MetadataSimilarity`]), and in [`BlendedSimilarity`]
+//! also from which artists are played together ([`CoPlay`]) and from how the
+//! songs sound ([`Sound`]), as far as either is known. Clustering and mix
+//! building only see the [`Similarity`] trait.
 
 use crate::coplay::CoPlay;
 use crate::library::{Album, GenreId, Library};
+use crate::sound::Sound;
 
 pub trait Similarity {
     /// Similarity of two tracks, by track index.
@@ -103,7 +103,8 @@ impl Similarity for MetadataSimilarity<'_> {
     }
 }
 
-/// Tags and co-play together (docs/recommendation-engine.md §2.4 and §4.1).
+/// Tags, co-play and sound together (docs/recommendation-engine.md §2.4 and
+/// §4.1).
 ///
 /// **Albums** are compared on every kind of evidence there is for the pair,
 /// and the weights of the kinds that are missing drop out:
@@ -114,6 +115,7 @@ impl Similarity for MetadataSimilarity<'_> {
 /// | Genre tags (cosine) | 0.6 | both albums are tagged |
 /// | Release years | 0.1 | both have a year, and both are tagged or neither is |
 /// | Played together | 0.4 × confidence | different artists, both heard in enough sessions |
+/// | Sound | 0.8 | songs of both were listened to |
 ///
 /// So in a library without tags two albums by different artists are as alike
 /// as their artists are played together, and two albums by one artist are
@@ -123,17 +125,47 @@ impl Similarity for MetadataSimilarity<'_> {
 /// out. With the genres missing they would be most of the evidence, and an
 /// untagged album would look like every tagged album of its decade.
 ///
+/// Genre tags are coarse ("Rock") and often missing or wrong, so sound counts
+/// for more. Music that has nothing in common with an album but the genre
+/// falls behind music that sounds like it without the tag.
+///
 /// **Tracks** by different artists get the tag score plus up to 0.4 for
-/// co-play, which keeps them below two tracks by one artist (0.8).
+/// co-play and up to 0.6 for sound, which also takes away: a song that shares
+/// the genre and sounds like something else is no match. They stay below two
+/// tracks by one artist (0.8).
 #[derive(Debug, Clone)]
 pub struct BlendedSimilarity<'a> {
     lib: &'a Library,
     pub meta: MetadataSimilarity<'a>,
     coplay: &'a CoPlay,
+    sound: Option<&'a Sound>,
     /// Weight of co-play between albums, at full confidence.
     pub album_coplay: f32,
     /// Most that co-play adds between two tracks.
     pub track_coplay: f32,
+    /// Weight of sound between albums.
+    pub album_sound: f32,
+    /// Most that sound adds between two tracks, or takes away.
+    pub track_sound: f32,
+}
+
+/// How alike albums are that sound as alike as this (see [`Sound::album`]):
+/// music that has nothing in common is a little above 0 by chance, and two
+/// albums by one artist are seldom above 0.8.
+fn album_likeness(cosine: f32) -> f32 {
+    ((cosine - 0.1) / 0.7).clamp(0.0, 1.0)
+}
+
+/// The same for two tracks. The bar is higher: a track is compared with every
+/// track that defines a mix, and the closest of thirty is far above 0 by
+/// chance. Without a tag in common it takes a cosine of 0.5 to get into a mix
+/// (`MixParams::min_similarity`). Below 0.35 it counts against them.
+///
+/// Set on the owner's library (2026-12-23): the mixes are as much of a piece
+/// as without sound, and have two thirds more songs. A lower bar put rap
+/// into the jazz mix.
+fn track_likeness(cosine: f32) -> f32 {
+    ((cosine - 0.35) / 0.45).clamp(-1.0, 1.0)
 }
 
 impl<'a> BlendedSimilarity<'a> {
@@ -142,9 +174,18 @@ impl<'a> BlendedSimilarity<'a> {
             lib,
             meta: MetadataSimilarity::new(lib),
             coplay,
+            sound: None,
             album_coplay: 0.4,
             track_coplay: 0.4,
+            album_sound: 0.8,
+            track_sound: 0.6,
         }
+    }
+
+    /// With how the songs sound.
+    pub fn with_sound(mut self, sound: &'a Sound) -> Self {
+        self.sound = Some(sound);
+        self
     }
 }
 
@@ -155,13 +196,14 @@ impl Similarity for BlendedSimilarity<'_> {
         if artist_a == artist_b {
             return tags;
         }
-        match self.coplay.artists(artist_a, artist_b) {
-            Some((together, confidence)) => {
-                // Stays just under two tracks by one artist.
-                (tags + self.track_coplay * confidence * together).min(self.meta.same_artist - 0.01)
-            }
-            None => tags,
-        }
+        let coplay = match self.coplay.artists(artist_a, artist_b) {
+            Some((together, confidence)) => self.track_coplay * confidence * together,
+            None => 0.0,
+        };
+        let sound = self.sound.and_then(|s| s.track(a, b));
+        let sound = sound.map_or(0.0, |cosine| self.track_sound * track_likeness(cosine));
+        // Stays just under two tracks by one artist.
+        (tags + coplay + sound).clamp(0.0, self.meta.same_artist - 0.01)
     }
 
     fn album(&self, a: usize, b: usize) -> f32 {
@@ -188,6 +230,10 @@ impl Similarity for BlendedSimilarity<'_> {
         {
             weight += self.album_coplay * confidence;
             sum += self.album_coplay * confidence * together;
+        }
+        if let Some(cosine) = self.sound.and_then(|s| s.album(a, b)) {
+            weight += self.album_sound;
+            sum += self.album_sound * album_likeness(cosine);
         }
         if weight > 0.0 { sum / weight } else { 0.0 }
     }
@@ -380,6 +426,40 @@ mod tests {
             for value in [same_genre_together, same_genre_apart, other_genre_together] {
                 assert!((0.0..=1.0).contains(&value));
             }
+        }
+
+        #[test]
+        fn sound_brings_untagged_music_together_and_keeps_strangers_apart() {
+            let l = crate::sound::tests::library();
+            let (none, sound) = (CoPlay::none(&l), crate::sound::tests::sound(&l));
+            let deaf = BlendedSimilarity::new(&l, &none);
+            let s = BlendedSimilarity::new(&l, &none).with_sound(&sound);
+            // Without tags and listening nothing was known of two artists.
+            assert_eq!((deaf.album(0, 1), deaf.track(0, 5)), (0.0, 0.0));
+            assert!(s.album(0, 1) > 0.6, "{}", s.album(0, 1));
+            assert!(s.track(0, 5) > 0.4 && s.track(0, 5) < 0.8);
+            assert_eq!((s.album(0, 5), s.track(0, 27)), (0.0, 0.0));
+            // The last artist was not listened to: as before.
+            for other in [0, 5] {
+                assert_eq!(s.album(7, other), deaf.album(7, other));
+            }
+            assert_eq!(s.track(36, 0), deaf.track(36, 0));
+            assert_eq!((s.track(0, 1), s.album(2, 2)), (1.0, 1.0));
+
+            // One genre for all of them: sound tells them apart.
+            let tagged: Vec<Track> = l
+                .tracks()
+                .iter()
+                .map(|t| Track {
+                    genres: [3, 0, 0],
+                    ..*t
+                })
+                .collect();
+            let l = Library::new(tagged);
+            let (none, sound) = (CoPlay::none(&l), crate::sound::tests::sound(&l));
+            let s = BlendedSimilarity::new(&l, &none).with_sound(&sound);
+            assert!(s.album(0, 1) > s.album(0, 7) && s.album(0, 7) > s.album(0, 5));
+            assert!(s.track(0, 5) > s.track(0, 36) && s.track(0, 36) > s.track(0, 27));
         }
 
         #[test]

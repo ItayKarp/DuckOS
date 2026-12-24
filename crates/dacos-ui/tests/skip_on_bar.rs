@@ -122,7 +122,7 @@ fn settle(ui: &mut Ui) {
 }
 
 fn press(ui: &mut Ui, button: Button, press: Press) {
-    ui.button(button, press);
+    ui.walk(button, press);
     settle(ui);
 }
 
@@ -319,7 +319,7 @@ fn a_swipe_on_the_mini_player_skips_and_only_it_slides() {
     assert_eq!((at(&ui), ui.app().depth()), (3, depth - 1));
 
     // A list on its way in is not cut short: the song changes in its place.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     ui.advance(16);
     swipe_and_hold(&mut ui, (170.0, Y), (120.0, Y));
     let old = ui.frame().to_vec();

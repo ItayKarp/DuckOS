@@ -39,6 +39,7 @@ use dacos_daily::{CardCovers, Params, RefreshOptions, Sources, demo, local_day, 
 use dacos_events::{Event, Reader};
 use dacos_library::LibIndex;
 use dacos_ui::{Boot, HEIGHT, Touch, Ui, WIDTH, rgb565_to_rgb888};
+use dacos_ui_model::charging::{Charger, Habit};
 use dacos_ui_model::{
     AddMusic, App, Button, Catalog, FakeAddMusic, FakeBluetooth, FakeClock, FakePlayer,
     FakeUpdates, FakeWifi, PressDetector,
@@ -354,6 +355,44 @@ fn to_window(pixels: &mut [u32], frame: &[u16], brightness: u8) {
     }
 }
 
+/// A computer's battery is not DACOS's.
+struct NoCharger;
+
+impl Charger for NoCharger {
+    fn allow(&mut self, _: bool) {}
+}
+
+/// A made-up listener, who listens from 18:00 to 21:00.
+fn evenings(now: u32, offset_s: i32) -> Habit {
+    let local = i64::from(now) + i64::from(offset_s);
+    let midnight = (local - local.rem_euclid(86_400) - i64::from(offset_s)) as u32;
+    let plays = (1..=14).map(|day| (midnight - day * 86_400 + 18 * 3_600, 3 * 3_600));
+    Habit::of(plays, now, offset_s)
+}
+
+/// Looked through in two seconds, and never anything new on it.
+#[derive(Default)]
+struct FakeCard(Option<Instant>);
+
+impl dacos_ui_model::Arrivals for FakeCard {
+    fn take(&mut self) -> Option<dacos_ui_model::Arrival> {
+        None
+    }
+
+    fn can_look(&self) -> bool {
+        true
+    }
+
+    fn look(&mut self) {
+        self.0 = Some(Instant::now());
+    }
+
+    fn looked(&mut self) -> Option<dacos_ui_model::Looked> {
+        self.0.take_if(|since| since.elapsed().as_secs() >= 2)?;
+        Some(dacos_ui_model::Looked::Found(Default::default()))
+    }
+}
+
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // The radio is invented too: it finds a few made-up devices.
     let (catalog, covers) = load(&options)?;
@@ -365,8 +404,40 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .with_clock(Box::new(FakeClock::new(now, utc_offset_s(now))))
         .with_brightness(100)
         .with_version(env!("CARGO_PKG_VERSION"))
+        .with_space(Box::new(|| {
+            Some(dacos_ui_model::Space {
+                free: 74_200_000_000,
+                all: 255_800_000_000,
+            })
+        }))
         .with_screen_off_after(Some(30), Box::new(|_| ()))
         .with_song_staying(true, Box::new(|_| ()))
+        .with_sleep_timer()
+        .with_reset()
+        .with_arrivals(Box::new(FakeCard::default()))
+        .with_dark_buttons(Default::default(), Box::new(|_| ()))
+        .with_double_press(dacos_ui_model::DoublePress::Like, Box::new(|_| ()))
+        .with_power_off_after(Some(1_800), Box::new(|_| ()))
+        .with_battery_percentage(true, Box::new(|_| ()))
+        .with_hours(Default::default(), Box::new(|_| ()))
+        .with_charge_limit(
+            Default::default(),
+            evenings(now, utc_offset_s(now)),
+            Box::new(NoCharger),
+            Box::new(|_| ()),
+        )
+        .with_text_size(Default::default(), Box::new(|_| ()))
+        .with_accent(Default::default(), Box::new(|_| ()))
+        .with_adventurousness(Default::default(), Box::new(|_| ()))
+        .with_volume_limit(100, Box::new(|_| ()))
+        .with_start_volume(None, Box::new(|_| ()))
+        .with_balance(Default::default(), Box::new(|_| ()))
+        .with_dac_filter(Default::default(), Box::new(|_| ()))
+        .with_equalizer(Default::default(), Box::new(|_| ()))
+        .with_mono(false, Box::new(|_| ()))
+        .with_crossfade(0, Box::new(|_| ()))
+        .with_next_album(false, Box::new(|_| ()))
+        .with_nos(false, Box::new(|_| ()))
         .with_wifi(Box::new(FakeWifi::new()))
         .with_updates(Box::new(FakeUpdates::new()))
         .with_add_music(add_music(&options)?)
@@ -456,7 +527,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             if let Some(&(_, button)) = KEYS.iter().find(|(k, _)| *k == key)
-                && let Some(press) = detector.down(button, now_ms, ui.app().context())
+                && let Some(press) = detector.down(button, now_ms)
             {
                 ui.button(button, press);
             }

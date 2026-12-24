@@ -101,6 +101,8 @@ pub enum Wanted {
     Password,
     /// Something of the library.
     Search,
+    /// The name of a preset of the equaliser.
+    Preset,
 }
 
 impl Wanted {
@@ -112,6 +114,7 @@ impl Wanted {
             Wanted::Code => 5..=8,
             Wanted::Password => 1..=100,
             Wanted::Search => 1..=60,
+            Wanted::Preset => 1..=crate::equalizer::NAME,
         }
     }
 
@@ -122,6 +125,7 @@ impl Wanted {
             Wanted::Phone => "Phone number",
             Wanted::Code => "Code",
             Wanted::Search => "Search",
+            Wanted::Preset => "Name",
         }
     }
 
@@ -130,6 +134,7 @@ impl Wanted {
         match self {
             Wanted::Network => "Join",
             Wanted::Search => "Search",
+            Wanted::Preset => "Save",
             _ => "Next",
         }
     }
@@ -141,6 +146,7 @@ impl Wanted {
             Wanted::Code => "Sent to your other devices",
             Wanted::Password => "Your two-step password",
             Wanted::Search => "Artists, albums and songs",
+            Wanted::Preset => "Such as Gym, or your headphones",
         }
     }
 }
@@ -188,6 +194,7 @@ impl Keyboard {
             Wanted::Code => ("", Layer::Numbers),
             Wanted::Network | Wanted::Password => ("", Layer::default()),
             Wanted::Search => ("", Layer::Find),
+            Wanted::Preset => ("", Layer::Upper),
         };
         Keyboard {
             wanted,
@@ -202,12 +209,19 @@ impl Keyboard {
         }
     }
 
+    /// With something typed already, to be changed.
+    pub fn with_text(mut self, text: &str) -> Keyboard {
+        self.text = text.to_string();
+        self.layer = Layer::Lower;
+        self
+    }
+
     /// The line under what is typed.
     pub fn hint(&self) -> &str {
         match self.wanted {
             _ if self.busy => "One moment…",
             _ if !self.note.is_empty() => &self.note,
-            Wanted::Network if self.can_join() => "",
+            Wanted::Network | Wanted::Preset if self.can_join() => "",
             wanted => wanted.hint(),
         }
     }

@@ -6,7 +6,11 @@
 //! is handed the result and swaps it in between two frames.
 //!
 //! The same thread builds the mixes of a new day, at 04:00 or as soon after it
-//! as the player is awake and its clock is right.
+//! as the player is awake and its clock is right, and those of the same day
+//! again when Settings asks for more or less new music in them.
+//!
+//! It looks through the whole card when Settings asks for it, for songs that
+//! were copied there, or taken away.
 //!
 //! It is told of songs by the queue of downloads, and with `dacos add`, which
 //! leaves their names in a file in the player's memory.
@@ -16,15 +20,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use dacos_daily::{Ids, SharedSources, Sources, Today, catalog_with, local_day};
-use dacos_library::{LibIndex, take_in};
+use dacos_library::{LibIndex, LibTrack, ScanOptions, scan, take_in};
 use dacos_ui_model::catalog::{AlbumId, TrackId};
-use dacos_ui_model::{Arrival, Arrivals, Catalog};
+use dacos_ui_model::{Adventurousness, Arrival, Arrivals, Catalog, Found, Looked, Mixes};
 
 use crate::playlog::{self, CLOCK_FLOOR};
 use crate::run::todays_mixes;
@@ -55,6 +59,8 @@ pub struct Library {
     pub ids: Ids,
     /// Seconds local time is ahead of UTC.
     pub ahead: Arc<AtomicI32>,
+    /// How new the mixes are to be, as Settings has it now.
+    pub asked: Arc<Mutex<Adventurousness>>,
 }
 
 /// The library with new songs in it, or a new day's mixes.
@@ -95,23 +101,87 @@ impl Library {
         let on = |&track: &TrackId| catalog.track(track).map(|t| t.album);
         let albums: HashSet<_> = taken.iter().filter_map(on).collect();
         let albums = albums.into_iter().collect();
-        Ok(Some(self.news(&index, catalog, albums, false)))
+        Ok(Some(self.news(&index, catalog, albums, Mixes::Same)))
     }
 
-    fn news(
-        &self,
-        index: &LibIndex,
-        catalog: Catalog,
-        albums: Vec<AlbumId>,
-        new_day: bool,
-    ) -> News {
+    /// Looks through the card, as at a start, and keeps the index. Nothing to
+    /// be shown if all is as it was.
+    ///
+    /// Whatever goes wrong, the library stays as it is.
+    fn look(&mut self, now: u32) -> (Looked, Option<News>) {
+        let started = Instant::now();
+        let unreadable = |why: String| {
+            println!("  the card was not looked through: {why}");
+            (Looked::Unreadable, None)
+        };
+        let before = match LibIndex::read(&self.file) {
+            Ok(before) => before,
+            Err(why) => return unreadable(why),
+        };
+        let (index, report) = match scan(&self.music, &before, &ScanOptions::default()) {
+            Ok(scanned) => scanned,
+            Err(why) => return unreadable(why.to_string()),
+        };
+        if report.files == 0 && before.tracks.iter().any(|t| !t.missing) {
+            // The card is not there, rather than every song deleted.
+            return unreadable("there is no music on it".to_string());
+        }
+        let broken = report.unreadable.len();
+        if index == before {
+            println!("  looked through the card: nothing new");
+            let nothing = Found {
+                broken,
+                ..Found::default()
+            };
+            return (Looked::Found(nothing), None);
+        }
+        if let Err(why) = index.write(&self.file) {
+            println!("  the library could not be kept: {why}");
+            return (Looked::Locked, None);
+        }
+        // A song that is there twice is listed once, and counts once.
+        let copies = index.copies();
+        let known: HashMap<TrackId, &LibTrack> = before.tracks.iter().map(|t| (t.id, t)).collect();
+        let mut found = Found {
+            broken,
+            ..Found::default()
+        };
+        let mut other: Vec<TrackId> = Vec::new();
+        for track in &index.tracks {
+            let was = known.get(&track.id).filter(|was| !was.missing);
+            match (was, track.missing) {
+                (None, true) => continue,
+                (None, false) => found.new += usize::from(!copies.is_copy(track.id)),
+                (Some(_), true) => found.gone += 1,
+                (Some(was), false) if **was != *track => found.changed += 1,
+                (Some(_), false) => continue,
+            }
+            other.push(track.id);
+        }
+        println!(
+            "  looked through the card in {:.1} s: {} new, {} gone, {} changed, {broken} could not be read",
+            started.elapsed().as_secs_f64(),
+            found.new,
+            found.gone,
+            found.changed,
+        );
+        let offset = self.ahead.load(Ordering::Relaxed);
+        let catalog = catalog_with(&mut self.ids, &index, Some(&self.today), now, offset);
+        let on = |&track: &TrackId| catalog.track(track).map(|t| t.album);
+        let albums: HashSet<_> = other.iter().filter_map(on).collect();
+        let albums = albums.into_iter().collect();
+        let news = self.news(&index, catalog, albums, Mixes::Same);
+        (Looked::Found(found), Some(news))
+    }
+
+    fn news(&self, index: &LibIndex, catalog: Catalog, albums: Vec<AlbumId>, mixes: Mixes) -> News {
         News {
             sources: Sources::new(&catalog, index, &self.music),
             paths: crate::run::paths_of(index, &self.music),
             arrival: Arrival {
                 catalog,
                 albums,
-                new_day,
+                mixes,
             },
         }
     }
@@ -123,17 +193,38 @@ impl Library {
         now >= CLOCK_FLOOR && day != self.today.day
     }
 
+    fn asked(&self) -> Adventurousness {
+        *self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Settings has asked for other mixes than there are. With a clock that
+    /// has lost the time the last ones stay, and this waits for it.
+    pub(crate) fn is_asked_otherwise(&self, now: u32) -> bool {
+        let kept = now < CLOCK_FLOOR && self.today.built_at >= CLOCK_FLOOR;
+        !kept && self.asked() != self.today.inputs.adventurousness
+    }
+
     /// Builds the mixes of the day it is, from all that was heard before it.
-    /// Without the library or the log, those there are stay.
-    pub(crate) fn new_day(&mut self, now: u32) -> Result<News, String> {
+    /// Without the library or the log, those there are stay. Nothing if they
+    /// come out as they were.
+    pub(crate) fn mixes_again(&mut self, now: u32) -> Result<Option<News>, String> {
         let index = LibIndex::read(&self.file)?;
         let events = playlog::read(&self.data.join("events.log"))?;
         let offset = self.ahead.load(Ordering::Relaxed);
-        println!("  a new day");
-        self.today = todays_mixes(&index, &events, &self.data, now, offset);
+        let asked = self.asked();
+        println!("  the mixes again, {}", asked.word());
+        let today = todays_mixes(&index, &events, &self.data, now, offset, asked);
         drop(events);
+        let before = std::mem::replace(&mut self.today, today);
+        let mixes = if before.day != self.today.day {
+            Mixes::NewDay
+        } else if before.mixes != self.today.mixes {
+            Mixes::Remade
+        } else {
+            return Ok(None);
+        };
         let catalog = catalog_with(&mut self.ids, &index, Some(&self.today), now, offset);
-        Ok(self.news(&index, catalog, Vec::new(), true))
+        Ok(Some(self.news(&index, catalog, Vec::new(), mixes)))
     }
 }
 
@@ -142,6 +233,9 @@ pub struct NewSongs {
     news: Receiver<News>,
     paths: Paths,
     covers: SharedSources,
+    /// The card is to be looked through.
+    look: Arc<AtomicBool>,
+    looked: Receiver<Looked>,
 }
 
 impl NewSongs {
@@ -158,6 +252,9 @@ impl NewSongs {
         // What was left there before has been found by the scan.
         let _ = std::fs::remove_file(&letter_box);
         let (send, news) = channel();
+        let (tell, looked) = channel();
+        let look = Arc::new(AtomicBool::new(false));
+        let to_look = look.clone();
         std::thread::spawn(move || {
             begin();
             let mut failed: Option<Instant> = None;
@@ -179,18 +276,29 @@ impl NewSongs {
                     songs.extend(names.lines().map(PathBuf::from));
                 }
                 let now = crate::run::now_s();
-                if library.is_new_day(now) && failed.is_none_or(|at| at.elapsed() >= TRY_AGAIN) {
-                    match library.new_day(now) {
-                        Ok(news) => {
+                let due = library.is_new_day(now) || library.is_asked_otherwise(now);
+                if due && failed.is_none_or(|at| at.elapsed() >= TRY_AGAIN) {
+                    match library.mixes_again(now) {
+                        Ok(None) => failed = None,
+                        Ok(Some(news)) => {
                             failed = None;
                             if send.send(news).is_err() {
                                 return;
                             }
                         }
                         Err(why) => {
-                            println!("  a new day, but its mixes were not built: {why}");
+                            println!("  the mixes were not built: {why}");
                             failed = Some(Instant::now());
                         }
+                    }
+                }
+                if to_look.swap(false, Ordering::Relaxed) {
+                    let (looked, news) = library.look(now);
+                    // The songs first: they are there when it is said.
+                    if news.is_some_and(|news| send.send(news).is_err())
+                        || tell.send(looked).is_err()
+                    {
+                        return;
                     }
                 }
                 if songs.is_empty() {
@@ -212,6 +320,8 @@ impl NewSongs {
             news,
             paths,
             covers,
+            look,
+            looked,
         }
     }
 }
@@ -223,6 +333,26 @@ impl Arrivals for NewSongs {
         *self.paths.lock().unwrap_or_else(PoisonError::into_inner) = news.paths;
         self.covers.replace(news.sources);
         Some(news.arrival)
+    }
+
+    fn can_look(&self) -> bool {
+        true
+    }
+
+    fn look(&mut self) {
+        self.look.store(true, Ordering::Relaxed);
+    }
+
+    fn looked(&mut self) -> Option<Looked> {
+        match self.looked.try_recv() {
+            Ok(looked) => Some(looked),
+            Err(TryRecvError::Empty) => None,
+            // The thread has ended, and answers no more.
+            Err(TryRecvError::Disconnected) => {
+                let asked = self.look.swap(false, Ordering::Relaxed);
+                asked.then_some(Looked::Unreadable)
+            }
+        }
     }
 }
 
@@ -273,7 +403,6 @@ pub fn begin(library: &mut Library, index: &LibIndex, now: u32) -> Catalog {
 mod tests {
     use super::*;
     use dacos_daily::CardCovers;
-    use dacos_library::{ScanOptions, scan};
     use dacos_ui_model::covers::Sides;
 
     /// A second of silence at `path`, with no tags.
@@ -318,6 +447,7 @@ mod tests {
             },
             ids: Ids::default(),
             ahead: Arc::default(),
+            asked: Arc::default(),
         };
         (music, index, library)
     }
@@ -368,6 +498,77 @@ mod tests {
         assert_eq!(kept.track(new.id).unwrap().title, "Second");
         let (again, report) = scan(&music, &kept, &ScanOptions::default()).unwrap();
         assert_eq!((again, report.new), (kept, 0));
+        std::fs::remove_dir_all(&music).unwrap();
+    }
+
+    #[test]
+    fn the_card_is_looked_through_when_it_is_asked_for() {
+        let (music, index, mut library) = card("looked");
+        let file = library.file.clone();
+        let shown = begin(&mut library, &index, 0);
+        let sides = Sides { thumb: 4, full: 8 };
+        let covers = CardCovers::start(Sources::new(&shown, &index, &music), sides, None, || ());
+        let paths = Paths::default();
+        let mut news = NewSongs::start(
+            library,
+            music.join(".dacos/new-songs"),
+            channel().1,
+            paths.clone(),
+            covers.sources(),
+            || (),
+        );
+        assert!(news.can_look());
+        let look = |news: &mut NewSongs| {
+            news.look();
+            let started = Instant::now();
+            loop {
+                if let Some(looked) = news.looked() {
+                    return (looked, news.take());
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "no answer");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let found = |new, gone, broken| {
+            Looked::Found(Found {
+                new,
+                gone,
+                changed: 0,
+                broken,
+            })
+        };
+        let (looked, arrival) = look(&mut news);
+        assert_eq!(looked, found(0, 0, 0));
+        assert!(arrival.is_none(), "nothing is different");
+
+        // Two copied to the card, and a file that is no music.
+        let second = song(&music, "Artists/Second.wav");
+        song(&music, "Artists/Third.wav");
+        std::fs::write(music.join("Artists/Broken.wav"), "no music").unwrap();
+        let (looked, arrival) = look(&mut news);
+        assert_eq!(looked, found(2, 0, 1));
+        let arrival = arrival.expect("the songs come before it is said");
+        assert_eq!(titles(&arrival.catalog), ["First", "Second", "Third"]);
+        assert!(paths.lock().unwrap().values().any(|path| *path == second));
+
+        // One taken away. It keeps its place in the index, for its plays.
+        std::fs::remove_file(&second).unwrap();
+        let (looked, arrival) = look(&mut news);
+        assert_eq!(looked, found(0, 1, 1));
+        assert_eq!(titles(&arrival.unwrap().catalog), ["First", "Third"]);
+        assert_eq!(LibIndex::read(&file).unwrap().tracks.len(), 3);
+        // And back again.
+        song(&music, "Artists/Second.wav");
+        assert_eq!(look(&mut news).0, found(1, 0, 1));
+
+        // With no card there, nothing is lost.
+        let kept = std::fs::read(&file).unwrap();
+        let aside = music.join(".aside");
+        std::fs::rename(music.join("Artists"), &aside).unwrap();
+        let (looked, arrival) = look(&mut news);
+        assert_eq!(looked, Looked::Unreadable);
+        assert!(arrival.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), kept);
         std::fs::remove_dir_all(&music).unwrap();
     }
 
@@ -444,15 +645,22 @@ mod tests {
         let (music, _, mut library) = card("day");
         let index = dacos_daily::demo::library();
         index.write(&library.file).unwrap();
-        let before = todays_mixes(&index, &[], &library.data, FOUR - 60, 0);
+        let before = todays_mixes(
+            &index,
+            &[],
+            &library.data,
+            FOUR - 60,
+            0,
+            Adventurousness::Balanced,
+        );
         library.today = before.clone();
 
         let mut log = playlog::PlayLog::open(&library.data.join("events.log")).unwrap();
         for event in &dacos_daily::demo::history(&index, FOUR - 60) {
             log.write(event).unwrap();
         }
-        let news = library.new_day(FOUR).unwrap();
-        assert!(news.arrival.new_day);
+        let news = library.mixes_again(FOUR).unwrap().unwrap();
+        assert_eq!(news.arrival.mixes, Mixes::NewDay);
         assert!(
             before.cold && !library.today.cold,
             "it knows what was heard"
@@ -476,7 +684,7 @@ mod tests {
         let (today, file) = (library.today.clone(), library.file.clone());
         std::fs::remove_file(&file).unwrap();
         std::fs::create_dir(&file).unwrap();
-        assert!(library.new_day(FOUR + 86_400).is_err());
+        assert!(library.mixes_again(FOUR + 86_400).is_err());
         assert_eq!(library.today, today);
         std::fs::remove_dir_all(&music).unwrap();
     }
@@ -501,7 +709,7 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(20), "it never came");
             std::thread::sleep(Duration::from_millis(5));
         };
-        assert!(arrival.new_day && arrival.albums.is_empty());
+        assert!(arrival.mixes == Mixes::NewDay && arrival.albums.is_empty());
         assert_eq!(titles(&arrival.catalog), ["First"]);
         assert_eq!(paths.lock().unwrap().len(), 1);
         assert!(music.join(".dacos/today.tsv").exists());
@@ -576,6 +784,7 @@ mod tests {
             today: Today::default(),
             ids: Ids::default(),
             ahead: Arc::default(),
+            asked: Arc::default(),
         };
         let shown = begin(&mut library, &index, 0);
         drop(index);

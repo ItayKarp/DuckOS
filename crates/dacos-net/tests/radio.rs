@@ -424,13 +424,20 @@ fn wifi_that_is_on_is_found_on_and_left_on() {
 
 fn leave_nothing(socket: &Path) {
     let ours = format!("dacos-wpa-{}-", std::process::id());
-    let left = std::fs::read_dir(socket.parent().unwrap())
-        .unwrap()
-        .flatten()
-        .filter(|f| f.file_name().to_string_lossy().starts_with(&ours))
-        .count();
-    // The other test may be running, with its two.
-    assert!(left <= 2, "{left} sockets left behind");
+    let left = || {
+        std::fs::read_dir(socket.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with(&ours))
+            .count()
+    };
+    // The other tests may be running, with sockets of their own.
+    let start = Instant::now();
+    while left() > 0 {
+        let waited = start.elapsed();
+        assert!(waited < Duration::from_secs(20), "{} left behind", left());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// What the radio was told, in order.

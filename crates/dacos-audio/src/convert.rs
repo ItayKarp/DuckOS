@@ -215,6 +215,8 @@ pub struct Converter {
     to_channels: usize,
     resampler: Option<Resampler>,
     gain: f32,
+    /// On top of it, for the left and the right side.
+    sides: [f32; 2],
     /// State of the noise for dither.
     noise: u32,
     frame: Vec<f32>,
@@ -229,6 +231,7 @@ impl Converter {
             resampler: (from_rate != to_rate && from_rate > 0 && to_rate > 0)
                 .then(|| Resampler::new(from_rate, to_rate, to_channels)),
             gain: 1.0,
+            sides: [1.0; 2],
             noise: 0x2545_f491,
             frame: vec![0.0; to_channels],
         }
@@ -237,6 +240,19 @@ impl Converter {
     /// 1.0 is the file's own level, 0.0 silence.
     pub fn set_gain(&mut self, gain: f32) {
         self.gain = gain.clamp(0.0, 1.0);
+    }
+
+    /// How loud the left and the right side are, of that. Sound that goes
+    /// out in one channel has no sides.
+    pub fn set_sides(&mut self, sides: [f32; 2]) {
+        if self.to_channels == 2 {
+            self.sides = sides.map(|side| side.clamp(0.0, 1.0));
+        }
+    }
+
+    /// The level of each side.
+    fn gains(&self) -> [f32; 2] {
+        self.sides.map(|side| side * self.gain)
     }
 
     /// Whether the rate is being changed.
@@ -270,10 +286,11 @@ impl Converter {
 
     /// Adds `samples`, converted, to the end of `out`.
     pub fn convert(&mut self, samples: Samples<'_>, out: &mut Vec<i16>) {
+        let gains = self.gains();
         // Nothing to do to it: every sample goes through as it is.
         if let Samples::S16(block) = samples
             && self.resampler.is_none()
-            && self.gain == 1.0
+            && gains == [1.0; 2]
             && self.from_channels == self.to_channels
         {
             out.extend_from_slice(block);
@@ -282,7 +299,7 @@ impl Converter {
         // 16-bit sound at its own level and rate needs no rounding, so no
         // dither either, whatever is done to its channels.
         let exact =
-            matches!(samples, Samples::S16(_)) && self.resampler.is_none() && self.gain == 1.0;
+            matches!(samples, Samples::S16(_)) && self.resampler.is_none() && gains == [1.0; 2];
         let frames = samples.len() / self.from_channels;
         for n in 0..frames {
             let first = n * self.from_channels;
@@ -292,7 +309,7 @@ impl Converter {
             }
             match self.resampler.as_mut() {
                 Some(resampler) => resampler.push(&self.frame),
-                None => emit(&self.frame, self.gain, exact, &mut self.noise, out),
+                None => emit(&self.frame, gains, exact, &mut self.noise, out),
             }
         }
         self.pull(out);
@@ -311,24 +328,66 @@ impl Converter {
     }
 
     fn pull(&mut self, out: &mut Vec<i16>) {
-        let (gain, noise) = (self.gain, &mut self.noise);
+        let (gains, noise) = (self.gains(), &mut self.noise);
         if let Some(resampler) = self.resampler.as_mut() {
-            resampler.pull(|frame| emit(frame, gain, false, noise, out));
+            resampler.pull(|frame| emit(frame, gains, false, noise, out));
         }
     }
 }
 
+/// Puts the two channels of a block together, and gives both the same.
+#[derive(Default)]
+pub struct Mono {
+    narrow: Vec<i16>,
+    wide: Vec<i32>,
+}
+
+impl Mono {
+    /// The block with half of each side in both. It cannot get louder than
+    /// the louder side was, so nothing is cut off.
+    pub fn mix(&mut self, samples: Samples<'_>) -> Samples<'_> {
+        match samples {
+            Samples::S16(block) => {
+                self.narrow.clear();
+                self.narrow
+                    .extend(block.as_chunks::<2>().0.iter().flat_map(|f| {
+                        let half = middle(f[0].into(), f[1].into()) as i16;
+                        [half, half]
+                    }));
+                Samples::S16(&self.narrow)
+            }
+            Samples::S24(block) => {
+                self.wide.clear();
+                self.wide
+                    .extend(block.as_chunks::<2>().0.iter().flat_map(|f| {
+                        let half = middle(f[0], f[1]);
+                        [half, half]
+                    }));
+                Samples::S24(&self.wide)
+            }
+        }
+    }
+}
+
+/// Half way between two samples. Between two whole numbers it is the even
+/// one: up as often as down, so that the sound does not lean to one side.
+fn middle(left: i32, right: i32) -> i32 {
+    let sum = left + right;
+    let down = sum >> 1;
+    down + (sum & down & 1)
+}
+
 /// A number from -0.5 to 0.5, evenly spread.
-fn spread(state: &mut u32) -> f32 {
+pub(crate) fn spread(state: &mut u32) -> f32 {
     *state ^= *state << 13;
     *state ^= *state >> 17;
     *state ^= *state << 5;
     (*state >> 8) as f32 / 16_777_216.0 - 0.5
 }
 
-fn emit(frame: &[f32], gain: f32, exact: bool, noise: &mut u32, out: &mut Vec<i16>) {
-    for &sample in frame {
-        let mut value = sample * gain * 32_768.0;
+fn emit(frame: &[f32], gains: [f32; 2], exact: bool, noise: &mut u32, out: &mut Vec<i16>) {
+    for (n, &sample) in frame.iter().enumerate() {
+        let mut value = sample * gains[n & 1] * 32_768.0;
         if !exact {
             // Two evenly spread numbers added: noise of a triangular spread,
             // one step wide each side, which is what makes rounding harmless.
@@ -415,6 +474,64 @@ mod tests {
         let silent = through(&mut converter, &input, 4096);
         // Dither is still there: a step either way, and no more.
         assert!(silent.iter().all(|s| s.abs() <= 1), "silence is silence");
+    }
+
+    #[test]
+    fn both_sides_together_are_in_both() {
+        let mut mono = Mono::default();
+        let narrow = [
+            100,
+            300,
+            -40,
+            -60,
+            i16::MAX,
+            i16::MAX,
+            i16::MIN,
+            i16::MIN,
+            8,
+            0,
+        ];
+        let Samples::S16(out) = mono.mix(Samples::S16(&narrow)) else {
+            panic!("as wide as it was");
+        };
+        let (max, min) = (i16::MAX, i16::MIN);
+        assert_eq!(out, [200, 200, -50, -50, max, max, min, min, 4, 4]);
+        let wide = [8_388_607, 8_388_607, -8_388_608, 0];
+        let Samples::S24(out) = mono.mix(Samples::S24(&wide)) else {
+            panic!("as wide as it was");
+        };
+        assert_eq!(out, [8_388_607, 8_388_607, -4_194_304, -4_194_304]);
+        // Between two numbers it goes up as often as down.
+        let off: i32 = (-50..50).map(|n| 2 * middle(n, n + 1) - (2 * n + 1)).sum();
+        assert_eq!(off, 0);
+    }
+
+    #[test]
+    fn one_side_is_made_quieter_and_the_other_is_as_it_was() {
+        let input = tone(44_100, 1_000.0, 0.2, 0.8);
+        let swapped =
+            |out: &[i16]| -> Vec<i16> { out.chunks(2).flat_map(|f| [f[1], f[0]]).collect() };
+        // At the file's own rate, and with the rate changed.
+        for to in [44_100, 48_000] {
+            let mut converter = Converter::new(44_100, 2, to, 2);
+            converter.set_sides([0.5, 1.0]);
+            let out = through(&mut converter, &input, 4096);
+            let (left, right) = (level(&out), level(&swapped(&out)));
+            assert!((left - 0.4).abs() < 0.004, "{left}");
+            assert!((right - 0.8).abs() < 0.004, "{right}");
+        }
+        // Off is off; both as they were, nothing is touched.
+        let mut converter = Converter::new(44_100, 2, 44_100, 2);
+        converter.set_sides([1.0, 0.0]);
+        let out = through(&mut converter, &input, 4096);
+        assert!(out.chunks(2).all(|f| f[1].abs() <= 1));
+        converter.set_sides([1.0, 1.0]);
+        assert_eq!(through(&mut converter, &input, 4096), input);
+        // A speaker with one channel plays both, whatever the balance.
+        let mut one = Converter::new(44_100, 2, 44_100, 1);
+        let as_it_was = through(&mut one, &input, 4096);
+        one.set_sides([0.0, 1.0]);
+        assert_eq!(through(&mut one, &input, 4096), as_it_was);
     }
 
     #[test]

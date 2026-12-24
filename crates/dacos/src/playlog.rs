@@ -190,9 +190,24 @@ pub fn read(path: &Path) -> Result<Vec<Event>, String> {
 }
 
 /// The log, open for adding to.
+///
+/// What cannot be written waits, and is written as soon as it can be. So that
+/// it outlives a player that is turned off meanwhile, it is also put into the
+/// player's own memory, if there is a place for it there.
 pub struct PlayLog {
-    log: EventLog,
+    /// Nothing after it could not be written.
+    log: Option<EventLog>,
     path: PathBuf,
+    /// Records that are on the card for certain.
+    kept: u64,
+    /// Those after them, and how many of these the open log was given.
+    waiting: Vec<Event>,
+    given: usize,
+    /// Where they are put when they have to wait, and whether they are there.
+    aside: Option<PathBuf>,
+    put_aside: bool,
+    /// Whether what is written gets to the card.
+    writable: Box<dyn Fn(&Path) -> bool>,
 }
 
 impl PlayLog {
@@ -202,25 +217,166 @@ impl PlayLog {
         if let Some(folder) = path.parent() {
             std::fs::create_dir_all(folder).map_err(problem)?;
         }
+        let log = EventLog::open(path).map_err(problem)?;
         Ok(PlayLog {
-            log: EventLog::open(path).map_err(problem)?,
+            kept: log.len().map_err(problem)?,
+            log: Some(log),
             path: path.to_path_buf(),
+            waiting: Vec::new(),
+            given: 0,
+            aside: None,
+            put_aside: false,
+            writable: Box::new(crate::card::is_writable),
         })
     }
 
-    pub fn write(&mut self, event: &Event) -> Result<(), String> {
-        self.log
-            .append(event)
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+    /// Asks `writable` instead of the system.
+    #[cfg(test)]
+    pub fn on_card(mut self, writable: impl Fn() -> bool + 'static) -> PlayLog {
+        self.writable = Box::new(move |_| writable());
+        self
     }
 
-    /// Pushes what was written to the card. Called at each track boundary,
-    /// so a power cut loses at most the play in progress.
-    pub fn sync(&self) -> Result<(), String> {
-        self.log
-            .sync()
-            .map_err(|e| format!("{}: {e}", self.path.display()))
+    /// Has records that wait put into `folder`, and takes up those left
+    /// there by the DACOS before, which are returned.
+    ///
+    /// Their file has the length of the log they follow in its name. So they
+    /// are added once and not twice, and not to the log of another card.
+    pub fn putting_aside(mut self, folder: &Path) -> (PlayLog, Vec<Event>) {
+        self.aside = Some(folder.to_path_buf());
+        let left = self.aside_file().filter(|file| file.exists());
+        let Some(left) = left else {
+            return (self, Vec::new());
+        };
+        match read(&left) {
+            Ok(events) => {
+                self.waiting.clone_from(&events);
+                self.put_aside = true;
+                match self.sync() {
+                    Ok(()) => println!("events   {} that had to wait are in the log", events.len()),
+                    Err(why) => println!("events   {} still have to wait ({why})", events.len()),
+                }
+                (self, events)
+            }
+            Err(why) => {
+                println!("events   what had to wait cannot be read ({why})");
+                (self, Vec::new())
+            }
+        }
     }
+
+    fn aside_file(&self) -> Option<PathBuf> {
+        let folder = self.aside.as_ref()?;
+        Some(folder.join(format!("plays-after-{}", self.kept)))
+    }
+
+    /// Adds a record. If that fails it waits: it is not to be added again.
+    pub fn write(&mut self, event: &Event) -> Result<(), String> {
+        self.waiting.push(*event);
+        self.give().map_err(|why| self.wait(why))
+    }
+
+    /// Pushes what was written to the card, and what had to wait. Called at
+    /// each track boundary, so a power cut loses at most the play in
+    /// progress.
+    pub fn sync(&mut self) -> Result<(), String> {
+        if self.waiting.is_empty() {
+            return Ok(());
+        }
+        let went = self.give().and_then(|()| self.push());
+        went.map_err(|why| self.wait(why))?;
+        if std::mem::take(&mut self.put_aside)
+            && let Some(file) = self.aside_file()
+        {
+            let _ = std::fs::remove_file(file);
+        }
+        self.kept += self.waiting.len() as u64;
+        self.waiting.clear();
+        self.given = 0;
+        Ok(())
+    }
+
+    /// Records that are not on the card yet.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// Gives the log what it has not been given yet, opening it again if
+    /// need be.
+    fn give(&mut self) -> Result<(), String> {
+        self.look()?;
+        let problem = |e: std::io::Error| format!("{}: {e}", self.path.display());
+        let log = match &mut self.log {
+            Some(log) => log,
+            None => {
+                // One that is gone is not made anew: the card is.
+                if !self.path.exists() {
+                    return Err(format!("{}: it is gone", self.path.display()));
+                }
+                let log = EventLog::open(&self.path).map_err(problem)?;
+                // Some may have got there before it failed.
+                let there = log.len().map_err(problem)?.checked_sub(self.kept);
+                let there = there.filter(|&there| there <= self.waiting.len() as u64);
+                let Some(there) = there else {
+                    return Err(format!("{}: it is another log", self.path.display()));
+                };
+                self.given = there as usize;
+                self.log.insert(log)
+            }
+        };
+        while let Some(event) = self.waiting.get(self.given) {
+            log.append(event).map_err(problem)?;
+            self.given += 1;
+        }
+        Ok(())
+    }
+
+    fn push(&self) -> Result<(), String> {
+        if let Some(log) = &self.log {
+            log.sync()
+                .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        }
+        // It may have stopped being written just now, and no error says so.
+        self.look()
+    }
+
+    fn look(&self) -> Result<(), String> {
+        if (self.writable)(&self.path) {
+            Ok(())
+        } else {
+            Err("the card is read-only".to_string())
+        }
+    }
+
+    /// After a failure: `why` is handed on.
+    fn wait(&mut self, why: String) -> String {
+        self.log = None;
+        if let Some(file) = self.aside_file() {
+            match write_whole(&file, &self.waiting) {
+                Ok(()) => self.put_aside = true,
+                Err(why) => println!("  what waits cannot be put aside ({why})"),
+            }
+        }
+        why
+    }
+}
+
+/// Writes a log with just these records, in the place of any there.
+fn write_whole(file: &Path, events: &[Event]) -> std::io::Result<()> {
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let beside = file.with_extension("tmp");
+    if beside.exists() {
+        std::fs::remove_file(&beside)?;
+    }
+    let mut log = EventLog::open(&beside)?;
+    for event in events {
+        log.append(event)?;
+    }
+    log.sync()?;
+    std::fs::rename(&beside, file)
 }
 
 #[cfg(test)]
@@ -403,6 +559,101 @@ mod tests {
             describe(&second),
             "track 77 skipped after 4 of 180 s, from mix 1"
         );
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A log on a card that can be made read-only, in a folder of its own.
+    fn on_a_card(name: &str) -> (PathBuf, PathBuf, std::rc::Rc<std::cell::Cell<bool>>) {
+        let folder = std::env::temp_dir().join(format!("dacos-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let log = folder.join("card/.dacos/events.log");
+        (folder, log, std::rc::Rc::new(std::cell::Cell::new(true)))
+    }
+
+    fn open_on(path: &Path, writable: &std::rc::Rc<std::cell::Cell<bool>>) -> PlayLog {
+        let writable = writable.clone();
+        PlayLog::open(path).unwrap().on_card(move || writable.get())
+    }
+
+    fn play(track: u32) -> Event {
+        Event::play(track, SATURDAY_NIGHT + track, 100, 200, Kind::Finished)
+    }
+
+    #[test]
+    fn plays_wait_while_the_card_is_read_only_and_are_written_after() {
+        let (folder, path, writable) = on_a_card("wait");
+        let mut log = open_on(&path, &writable);
+        log.write(&play(1)).unwrap();
+        log.sync().unwrap();
+        // Written, but the card went before it was pushed there: the file
+        // has it, and it is not to be there twice.
+        log.write(&play(2)).unwrap();
+        writable.set(false);
+        assert!(log.sync().is_err());
+        assert!(log.write(&play(3)).is_err());
+        assert!(log.sync().is_err(), "again and again");
+        assert_eq!(log.waiting(), 2);
+        writable.set(true);
+        log.sync().unwrap();
+        assert_eq!(log.waiting(), 0);
+        log.write(&play(4)).unwrap();
+        log.sync().unwrap();
+        assert_eq!(read(&path).unwrap(), [1, 2, 3, 4].map(play));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn plays_that_wait_outlive_a_player_that_is_turned_off() {
+        let (folder, path, writable) = on_a_card("aside");
+        let own = folder.join("own");
+        let (mut log, left) = open_on(&path, &writable).putting_aside(&own);
+        assert!(left.is_empty());
+        log.write(&play(1)).unwrap();
+        log.sync().unwrap();
+        assert!(!own.exists(), "nothing had to wait");
+        writable.set(false);
+        assert!(log.write(&play(2)).is_err());
+        assert!(log.write(&play(3)).is_err());
+        drop(log);
+        assert_eq!(read(&path).unwrap(), [play(1)]);
+
+        // Another card was put in: they are not for its log.
+        writable.set(true);
+        let other = folder.join("other/events.log");
+        let (_, left) = open_on(&other, &writable).putting_aside(&own);
+        assert!(left.is_empty());
+
+        let (mut log, left) = open_on(&path, &writable).putting_aside(&own);
+        assert_eq!(left, [2, 3].map(play));
+        assert_eq!(read(&path).unwrap(), [1, 2, 3].map(play));
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        log.write(&play(4)).unwrap();
+        log.sync().unwrap();
+        drop(log);
+        let (_, left) = open_on(&path, &writable).putting_aside(&own);
+        assert!(left.is_empty(), "once and not twice");
+        assert_eq!(read(&path).unwrap(), [1, 2, 3, 4].map(play));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn plays_that_wait_do_not_go_to_another_cards_log() {
+        let (folder, path, writable) = on_a_card("other");
+        let mut log = open_on(&path, &writable);
+        for track in 1..=5 {
+            log.write(&play(track)).unwrap();
+        }
+        log.sync().unwrap();
+        writable.set(false);
+        assert!(log.write(&play(6)).is_err());
+        writable.set(true);
+        std::fs::remove_file(&path).unwrap();
+        assert!(log.sync().is_err());
+        assert!(!path.exists(), "it is not made anew");
+        drop(PlayLog::open(&path).unwrap());
+        assert!(log.sync().is_err());
+        assert_eq!(read(&path).unwrap(), []);
+        assert_eq!(log.waiting(), 1);
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

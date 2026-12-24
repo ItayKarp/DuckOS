@@ -73,6 +73,8 @@ pub enum Edit {
         at: usize,
         tracks: Vec<(TrackId, u32)>,
     },
+    /// Puts tracks after everything else, as if they had been started with it.
+    Extend(Vec<(TrackId, u32)>),
     /// Takes one out. Not the one that is on.
     Remove(usize),
     /// Takes the track out at one place and puts it in where it is then at
@@ -121,7 +123,7 @@ impl Rearranged {
     /// The new queue's tracks: those of `old`, and the ones `edit` adds.
     pub fn queue(&self, old: &[(TrackId, u32)], edit: &Edit) -> Vec<(TrackId, u32)> {
         let mut added = match edit {
-            Edit::Add { tracks, .. } => tracks.iter().copied(),
+            Edit::Add { tracks, .. } | Edit::Extend(tracks) => tracks.iter().copied(),
             _ => [].iter().copied(),
         };
         self.before
@@ -498,6 +500,7 @@ impl Order {
                 }
                 parts.up.splice(k..k, len..len + tracks.len());
             }
+            Edit::Extend(ref tracks) => parts.rest.extend(len..len + tracks.len()),
             Edit::Remove(at) => {
                 parts.take(at)?;
             }
@@ -695,7 +698,7 @@ mod tests {
     fn edit(queue: &mut String, order: &mut Order, edit: Edit) -> Option<GoesOn> {
         let new = order.edited(queue.len(), &edit)?;
         let added = match &edit {
-            Edit::Add { tracks, .. } => tracks.len(),
+            Edit::Add { tracks, .. } | Edit::Extend(tracks) => tracks.len(),
             _ => 0,
         };
         let mut next_added = (0..added).map(|n| char::from(b'0' + n as u8));
@@ -838,6 +841,8 @@ mod tests {
         assert_eq!(plain(Edit::Remove(0)), some("b[c]+0+1|def"));
         assert_eq!(plain(Edit::Remove(4)), some("ab[c]+0|def"));
         assert_eq!(plain(Edit::Clear), some("ab[c]def"));
+        let two = Edit::Extend(vec![(7, 1), (8, 1)]);
+        assert_eq!(plain(two), some("ab[c]+0+1|def01"));
         assert_eq!(
             plain(Edit::Move {
                 from: 4,

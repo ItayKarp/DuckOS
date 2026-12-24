@@ -374,7 +374,7 @@ pub fn tour(
             if elapsed < f64::from(lap * TOUR_MS + at) {
                 break;
             }
-            ui.button(button, press);
+            ui.walk(button, press);
             presses += 1;
             next_press += 1;
         }
@@ -471,6 +471,9 @@ pub fn live(
     let mut shown = (true, false);
     // What switched the screen last.
     let mut cause = "DACOS";
+    // The screen has come on from the song, and how many pictures it has been
+    // sent since. The one it comes to rest with is yet to come.
+    let mut from_song: Option<usize> = None;
     // The last picture was black all over, which none should be.
     let mut black = false;
     // Since when Power is held.
@@ -553,7 +556,7 @@ pub fn live(
             let was_on = ui.app().screen_on();
             let press = if edge.down {
                 presses += 1;
-                detector.down(button, tick_start as u64, ui.app().context())
+                detector.down(button, tick_start as u64)
             } else {
                 detector.up(button)
             };
@@ -646,6 +649,15 @@ pub fn live(
         }
         last = tick_start;
         let on = ui.app().screen_on();
+        if on && shown == (false, true) {
+            // Nor is the time before Power was seen: a loop that was held up
+            // by then would find the way from the song already over, and
+            // send the panel a single picture for it.
+            step = step.min(BEAT_MS);
+            from_song = Some(0);
+        } else if !on {
+            from_song = None;
+        }
         // Off but for the song, the panel goes on showing that. It is not
         // put out while the song is still to be drawn, nor lit before.
         let song = !on && (ui.shows_song() || (lit && ui.app().staying_song().is_some()));
@@ -684,6 +696,11 @@ pub fn live(
         if let Some(line) = say {
             log(&line);
         }
+        crate::listening::is_free(
+            ui.app().screen_on(),
+            ui.app().player_state().playing,
+            ui.app().charge().is_some_and(|charge| charge.plugged),
+        );
         if quiet.is_due(on, tick_start)
             && let Some((kb, ms)) = crate::memory::give_back()
         {
@@ -718,6 +735,16 @@ pub fn live(
                 screen.send_again()?;
                 let without = if bare { ", its cover to come" } else { "" };
                 log(&format!("on the dark screen: track {track}{without}"));
+            }
+            if let Some(sent) = &mut from_song {
+                *sent += 1;
+                if !ui.is_animating() {
+                    // Maybe the last for long, and the panel may not show one
+                    // that none follows: the song would stay on it.
+                    screen.send_again()?;
+                    log(&format!("  woken from the song in {sent} pictures"));
+                    from_song = None;
+                }
             }
             let took = rendered - tick_start + (copied + flipped).as_secs_f64() * 1000.0;
             if let Some(pressed_at) = answering.take() {
@@ -1535,6 +1562,19 @@ mod tests {
         }
     }
 
+    /// The first row of each list chosen, until a song plays: of the first
+    /// mix, or where there is none, of the first artist's first album.
+    fn play_a_mix(ui: &mut Ui) {
+        for _ in 0..4 {
+            if *ui.app().page() == Page::NowPlaying {
+                break;
+            }
+            ui.walk(Button::Play, Press::Short);
+            ui.advance(1_000);
+        }
+        assert_eq!(*ui.app().page(), Page::NowPlaying);
+    }
+
     /// A key on headphones, for a [`Script`].
     const HEADPHONES: u16 = 1000;
 
@@ -1544,9 +1584,10 @@ mod tests {
         use crate::keys::{KEY_STOPCD, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
 
         let mut ui = interface().unwrap();
-        // With the player's own Play: the first mix, its first song, and
-        // back to the mix's list with a long press. Then the headphones:
-        // Next twice, Previous once, pause, play and stop by their words.
+        play_a_mix(&mut ui);
+        // Back to the mix's list with a long press of the player's own Play.
+        // Then the headphones: Next twice, Previous once, pause, play and
+        // stop by their words.
         // The player's own volume keys end it.
         let tap = |at: f64, code: u16| {
             [
@@ -1556,10 +1597,6 @@ mod tests {
         };
         let keys = [
             vec![
-                (100.0, KEY_PLAYPAUSE, true),
-                (180.0, KEY_PLAYPAUSE, false),
-                (600.0, KEY_PLAYPAUSE, true),
-                (680.0, KEY_PLAYPAUSE, false),
                 (1_200.0, KEY_PLAYPAUSE, true),
                 (1_900.0, KEY_PLAYPAUSE, false),
             ],
@@ -1576,7 +1613,7 @@ mod tests {
             ],
         ];
         let (_, report) = by_keys(&mut ui, keys.concat(), 60);
-        // The list never moved: they are not the player's own skip keys.
+        // The list never moved.
         let Page::List(list) = ui.app().page() else {
             panic!("not on the list: {:?}", ui.app().page());
         };
@@ -1584,24 +1621,26 @@ mod tests {
         let state = ui.app().player_state();
         assert!(!state.playing, "stopped, and the second stop did nothing");
         assert_eq!(state.queue_index, 1, "next, next, back one");
-        // Three of the player's own and six of the headphones' acted on, and
+        // One of the player's own and six of the headphones' acted on, and
         // the two volume keys.
-        assert_eq!(report.presses, 11, "{report:?}");
+        assert_eq!(report.presses, 9, "{report:?}");
     }
 
     #[test]
-    fn real_keys_drive_the_interface() {
+    fn real_keys_are_the_musics_in_a_list_too() {
         use crate::keys::{KEY_PLAYPAUSE, KEY_PREVIOUSSONG, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
 
         let mut ui = interface().unwrap();
-        let home = ui.frame().to_vec();
+        play_a_mix(&mut ui);
+        ui.command(dacos_ui_model::Command::Back);
+        ui.advance(1_000);
         let mut screen = Counting {
             frames: 0,
             last: Vec::new(),
         };
         let clock = std::rc::Rc::new(Cell::new(0.0f64));
         // The lower skip key (reported as "previous song") twice, quickly;
-        // Play to open the mix; hold Play to come back; both volume keys to end.
+        // Play to pause; hold Play to go back; both volume keys to end.
         let mut keys = Script(
             vec![
                 (100.0, KEY_PREVIOUSSONG, true),
@@ -1640,17 +1679,18 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(lines.last().unwrap(), "both volume keys held: ending");
-        // Two steps down, into the third mix and back out: the home list
-        // again, with the focus on its third row.
+        // The third song of the mix, paused, and from its list to Home.
+        let state = ui.app().player_state();
+        assert_eq!((state.queue_index, state.playing), (2, false));
         match ui.app().page() {
             Page::List(list) => {
                 assert_eq!(list.title, "Today");
-                assert_eq!(list.focus, 2);
+                let at = &list.rows[list.focus].title;
+                assert_eq!(at, "Hard Bop", "no key moves in a list");
             }
             _ => panic!("on Now Playing"),
         }
-        assert_ne!(ui.frame(), home.as_slice(), "the focus bar has moved");
-        // The two steps, the short Play, and the first volume key, which
+        // The two songs, the short Play, and the first volume key, which
         // brings up the volume bar; the long press comes from the clock, not
         // from an edge, so it is not timed.
         assert_eq!(report.press_samples, 4, "{report:?}");
@@ -1692,18 +1732,17 @@ mod tests {
 
     #[test]
     fn power_turns_the_whole_screen_off_and_the_music_goes_on() {
-        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
+        use crate::keys::{KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP};
 
         let mut ui = interface().unwrap();
         let mut screen = Switched::default();
         let clock = std::rc::Rc::new(Cell::new(0.0f64));
-        // Into a mix and play; the screen off, two steps of volume in the
+        play_a_mix(&mut ui);
+        // The screen off, two steps of volume in the
         // dark, on again; off once more, and the end while it is off.
         let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
         let mut keys = Script(
             [
-                press(300.0, KEY_PLAYPAUSE),
-                press(1_000.0, KEY_PLAYPAUSE),
                 press(2_000.0, KEY_POWER),
                 press(4_000.0, KEY_VOLUMEUP),
                 press(4_300.0, KEY_VOLUMEUP),
@@ -1749,15 +1788,26 @@ mod tests {
     /// `ui` with a script of keys and nobody touching, until the script ends
     /// it or `seconds` have passed.
     fn by_keys(ui: &mut Ui, keys: Vec<(f64, u16, bool)>, seconds: u32) -> (Switched, Report) {
+        by_hand(ui, keys, Vec::new(), seconds)
+    }
+
+    /// The same, with a finger too.
+    fn by_hand(
+        ui: &mut Ui,
+        keys: Vec<(f64, u16, bool)>,
+        touches: Vec<crate::touch::Contact>,
+        seconds: u32,
+    ) -> (Switched, Report) {
         let mut screen = Switched::default();
         let clock = std::rc::Rc::new(Cell::new(0.0f64));
         let mut keys = Script(keys, clock.clone());
+        let mut touches = Taps(touches, clock.clone());
         let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
         let report = live(
             ui,
             &mut screen,
             &mut keys,
-            &mut crate::touch::NoTouch,
+            &mut touches,
             Some(seconds),
             || steady.get(),
             || wall.get(),
@@ -1873,10 +1923,10 @@ mod tests {
         while ui.app().page().list().unwrap().rows[ui.app().page().list().unwrap().focus].title
             != "Songs"
         {
-            ui.button(Button::Next, Press::Short);
+            ui.walk(Button::Next, Press::Short);
         }
-        ui.button(Button::Play, Press::Short);
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         for _ in 0..80 {
             ui.advance(16);
         }
@@ -1937,7 +1987,7 @@ mod tests {
 
     #[test]
     fn the_light_comes_up_from_the_song_to_what_was_set_and_no_further() {
-        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER};
+        use crate::keys::KEY_POWER;
         // Each on a thread of its own: the toolkit allows one interface there.
         let tried = [0, 1, 12, 100].map(|set| std::thread::spawn(move || lights_up_to(set)));
         for one in tried {
@@ -1951,15 +2001,8 @@ mod tests {
                 .with_song_staying(true, Box::new(|_| ()));
             let mut ui = Ui::new(app).unwrap();
             let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
-            // Into the first page of the library and on until a song plays.
-            let keys = [
-                press(500.0, KEY_PLAYPAUSE),
-                press(1_500.0, KEY_PLAYPAUSE),
-                press(2_500.0, KEY_PLAYPAUSE),
-                press(3_500.0, KEY_PLAYPAUSE),
-                press(6_000.0, KEY_POWER),
-                press(9_000.0, KEY_POWER),
-            ];
+            play_a_mix(&mut ui);
+            let keys = [press(6_000.0, KEY_POWER), press(9_000.0, KEY_POWER)];
             let clock = std::rc::Rc::new(Cell::new(0.0f64));
             let mut keys = Script(keys.concat(), clock.clone());
             let mut screen = All::default();
@@ -1992,16 +2035,99 @@ mod tests {
         }
     }
 
+    /// The same, and when the last picture is sent again.
+    #[derive(Default)]
+    struct Again(All);
+    impl Screen for Again {
+        fn present(&mut self, frame: &[u16]) -> Result<(Duration, Duration), String> {
+            self.0.present(frame)
+        }
+        fn send_again(&mut self) -> Result<(), String> {
+            self.0.0.push("again".into());
+            Ok(())
+        }
+        fn power(&mut self, on: bool) -> Result<(), String> {
+            self.0.power(on)
+        }
+        fn brightness(&mut self, level: u8) -> Result<(), String> {
+            self.0.brightness(level)
+        }
+        fn describe(&self) -> String {
+            self.0.describe()
+        }
+    }
+
+    /// Power on the song while the loop is held up for `stall_ms`, as the
+    /// card can do. What the screen was told from then on.
+    fn woken_late(stall_ms: f64) -> Vec<String> {
+        use crate::keys::KEY_POWER;
+        let library = demo::library();
+        let app = App::new(catalog(&library, None, NOW, 0), Box::new(FakePlayer::new()))
+            .with_song_staying(true, Box::new(|_| ()));
+        let mut ui = Ui::new(app).unwrap();
+        play_a_mix(&mut ui);
+        let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
+        let keys = [press(6_000.0, KEY_POWER), press(9_000.0, KEY_POWER)];
+        let clock = std::rc::Rc::new(Cell::new(0.0f64));
+        let mut keys = Script(keys.concat(), clock.clone());
+        let mut screen = Again::default();
+        let (steady, wall, sleeper) = (clock.clone(), clock.clone(), clock.clone());
+        let mut stall = Some(stall_ms);
+        live(
+            &mut ui,
+            &mut screen,
+            &mut keys,
+            &mut crate::touch::NoTouch,
+            Some(12),
+            || steady.get(),
+            || wall.get(),
+            |d| {
+                sleeper.set(sleeper.get() + d.as_secs_f64() * 1000.0);
+                if sleeper.get() >= 8_980.0 {
+                    sleeper.set(sleeper.get() + stall.take().unwrap_or(0.0));
+                }
+            },
+            |_| {},
+            "test",
+        )
+        .unwrap();
+        assert!(ui.app().screen_on());
+        let mut told = screen.0.0;
+        let dark = told.iter().rposition(|s| s == "light 0").unwrap();
+        told.split_off(dark + 1)
+    }
+
+    #[test]
+    fn a_screen_woken_from_the_song_does_not_keep_it() {
+        for stall_ms in [0.0, 900.0] {
+            // Each on a thread of its own: the toolkit allows one interface there.
+            let told = std::thread::spawn(move || woken_late(stall_ms));
+            let told = told.join().unwrap();
+            let again = told.iter().position(|s| s == "again").unwrap();
+            // All the way, though the loop was held up when Power was pressed.
+            let way = told[..again].iter().filter(|s| *s == "picture").count();
+            assert!(way > 10, "{stall_ms}: {told:?}");
+            // And the last of them for certain, once.
+            assert_eq!(told.iter().filter(|s| *s == "again").count(), 1);
+            assert!(told[..again].contains(&"light 77".to_string()), "{told:?}");
+        }
+    }
+
     #[test]
     fn power_held_and_chosen_ends_it_with_the_screen_dark() {
-        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER};
+        use crate::keys::KEY_POWER;
+        use crate::touch::Contact;
+        use dacos_ui::Touch;
         let mut ui = interface().unwrap();
-        let press = |at: f64, key: u16, long: f64| [(at, key, true), (at + long, key, false)];
-        let keys = [
-            press(300.0, KEY_POWER, 900.0),
-            press(2_000.0, KEY_PLAYPAUSE, 60.0),
-        ];
-        let (screen, report) = by_keys(&mut ui, keys.concat(), 60);
+        let keys = vec![(300.0, KEY_POWER, true), (1_200.0, KEY_POWER, false)];
+        let at = |at_ms: f64, kind: Touch| Contact {
+            kind,
+            x: 72.0,
+            y: 116.0,
+            at_ms,
+        };
+        let touches = vec![at(2_000.0, Touch::Down), at(2_060.0, Touch::Up)];
+        let (screen, report) = by_hand(&mut ui, keys, touches, 60);
         assert_eq!(report.ending, Some(Ending::PowerOff));
         assert_eq!(screen.0, ["picture", "off"]);
         assert!(report.seconds < 3.0, "{} s", report.seconds);
@@ -2067,7 +2193,7 @@ mod tests {
 
     #[test]
     fn the_songs_light_follows_a_finger_on_its_edge_without_a_picture() {
-        use crate::keys::{KEY_PLAYPAUSE, KEY_POWER};
+        use crate::keys::KEY_POWER;
         use crate::touch::Contact;
         use dacos_ui::Touch;
 
@@ -2076,15 +2202,9 @@ mod tests {
             .with_brightness(30)
             .with_song_staying(true, Box::new(|_| ()));
         let mut ui = Ui::new(app).unwrap();
+        play_a_mix(&mut ui);
         let press = |at: f64, key: u16| [(at, key, true), (at + 60.0, key, false)];
-        let keys = [
-            press(500.0, KEY_PLAYPAUSE),
-            press(1_500.0, KEY_PLAYPAUSE),
-            press(2_500.0, KEY_PLAYPAUSE),
-            press(3_500.0, KEY_PLAYPAUSE),
-            press(6_000.0, KEY_POWER),
-            press(12_000.0, KEY_POWER),
-        ];
+        let keys = [press(6_000.0, KEY_POWER), press(12_000.0, KEY_POWER)];
         let clock = std::rc::Rc::new(Cell::new(0.0f64));
         let mut keys = Script(keys.concat(), clock.clone());
         // Up the edge in steps, from the least light to 60 of 100.
@@ -2223,9 +2343,9 @@ mod tests {
             ui.advance(100);
         }
         for _ in 0..2 {
-            ui.button(Button::Next, Press::Short);
+            ui.walk(Button::Next, Press::Short);
         }
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         ui.advance(1_000);
         ui.advance(16);
         assert!(matches!(ui.app().page(), Page::Keyboard(_)));

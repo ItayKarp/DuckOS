@@ -13,7 +13,10 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::time::{Duration, Instant};
 
+use dacos_ui_model::{Balance, DacFilter};
+
 use crate::engine::{Output, Samples};
+use crate::filter::{Filter, Given};
 use crate::volume;
 
 /// The port the stock player selects; both jacks are fed from it.
@@ -149,6 +152,8 @@ pub struct AlsaOutput {
     /// What the last start did, step by step, and how long each took.
     steps: Vec<(&'static str, Duration)>,
     dropouts: u32,
+    balance: Balance,
+    filter: Given,
     lib: Lib,
 }
 
@@ -174,6 +179,8 @@ impl AlsaOutput {
             rate_change: RateChange::Reopen,
             steps: Vec::new(),
             dropouts: 0,
+            balance: Balance::default(),
+            filter: Given::new(Filter::new(DacFilter::default(), false)),
             lib,
         };
         // Silent first, then the route: nothing is heard until a level is set.
@@ -182,6 +189,41 @@ impl AlsaOutput {
         output.control("DOP_EN", Value::Switch(false))?;
         output.control("Output Port Switch", Value::Number(PORT_HEADSET))?;
         Ok(output)
+    }
+
+    /// The DAC is to be as `wanted` says, from the next sound on.
+    pub fn with_filter(mut self, wanted: Filter) -> AlsaOutput {
+        self.filter = Given::new(wanted);
+        self
+    }
+
+    /// Gives the card the filter if another has been chosen. The driver
+    /// remembers it from track to track. Music does not stop for one that
+    /// the card will not have.
+    fn follow_filter(&mut self) {
+        if let Some(number) = self.filter.due()
+            && let Err(why) = self.control("Digital Filter", Value::Number(c_long::from(number)))
+        {
+            eprintln!("sound: {why}");
+        }
+        if let Some(on) = self.filter.nos_due()
+            && let Err(why) = self.control("NOS_EN", Value::Switch(on))
+        {
+            eprintln!("sound: {why}");
+        }
+    }
+
+    /// The same between two blocks of a track. The driver waits 150 ms before
+    /// it changes NOS, longer than the card has sound for: that is a short
+    /// silence, and not the last sound over again or a click.
+    fn follow_filter_playing(&mut self) -> Result<(), String> {
+        if !self.filter.nos_waits() {
+            self.follow_filter();
+            return Ok(());
+        }
+        self.control("Mute Output", Value::Switch(true))?;
+        self.follow_filter();
+        self.control("Mute Output", Value::Switch(false))
     }
 
     pub fn set_rate_change(&mut self, way: RateChange) {
@@ -329,6 +371,7 @@ enum Value {
 impl Output for AlsaOutput {
     fn start(&mut self, rate: u32, channels: u16, wide: bool) -> Result<(), String> {
         self.steps.clear();
+        self.follow_filter();
         if self.set_up == Some((rate, channels, wide)) {
             // The same kind of track as the last: carry on with the device.
             // SAFETY: an open handle.
@@ -361,6 +404,7 @@ impl Output for AlsaOutput {
         if self.pcm.is_null() {
             return Err("the playback device is not open".into());
         }
+        self.follow_filter_playing()?;
         let (mut at, bytes_a_sample, len): (*const u8, usize, usize) = match (samples, self.wide) {
             (Samples::S16(s), false) => (s.as_ptr().cast(), 2, s.len()),
             (Samples::S24(s), true) => (s.as_ptr().cast(), 4, s.len()),
@@ -390,13 +434,21 @@ impl Output for AlsaOutput {
         Ok(())
     }
 
+    /// The card itself is opened, at the track's own rate and width and with
+    /// resampling forbidden, and the level of each side is set in the DAC. What the DAC
+    /// then does with its filter comes after the samples.
+    fn exact(&self) -> bool {
+        self.set_up.is_some()
+    }
+
     fn set_attenuation(&mut self, attenuation: u8) -> Result<(), String> {
-        let value = Value::Number(c_long::from(attenuation));
-        self.control(
-            "Left Playback Volume",
-            Value::Number(c_long::from(attenuation)),
-        )?;
-        self.control("Right Playback Volume", value)
+        let [left, right] = volume::sides(attenuation, self.balance.quieter());
+        self.control("Left Playback Volume", Value::Number(left.into()))?;
+        self.control("Right Playback Volume", Value::Number(right.into()))
+    }
+
+    fn set_balance(&mut self, balance: Balance) {
+        self.balance = balance;
     }
 
     fn pause(&mut self) -> Result<(), String> {
@@ -409,6 +461,7 @@ impl Output for AlsaOutput {
     }
 
     fn resume(&mut self) -> Result<(), String> {
+        self.follow_filter();
         if !self.pcm.is_null() {
             // SAFETY: an open handle.
             unsafe { (self.lib.pcm_prepare)(self.pcm) };

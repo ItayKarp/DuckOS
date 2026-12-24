@@ -48,7 +48,7 @@ fn settle(ui: &mut Ui) {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     ui.advance(16);
 }
 
@@ -84,11 +84,11 @@ fn the_recommenders_mixes_reach_the_screen() {
         .iter()
         .map(|r| r.0.as_str())
         .collect();
-    assert_eq!(rest, ["Artists", "Albums", "Songs", "Search", "Settings"]);
+    assert_eq!(rest, ["Artists", "Albums", "Songs", "Settings"]);
     save(&ui, "1-home");
 
     // Open the first mix with the Play button: its picks, in order.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     let listed = rows(&ui);
     let first = &today.mixes[0];
@@ -112,7 +112,7 @@ fn the_recommenders_mixes_reach_the_screen() {
         press(&mut ui, Button::Next);
     }
     save(&ui, "3-mix-scrolled");
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     let playing = ui.app().now_playing().unwrap();
@@ -133,9 +133,9 @@ fn the_recommenders_mixes_reach_the_screen() {
 
     // Back out to Home (long press on Play), then into the library: an album
     // played from there carries no reason.
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     save(&ui, "6-home-while-playing");
     let home = rows(&ui);
@@ -147,12 +147,12 @@ fn the_recommenders_mixes_reach_the_screen() {
     for _ in focus..albums_at {
         press(&mut ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     save(&ui, "7-albums");
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     let playing = ui.app().now_playing().unwrap();
     assert_eq!(playing.reason, "");
@@ -175,7 +175,7 @@ fn tap(ui: &mut Ui, x: f32, y: f32) {
 fn long_lists_scroll_tap_and_remember_their_place(ui: &mut Ui) {
     // Back to Home, then into Songs with the buttons.
     while ui.app().depth() > 1 {
-        ui.button(Button::Play, Press::Long);
+        ui.walk(Button::Play, Press::Long);
         settle(ui);
     }
     let songs_at = rows(ui).iter().position(|r| r.0 == "Songs").unwrap();
@@ -187,7 +187,7 @@ fn long_lists_scroll_tap_and_remember_their_place(ui: &mut Ui) {
     for _ in focus..songs_at {
         press(ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(ui);
     let songs: Vec<Option<u32>> = match ui.app().page() {
         Page::List(list) => list.rows.iter().map(|r| r.track).collect(),

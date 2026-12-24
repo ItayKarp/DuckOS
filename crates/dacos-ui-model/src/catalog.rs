@@ -204,6 +204,18 @@ impl Catalog {
             .map(|&i| &self.tracks[i as usize])
     }
 
+    /// The album to go on with after this one: the next by the same artist, as
+    /// on the artist's page, then the first by the next artist who has one.
+    pub fn album_after(&self, album: AlbumId) -> Option<AlbumId> {
+        let artist = self.album(album)?.artist;
+        let own = |artist| self.albums_by(artist).filter(move |a| a.artist == artist);
+        let next = own(artist).skip_while(|a| a.id != album).nth(1);
+        let at = *self.artist_at.get(&artist)? as usize;
+        let others = self.artists[at + 1..].iter();
+        next.or_else(|| others.flat_map(|a| own(a.id)).next())
+            .map(|a| a.id)
+    }
+
     pub fn artist_name(&self, id: ArtistId) -> &str {
         self.artist(id).map_or("", |a| a.name.as_str())
     }
@@ -438,6 +450,10 @@ mod tests {
         assert_eq!(titles(2), ["Guest Album", "Compilation"]);
         assert_eq!(titles(3), ["Host Album", "Compilation"]);
         assert_eq!(titles(1), ["Compilation"]);
+        // Each owner's own, and then the next owner's.
+        assert_eq!(c.album_after(10), Some(11));
+        assert_eq!(c.album_after(11), Some(12));
+        assert_eq!((c.album_after(12), c.album_after(99)), (None, None));
         assert_eq!(c.tracks_on(10).count(), 3);
         assert!(c.albums_by(99).next().is_none());
     }

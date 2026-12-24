@@ -251,3 +251,16 @@ fn bluetooth_that_a_crash_left_stopped_is_started_for_the_stock_player() {
     }
     assert!(!rests.exists());
 }
+
+#[test]
+fn charging_that_a_crash_left_held_goes_on() {
+    let card = Card::new("charger", "exit 1");
+    let charger = card.file("charger");
+    std::fs::write(&charger, "0").unwrap();
+    let status = Command::new("sh")
+        .arg(card.file("start.sh"))
+        .env("DACOS_CHARGER", &charger)
+        .status();
+    assert_eq!(status.unwrap().code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&charger).unwrap(), "1\n");
+}

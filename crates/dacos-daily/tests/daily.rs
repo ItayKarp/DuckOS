@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, RefreshOptions, Today, build, catalog, demo, refresh};
 use dacos_events::Event;
-use dacos_library::LibIndex;
+use dacos_library::{LibIndex, Sounds};
 use dacos_rec::Pool;
+use dacos_ui_model::Adventurousness;
 
 const TODAY: u32 = 20_805;
 const NOON: u32 = TODAY * DAY + 12 * 3600;
@@ -732,6 +733,55 @@ fn refresh_keeps_todays_mixes_until_the_day_or_the_inputs_change() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The library can fill neither the familiar nor the new part of its mixes:
+/// what there is was all taken, whatever the split was to be.
+#[test]
+fn the_setting_changes_the_mixes_of_a_small_library_too() {
+    let (mut index, events) = setup();
+    index.tracks.retain(|t| t.id % 4 == 0);
+    let mixes = |adventurousness| {
+        let params = Params {
+            adventurousness,
+            ..Params::default()
+        };
+        build(&index, &events, None, NOON, 0, &params)
+    };
+    let [familiar, balanced, adventurous] = Adventurousness::ALL.map(mixes);
+    // The mix of new music is what it says, whatever was asked.
+    let of = |today: &Today, unheard: bool| -> usize {
+        let picks = today.mixes.iter().flat_map(|m| &m.picks);
+        picks
+            .filter(|p| (p.pool == Pool::Unheard) == unheard)
+            .count()
+    };
+    assert!(balanced.mixes.iter().any(|m| m.picks.len() < 50), "small");
+    assert!(of(&familiar, true) < of(&balanced, true));
+    for mix in &familiar.mixes {
+        let new = mix.picks.iter().filter(|p| p.pool == Pool::Unheard);
+        let most = (mix.picks.len() as f32 * 0.25).round() as usize;
+        assert!(mix.picks.len() <= 10 || new.count() <= most, "{mix:?}");
+    }
+    // A shorter mix has room for fewer songs of one artist, so a known one may
+    // go too, but not many.
+    assert!(of(&familiar, false) * 10 >= of(&balanced, false) * 9);
+    assert!(of(&adventurous, true) >= of(&balanced, true));
+    assert!(of(&adventurous, false) <= of(&balanced, false));
+
+    // With nothing heard yet there is nothing familiar to keep to.
+    let cold = |adventurousness| {
+        let params = Params {
+            adventurousness,
+            ..Params::default()
+        };
+        build(&index, &[], None, NOON, 0, &params)
+    };
+    let sizes = |t: Today| t.mixes.iter().map(|m| m.picks.len()).collect::<Vec<_>>();
+    assert_eq!(
+        sizes(cold(Adventurousness::Familiar)),
+        sizes(cold(Adventurousness::Balanced))
+    );
+}
+
 #[test]
 fn a_damaged_saved_file_is_reported_and_replaced() {
     let (index, events) = setup();
@@ -817,4 +867,88 @@ fn new_music_is_named_saved_and_says_when_it_came() {
         reasons.iter().all(|r| r == "New · added 23 Dec"),
         "{reasons:?}"
     );
+}
+
+/// Every song of a genre sounds much like the others of it, and no genre like
+/// another.
+fn sounds_of(index: &LibIndex) -> Sounds {
+    let mut genres: Vec<&str> = index.tracks.iter().map(|t| t.genres[0].as_str()).collect();
+    genres.sort_unstable();
+    genres.dedup();
+    let mut sounds = Sounds::new(1, genres.len() + 4);
+    for track in &index.tracks {
+        let mut sound = vec![0i16; sounds.numbers];
+        let genre = genres.iter().position(|g| *g == track.genres[0]);
+        sound[genre.unwrap()] = 9_000;
+        for (n, own) in sound[genres.len()..].iter_mut().enumerate() {
+            *own = (track.id.wrapping_mul(2_654_435_761) >> (n * 7) & 0xfff) as i16;
+        }
+        sounds.insert(track.id, &sound);
+    }
+    sounds
+}
+
+#[test]
+fn a_library_without_tags_or_listening_is_grouped_by_how_it_sounds() {
+    let tagged = demo::library();
+    let mut bare = tagged.clone();
+    for track in &mut bare.tracks {
+        track.genres.clear();
+    }
+    let heard = Params {
+        sounds: sounds_of(&tagged),
+        ..Params::default()
+    };
+    let of_one_genre = |today: &Today| {
+        let genre = |track: u32| tagged.track(track).unwrap().genres[0].as_str();
+        let one = |picks: &[u32]| picks.iter().all(|&t| genre(t) == genre(picks[0]));
+        let mixes = today.mixes.iter();
+        let picks = mixes.map(|m| m.picks.iter().map(|p| p.track).collect::<Vec<_>>());
+        picks.filter(|picks| one(picks)).count()
+    };
+    let deaf = build(&bare, &[], None, NOON, 0, &Params::default());
+    let today = build(&bare, &[], None, NOON, 0, &heard);
+    assert!(today.mixes.len() >= 3, "{} mixes", today.mixes.len());
+    assert_eq!(of_one_genre(&today), today.mixes.len());
+    assert!(of_one_genre(&deaf) < 3, "it was the sound that did it");
+}
+
+#[test]
+fn the_music_is_grouped_again_once_much_more_of_it_was_listened_to() {
+    let (index, events, first) = first_build();
+    let all = sounds_of(&index);
+    let some = |share: usize| {
+        let mut sounds = Sounds::new(all.network, all.numbers);
+        let tracks = index.tracks.iter().take(index.tracks.len() * share / 100);
+        tracks.for_each(|t| sounds.insert(t.id, all.of(t.id).unwrap()));
+        Params {
+            sounds,
+            ..Params::default()
+        }
+    };
+    let next = |before: &Today, days: u32, share: usize| {
+        let now = NOON + days * DAY;
+        let today = build(&index, &events, Some(before), now, 0, &some(share));
+        // As it is after a night with the player off.
+        Today::parse(&today.to_text()).unwrap()
+    };
+    assert_eq!((first.clustered_on, first.sounds), (TODAY, 0));
+    let deaf = next(&first, 1, 0);
+    assert_eq!(deaf.clustered_on, TODAY, "in the middle of the week");
+    let half = next(&deaf, 2, 50);
+    assert_eq!(half.clustered_on, TODAY + 2);
+    assert_eq!(half.sounds as usize, index.tracks.len() / 2);
+    let little_more = next(&half, 3, 55);
+    assert_eq!(little_more.clustered_on, TODAY + 2);
+    assert_eq!(little_more.sounds, half.sounds);
+    let whole = next(&little_more, 4, 100);
+    assert_eq!(whole.clustered_on, TODAY + 4);
+
+    // The mixes stay where they were, under their names.
+    let named = |today: &Today| -> Vec<(u8, String)> {
+        let first = |t: &str| t.split(" · ").next().unwrap().to_string();
+        let mixes = today.mixes.iter();
+        mixes.map(|m| (m.slot, first(&m.title))).collect()
+    };
+    assert_eq!(named(&whole), named(&first));
 }

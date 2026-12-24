@@ -97,14 +97,14 @@ fn a_new_version_is_said_shown_downloaded_and_installed() {
     assert_eq!(ui.app().depth(), 1);
     // It does not come back; the mark on Settings stays.
     pass(&mut ui, BANNER_MS);
-    // The first press shows where the buttons are.
+    // Down to where the mark is.
     for _ in 0..9 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     pass(&mut ui, 100);
     check(&ui, "update_mark_on_home", &mut failures);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     ui.touch(Touch::Down, 120.0, 250.0);
     ui.touch(Touch::Move, 120.0, 120.0);
@@ -118,9 +118,9 @@ fn a_new_version_is_said_shown_downloaded_and_installed() {
     while ui.app().page().list().unwrap().focus != at {
         let up = ui.app().page().list().unwrap().focus > at;
         let button = if up { Button::Previous } else { Button::Next };
-        ui.button(button, Press::Short);
+        ui.walk(button, Press::Short);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(title(&ui), "Software Update");
     tap(&mut ui, row(0.0));

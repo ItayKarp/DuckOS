@@ -155,7 +155,7 @@ fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
     assert!(panel_down(&ui));
     tap(&mut ui, 98.0, 120.0);
     assert!(matches!(ui.app().page(), Page::List(list) if list.title == "Settings"));
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert!(panel_down(&ui));
     tap(&mut ui, 120.0, 310.0);
@@ -166,13 +166,12 @@ fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
         Page::List(list) => list.rows.iter().position(|r| r.title == "Songs"),
         _ => None,
     };
-    // (The first press after a touch only shows the focus.)
-    for _ in 0..=songs.unwrap() {
-        ui.button(Button::Next, Press::Short);
+    for _ in 0..songs.unwrap() {
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     for _ in 0..2 {
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         settle(&mut ui);
     }
     assert_eq!(*ui.app().page(), Page::NowPlaying);
@@ -185,14 +184,13 @@ fn the_bars_follow_a_finger_and_the_buttons_are_tapped() {
     tap(&mut ui, 98.0, 64.0);
     assert!(!ui.app().player_state().playing);
     assert!(panel_down(&ui));
-    // With the buttons: the first press shows the focus, on the button that
-    // was tapped, and the brightness is three on.
-    for _ in 0..4 {
-        ui.button(Button::Next, Press::Short);
+    // Row by row: the brightness is three on from the button that was tapped.
+    for _ in 0..3 {
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     let before = ui.app().brightness();
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     ui.advance(16);
     assert_eq!(ui.app().brightness(), (before / 25 + 1) * 25);
     check(&ui, "panel_focus_on_the_brightness", &mut failures);

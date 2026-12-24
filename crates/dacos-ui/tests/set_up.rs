@@ -93,9 +93,9 @@ fn the_set_up_leads_to_home() {
         while ui.app().page().list().unwrap().focus != at {
             let down = ui.app().page().list().unwrap().focus < at;
             let button = if down { Button::Next } else { Button::Previous };
-            ui.button(button, Press::Short);
+            ui.walk(button, Press::Short);
         }
-        ui.button(Button::Play, Press::Short);
+        ui.walk(Button::Play, Press::Short);
         settle(ui);
     };
     // The cafe's network, by finger.
@@ -106,7 +106,7 @@ fn the_set_up_leads_to_home() {
     let next = row(&ui, "Continue");
     press(&mut ui, next);
     assert_eq!(title(&ui), "Time Zone");
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     for (page, button) in [
         ("Welcome", "Continue"),
@@ -123,7 +123,7 @@ fn the_set_up_leads_to_home() {
 
     // Home is whole: down into a list and back, and the panel comes.
     press(&mut ui, 0);
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert_eq!(title(&ui), "Today");
     assert!(failures.is_empty(), "{failures:#?}");

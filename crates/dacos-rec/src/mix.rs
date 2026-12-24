@@ -76,6 +76,14 @@ pub struct MixParams {
     pub artist_gap: usize,
     /// How many top-activation tracks open the mix.
     pub anchors: usize,
+    /// At most this share of the mix as it comes out is unheard, or heard.
+    /// The quotas are shares of the planned size, which a small library never
+    /// fills: what it has is all taken, whatever the quotas say. 1.0 leaves it
+    /// at that.
+    pub unheard_most: f32,
+    pub heard_most: f32,
+    /// A mix is not made shorter than this to keep to those two.
+    pub shares_min_size: usize,
 }
 
 impl Default for MixParams {
@@ -108,17 +116,26 @@ impl Default for MixParams {
             max_recent_overlap: 0.4,
             artist_gap: 4,
             anchors: 3,
+            unheard_most: 1.0,
+            heard_most: 1.0,
+            shares_min_size: 10,
         }
     }
 }
 
 impl MixParams {
     /// Sets the pool shares from the Adventurousness setting, 0.0 (mostly
-    /// familiar) to 1.0 (mostly new to you). 0.5 gives the defaults.
+    /// familiar) to 1.0 (as much new as there is). 0.5 gives the defaults.
+    ///
+    /// Away from the middle it also limits what a mix that falls short may be
+    /// made of: at 0.0 no more than a quarter unheard, at 1.0 no more than
+    /// 65% heard, as the quotas there would have it.
     pub fn with_adventurousness(mut self, a: f32) -> Self {
         let a = a.clamp(0.0, 1.0);
         self.unheard_share = 0.15 + 0.20 * a;
         self.rediscover_share = 0.10 + 0.20 * a;
+        self.unheard_most = 1.0 - 0.75 * (1.0 - 2.0 * a).max(0.0);
+        self.heard_most = 1.0 - 0.35 * (2.0 * a - 1.0).max(0.0);
         self
     }
 
@@ -562,6 +579,8 @@ fn build_one<S: Similarity>(
     const HEARD: [Pool; 3] = [Pool::Familiar, Pool::Filler, Pool::Rediscover];
     const UNHEARD: [Pool; 1] = [Pool::Unheard];
     let (artist_cap, album_cap) = (sel.artist_cap, sel.album_cap);
+    let most = |share: f32| (params.size as f32 * share).round() as usize;
+    let most = [most(params.heard_most), most(params.unheard_most)];
     for (pools, caps) in [
         (&HEARD[..], (artist_cap, album_cap)),
         (&HEARD[..], (artist_cap, album_cap * 2)),
@@ -571,12 +590,26 @@ fn build_one<S: Similarity>(
     ] {
         (sel.artist_cap, sel.album_cap) = caps;
         for &pool in pools {
-            let missing = params.size.saturating_sub(sel.order.len());
+            let new = pool == Pool::Unheard;
+            let there = sel.order.iter();
+            let there = there.filter(|&&c| (cands[c].pool == Pool::Unheard) == new);
+            let missing = params
+                .size
+                .saturating_sub(sel.order.len())
+                .min(most[usize::from(new)].saturating_sub(there.count()));
             sel.take(&mut cands, sim, pool, missing);
         }
     }
 
-    sel.trim_artists(&cands);
+    // Each may undo what the other has seen to.
+    loop {
+        let before = sel.order.len();
+        sel.trim_artists(&cands);
+        sel.trim_pools(&cands);
+        if sel.order.len() == before {
+            break;
+        }
+    }
     if sel.order.len() < params.min_size {
         return Vec::new();
     }
@@ -674,11 +707,32 @@ impl Selection<'_> {
             };
             let of_artist = |&c: &usize| self.artist_of(&cands[c]) == artist;
             if let Some(last) = self.order.iter().rposition(of_artist) {
-                self.order.remove(last);
+                self.remove(last, cands);
             }
-            for (_, n) in self.artists.iter_mut().filter(|(a, _)| *a == artist) {
-                *n -= 1;
+        }
+    }
+
+    /// Takes out what is unheard, or heard, beyond the most the mix may have
+    /// of it, the last picked first.
+    fn trim_pools(&mut self, cands: &[Cand]) {
+        let params = self.params;
+        for (is_unheard, most) in [(true, params.unheard_most), (false, params.heard_most)] {
+            let of_kind = |&c: &usize| (cands[c].pool == Pool::Unheard) == is_unheard;
+            while self.order.len() > params.shares_min_size
+                && self.order.iter().filter(|c| of_kind(c)).count()
+                    > (self.order.len() as f32 * most).round() as usize
+                && let Some(last) = self.order.iter().rposition(of_kind)
+            {
+                self.remove(last, cands);
             }
+        }
+    }
+
+    fn remove(&mut self, place: usize, cands: &[Cand]) {
+        let gone = self.order.remove(place);
+        let artist = self.artist_of(&cands[gone]);
+        for (_, n) in self.artists.iter_mut().filter(|(a, _)| *a == artist) {
+            *n -= 1;
         }
     }
 

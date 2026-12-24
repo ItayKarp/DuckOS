@@ -774,13 +774,19 @@ fn whoever_routes_the_sound_is_told_that_it_moves_from_one_device_to_another() {
     radio.set_power(true);
     until(&mut radio, "three devices", |s| s.devices.len() == 3);
     let to = |radio: &mut BluezBluetooth, address: &str, name: &str, link_then: Link| {
+        // Connecting may be under way before the first look.
+        let before = sound.get();
         radio.connect(address);
         let deadline = Instant::now() + Duration::from_secs(5);
-        said(&sound, || {
+        let mut all = said(&sound, || {
             radio.tick(16);
             assert!(Instant::now() < deadline, "{name} was never {link_then:?}");
             link(radio.state(), name) != Some(link_then) || sound.get() == Goes::Moving
-        })
+        });
+        if all.first() != Some(&before) {
+            all.insert(0, before);
+        }
+        all
     };
 
     // The first device: there is nothing to move from.

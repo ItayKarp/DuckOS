@@ -23,7 +23,7 @@ fn settle(ui: &mut Ui) {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     ui.advance(16);
 }
 
@@ -102,13 +102,11 @@ fn swipes_go_back_open_now_playing_and_skip_tracks() {
     assert!(is_list(&ui), "no panel");
     assert_eq!(ui.app().depth(), 1);
 
-    // Into Artists with the buttons, as the golden test does. The touches
-    // hid the focus bar, and the first press only brings it back.
-    press(&mut ui, Button::Next);
+    // Into Artists row by row, as the golden test does.
     for _ in 0..4 {
         press(&mut ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(ui.app().depth(), 2);
 
@@ -131,18 +129,18 @@ fn swipes_go_back_open_now_playing_and_skip_tracks() {
     assert!(is_list(&ui));
 
     // Down to an album and play its third track.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     for _ in 0..8 {
         press(&mut ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     press(&mut ui, Button::Next);
     press(&mut ui, Button::Next);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     let album_depth = ui.app().depth() - 1;

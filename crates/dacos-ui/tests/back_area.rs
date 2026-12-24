@@ -36,9 +36,9 @@ fn the_back_mark_on_now_playing_is_easy_to_hit() {
     ui.advance(16);
 
     // Play the first song of the first mix, with the buttons.
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert!(on_now_playing(&ui));
     let list_depth = ui.app().depth() - 1;

@@ -112,7 +112,7 @@ fn check(ui: &Ui, name: &str) {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     ui.advance(16);
     // Now Playing waits a moment for its cover, then moves.
     while ui.is_animating() {
@@ -154,7 +154,7 @@ fn covers_take_their_places_when_they_come() {
     ui.advance(16);
     check(&ui, "covers_now_playing_dark");
 
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     ui.advance(TRANSITION_MS as u32 + 50);
     ui.advance(16);
     check(&ui, "covers_mini_player");

@@ -120,7 +120,35 @@ context_id   u8    mix slot, playlist number, …
 
 **Why not on the player.** No current music embedding model fits. MERT is about 380 MB of weights, MuQ about 1.2 GB, the CLAP music checkpoint is 2.35 GB. Even a small EfficientNet-class model is estimated at 15–30 s per track on a scalar 1 GHz MIPS core: 9–17 days of continuous CPU for 50,000 tracks. v0.1's "about 2 s per track" is not achievable with a neural model on this chip.
 
+**Measured on the player on 2026-12-23, and that estimate was too high.** A network of the size and shape of Discogs-EffNet (EfficientNet-B0, 3.96 M weights, a picture of 128 frames by 96 bands for each 2 s of sound), with int8 weights read straight from a file on the card and loops written by hand in C, with made-up weights, since the time does not depend on them:
+
+| | Medium (B0) | Tiny (half the width, no squeeze-and-excite, 0.74 M weights) |
+|---|---|---|
+| One piece of 2 s, int8 | 0.70 s (134 M multiply-adds a second) | 0.22 s |
+| The same, int8 weights and f32 activations | 0.82 s | 0.27 s |
+| A song, four pieces, with decoding, on five real songs | 3.2 s of the processor for FLAC, 3.6 s for MP3 | 1.3 s and 1.7 s |
+| Memory at most, model alone | 6.3 MB int8, 9.6 MB f32 | 2.9 MB and 4.1 MB |
+| The same with decoding a song | 9.0 MB | 5.9 MB |
+
+Of the 6.3 MB about 4 MB are the weights' file, which the system can drop. By the clock, at the lowest priority but one step with DACOS idle beside it, a song took 3.5 to 3.9 s with the medium model: about 5 hours for 5,000 songs. So the analysis can be done on the player. **Not known yet:** what it does to the battery, and whether music plays on undisturbed beside it.
+
+**The real model on the Mac, the same day.** Discogs-EffNet (`discogs-effnet-bsdynamic-1`, 18 MB in f32; 92.9 M multiply-adds a piece, as in the timing) with Essentia's own sound picture, on 247 songs of the owner's library (71 artists). Vectors are averaged over the pieces, made unit length and centred on the library:
+
+| | Same ten nearest as with the whole song | The whole song's nearest is among the ten | Same artist, of the three nearest from other albums | Same genre tag, of the ten nearest by other artists |
+|---|---|---|---|---|
+| Whole song | 100% | 100% | 59% | 29% |
+| 8 pieces of 2 s | 78% | 99% | 58% | 29% |
+| 4 pieces | 72% | 94% | 55% | 27% |
+| 1 piece | 40% | 55% | 43% | 23% |
+| 4 pieces, weights in int8 and the rest in f32 | 72% | 96% | 55% | 27% |
+| 4 pieces, everything in int8 | 28% | 42% | 30% | 18% |
+| By chance | 4% | 5% | 8% | 6% |
+
+So: **int8 weights (one scale for each output channel) with f32 activations lose nothing**, and are the version timed at 0.82 s a piece and 9.6 MB; everything in int8, converted in the simplest way (range of 40 of the songs), is not usable. Four pieces keep nearly all of what helps, eight a little more. With decoding that is about 4 s a song for four pieces, or 8 s for eight. The sound picture must be Essentia's (Slaney bands, `log10(1 + 10000 x)`); that of the timing program was only of the same size. The licence stays a matter (non-commercial, share alike): the file is not in the repository.
+
 **Model: Essentia Discogs-EffNet** (ONNX, 1280-d). It was built for similarity, it is a small CNN, and it comes with a 400-style Discogs classifier that names mixes for free. Licence: **CC BY-NC-SA 4.0** (v0.1 said NC-ND; that was wrong). Fine for a personal non-commercial project, a blocker for anything commercial. MAEST is the upgrade if style accuracy disappoints.
+
+**As built (2026-12-23), the player listens itself** (`crates/dacos-listen`, `crates/dacos/src/listening.rs`): four pieces of 2 s a song, on the cable, with the screen off and no music. It keeps 128 numbers of a song in `.dacos/sounds`: the 1,280 of the network along the directions in which it tells its 400 styles apart. The analyzer on the Mac below was not built; what only it would give (styles, tempo, energy, key, loudness) is still to come.
 
 **`dacos-sync analyze`** (runs when music is copied; `ort` crate with the Core ML provider):
 
@@ -168,6 +196,7 @@ after all files:
 |---|---|
 | **v0 (no audio analysis yet)** | Metadata: same album 1.0 · same artist 0.8 · shared genre tag 0.3 · same decade 0.1. For two tracks by different artists, up to 0.4 more for how much the artists are played together (§3.5) |
 | **v1** | Cosine of the 64-d int8 vectors: `i8 × i8` accumulated in `i32` (maximum 64 × 127² ≈ 1.03 M, no overflow) |
+| **As built (2026-12-23)** | v0, and up to 0.6 more or less for sound: 128 numbers a song, made on the player, their direction from the middle of the library in `i8`; a cosine of 0.35 changes nothing, 0.8 adds all of it, and less than 0.35 takes away. Between albums sound weighs 0.8 beside the tags' 0.6. A song that was not listened to is compared as in v0 |
 | **v2** | v1 blended with co-play (sparse track edges; the artist-level part was brought forward into v0) |
 
 Brute force is fine: one query against 50,000 vectors is 3.2 M multiply-adds, an estimated 20–30 ms. No approximate-nearest-neighbour index is needed.
@@ -338,7 +367,7 @@ for each cluster c, largest activation mass first:
 - **Heard and unheard tracks are shortlisted separately** (1,500 each). One shared shortlist fills with the tracks nearest the seeds, which are the ones already played, and starves the Unheard pool in a large library.
 - **Date-seeded Gumbel noise** gives daily variety while staying reproducible: every random draw uses a generator seeded by `hash(date, slot, track)`, so regenerating after a reboot gives the identical mix.
 - **Calibration** (Steck's re-ranking) keeps sub-styles in proportion to how much of each you play.
-- **The Adventurousness setting** moves the quotas, but never the 15% Unheard floor.
+- **The Adventurousness setting** has three choices, Familiar, Balanced and Adventurous, and moves the quotas, but never the 15% Unheard floor: 75/10/15, 55/20/25 and 35/30/35. The quotas are shares of the planned 50, and a small library fills none of them: all that fits is taken, whatever they say (on the owner's 308 songs the three gave the same mixes, 2026-12-23). So the mix as it comes out is limited too: with Familiar no more than a quarter is unheard, with Adventurous no more than 65% heard. What is beyond that is taken out, the last picked first, but never below 10 songs. The mix gets shorter, not better filled. Balanced has no such limit, nor has a listener of whom nothing is known yet, nor the mix of new music. The choice is one of the inputs of a day's mixes: another one makes them again at once.
 - The familiar-heavy default is supported by data: on Deezer about 84% of tracks in listening sessions are repeats. Unheard and forgotten tracks get their own pools because "discovery inside what you already own" is what a local library can do that streaming cannot.
 
 ### 4.3 Sequencing
@@ -500,7 +529,7 @@ Seeds sent with a token are attributable to that account. Imported third-party h
 
 ## 6. Compute and storage budget (estimates)
 
-Assumptions: 100–200 M scalar int8 multiply-adds per second and 10 MB/s sequential card reads. **Neither is measured; both are the first thing to measure (spike 4).**
+Assumptions: 100–200 M scalar int8 multiply-adds per second and 10 MB/s sequential card reads. **The first is measured (2026-12-23, §2.3): 156 M a second in 1x1 convolutions. The second is not (spike 4).**
 
 | Step on the player | Estimate |
 |---|---|
@@ -698,7 +727,7 @@ Built and tested in `crates/dacos-rec` (93 unit and end-to-end tests on syntheti
 |---|---|
 | Event rewards (§3.1) | Implemented, including flick, streak, "replaced", shuffle and imported weights, and scrobbles as activation-only evidence. The classifier streams the log with a five-play window. |
 | Activation and valuation (§3.2–3.4) | Implemented. The intent multiplier applies to both. |
-| Similarity (§2.4, §4.1) | Tags: same album 1.0, same artist 0.8, shared genre 0.3, same decade 0.1; albums weigh genre cosine 0.6, same artist 0.3, closeness in years 0.1. Plus artist co-play: up to 0.4 between tracks, weight 0.4 × confidence between albums. Evidence that is missing for a pair drops out and the rest is renormalised. |
+| Similarity (§2.4, §4.1) | Tags: same album 1.0, same artist 0.8, shared genre 0.3, same decade 0.1; albums weigh genre cosine 0.6, same artist 0.3, closeness in years 0.1. Plus artist co-play: up to 0.4 between tracks, weight 0.4 × confidence between albums. Evidence that is missing for a pair drops out and the rest is renormalised. Since 2026-12-23 also sound, where it is known (§2.4). |
 | Co-play (§3.5) | Sessions cut at 30 minutes of silence; per artist pair, sessions together above chance; confidence from the number of sessions; the recommender's own mixes excluded; 512 artists tracked. |
 | Clustering (§4.1) | Implemented with the separation criterion (scored without same-artist pairs), a minimum likeness for joining a cluster (albums like nothing else are left out), genre families, the 8% mass rule, slot matching by permutation, daily re-assignment with hysteresis, weekly re-clustering, and early re-clustering when 25% of activation is in unseen albums. |
 | Mix building (§4.2) | Three pools with quotas, the 15% Unheard floor, Thompson sampling, date-seeded Gumbel noise, diversity penalty, artist/album caps, shortfalls made up from known music first, ties shared between clusters, the recent-overlap cap, the valuation gate, satiation, "not for this mix", hide. |

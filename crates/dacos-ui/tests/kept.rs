@@ -12,7 +12,7 @@ fn settle(ui: &mut Ui) {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     settle(ui);
 }
 
@@ -25,7 +25,10 @@ fn a_screen_gone_back_to_is_as_it_was_left() {
     let mut ui = Ui::new(App::new(catalog::demo(), Box::new(FakePlayer::new()))).unwrap();
     settle(&mut ui);
 
-    // Into a mix and some way down it.
+    // Into a mix and some way down it, with the bar on the row.
+    press(&mut ui, Button::Play);
+    ui.command(Command::Back);
+    settle(&mut ui);
     let home = ui.frame().to_vec();
     press(&mut ui, Button::Play);
     let mix = title(&ui).to_string();
@@ -60,6 +63,10 @@ fn a_screen_gone_back_to_is_as_it_was_left() {
         ui.window_writes() - before
     );
     assert_ne!(ui.frame(), deep, "the song is marked and the bar is there");
+    // A touch takes the bar off the row; one on the title does no more.
+    ui.touch(Touch::Down, 120.0, 40.0);
+    ui.touch(Touch::Up, 120.0, 40.0);
+    ui.advance(16);
     let playing = ui.frame().to_vec();
     // By the mini player.
     ui.touch(Touch::Down, 100.0, 300.0);
@@ -69,7 +76,7 @@ fn a_screen_gone_back_to_is_as_it_was_left() {
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     ui.command(Command::Back);
     settle(&mut ui);
-    assert_eq!(ui.frame(), playing);
+    assert!(ui.frame() == playing, "the list is as it was");
     assert!(ui.window_writes() > written, "the count counts");
 
     // The song plays on. Now Playing would show it, but is hidden, and the

@@ -30,9 +30,10 @@ use std::time::Duration;
 use dacos_ui_model::bluetooth::Power;
 use dacos_ui_model::catalog::{AlbumId, Tint, TrackId};
 use dacos_ui_model::covers::{Covers, Sides};
+use dacos_ui_model::equalizer::MOST;
 use dacos_ui_model::{
-    App, Button, Code, Command, Effect, Key, Layer, ListPage, Page, PlayMode, Press, Sideways,
-    Switch, Tone, Wanted, input,
+    Accent, App, Balance, Button, Code, Command, Curve, Effect, Key, Layer, ListPage, Mark, Page,
+    PlayMode, Press, Sideways, Switch, TextSize, Tone, Wanted, input,
 };
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType, Rgb565Pixel};
 use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
@@ -41,7 +42,7 @@ use slint::{Rgba8Pixel, SharedPixelBuffer, VecModel};
 
 pub use boot::Boot;
 pub use compositor::{
-    dissolve, ease_out_cubic, glass_panel, nudge, pan, pan_foot, sheet, slide, wake,
+    cover, dissolve, ease_out_cubic, glass_panel, nudge, pan, pan_foot, sheet, slide, wake,
 };
 
 slint::include_modules!();
@@ -73,14 +74,88 @@ pub const SKIP_SLIDE_WAIT_MS: u64 = 1000;
 /// the panel down: the status bar and a little under it, 4 mm on the panel.
 pub const PULL_BAND: f32 = 32.0;
 
-const ROW_HEIGHT: f32 = 44.0;
-const ROW_HEIGHT_TWO_LINE: f32 = 54.0;
-/// A line of a text.
-const ROW_HEIGHT_TEXT: f32 = 22.0;
+/// What the chosen size of text changes, in pixels.
+#[derive(Debug, Clone, Copy)]
+struct Sizes {
+    /// How high a list's rows are: with one line, with two, a line of a
+    /// text, and a heading.
+    row: f32,
+    row_two_line: f32,
+    row_text: f32,
+    heading: f32,
+    /// The title of a page over it, and the text in them.
+    nav: f32,
+    nav_w: f32,
+    title: f32,
+    small: f32,
+    text: f32,
+    /// Where a row's two lines begin, and how high they are.
+    lines: [f32; 3],
+    /// The title and the artist: on the mini player, and on Now Playing.
+    mini: [f32; 2],
+    now: [f32; 2],
+}
+
+impl Sizes {
+    const NORMAL: Sizes = Sizes {
+        row: 44.0,
+        row_two_line: 54.0,
+        row_text: 22.0,
+        heading: 34.0,
+        nav: 17.0,
+        nav_w: 152.0,
+        title: 17.0,
+        small: 13.0,
+        text: 15.0,
+        lines: [8.0, 22.0, 16.0],
+        mini: [15.0, 12.0],
+        now: [18.0, 13.0],
+    };
+
+    /// Small makes room for more rows, which stay high enough for a finger.
+    /// The player's own lines are as they were: nothing would be won there.
+    const fn of(size: TextSize) -> Sizes {
+        match size {
+            TextSize::Small => Sizes {
+                row: 40.0,
+                row_two_line: 48.0,
+                row_text: 20.0,
+                heading: 32.0,
+                title: 15.0,
+                small: 12.0,
+                text: 14.0,
+                lines: [6.0, 20.0, 15.0],
+                ..Sizes::NORMAL
+            },
+            TextSize::Normal => Sizes::NORMAL,
+            TextSize::Large => Sizes {
+                row: 50.0,
+                row_two_line: 62.0,
+                row_text: 24.0,
+                heading: 38.0,
+                nav: 19.0,
+                nav_w: 166.0,
+                title: 19.0,
+                small: 15.0,
+                text: 16.0,
+                lines: [8.0, 25.0, 19.0],
+                // Its title has no room to be larger.
+                mini: [15.0, 13.0],
+                now: [20.0, 14.0],
+            },
+        }
+    }
+
+    const fn row_title(&self) -> fit::Style {
+        fit::Style::new(self.title, 400)
+    }
+}
 
 /// How long a message stays, and how far up it is pushed to go sooner.
 pub const BANNER_MS: u64 = 6_000;
 const BANNER_PUSH: f32 = 8.0;
+/// How far down the panel that explains a setting is pushed to go.
+const ABOUT_PUSH: f32 = 24.0;
 
 /// A finger that carries a song this close to an end of the list scrolls it,
 /// by so many pixels a millisecond at the most.
@@ -168,7 +243,7 @@ impl RowsView<'_> {
             self,
             get_list_a_row_height,
             get_list_b_row_height,
-            ROW_HEIGHT
+            Sizes::NORMAL.row
         )
     }
     fn set_row_height(&self, height: f32) {
@@ -272,6 +347,12 @@ impl Platform for Backend {
 enum Bar {
     Brightness,
     Volume,
+    /// Between left and right, on its page in Settings. Its level is how
+    /// many steps it is from the left end.
+    Balance,
+    /// A band of the equaliser: the only ones that go up and down. Its level
+    /// is how many steps it is from the bottom.
+    Band(usize),
 }
 
 /// A finger that went down on one of the bars. Once the bar goes with it, it
@@ -287,6 +368,15 @@ struct Slide {
     /// only rests on a bar changes nothing: a volume that jumps to where it
     /// was touched could be a loud surprise.
     sliding: bool,
+}
+
+/// A band's pitch, as short as it is written under its slider.
+fn pitch(hz: u16) -> String {
+    match hz {
+        ..1_000 => hz.to_string(),
+        _ if hz.is_multiple_of(1_000) => format!("{}k", hz / 1_000),
+        _ => format!("{:.1}k", f32::from(hz) / 1_000.0),
+    }
 }
 
 /// How far a finger goes on a bar before the bar goes with it.
@@ -342,6 +432,8 @@ const PRESS_MS: u64 = 450;
 /// The power menu among the view's screens.
 const POWER_SCREEN: i32 = 4;
 const CODE_SCREEN: i32 = 5;
+/// And the equaliser's sliders.
+const BANDS_SCREEN: i32 = 6;
 const PRESS_SLOP: f32 = gesture::TAP_SLOP;
 
 /// How long Delete is held before it goes on by itself, and how fast then.
@@ -418,6 +510,12 @@ enum Motion {
     /// The song on a dark screen gives way to the screen it covered, both
     /// going up by this many rows: the cover's way to its place there.
     Wake(usize),
+    /// The panel that explains a setting comes up over the lower part of the
+    /// page, from this row of the screen down, or goes away again.
+    Cover {
+        top: usize,
+        up: bool,
+    },
 }
 
 impl Motion {
@@ -543,7 +641,8 @@ pub struct Ui {
     began: bool,
     /// The album covers at hand. Lists ask for more while they are read.
     shelf: RefCell<art::Shelf>,
-    /// The button focus bar is visible. It hides when the screen is touched.
+    /// The bar on the focused row is visible: only while something goes
+    /// through a list without a finger ([`Ui::walk`]).
     show_focus: bool,
     /// Sizes read once from the Slint theme, so they are defined in one place.
     metrics: Metrics,
@@ -573,6 +672,8 @@ pub struct Ui {
     seek_glyphs: Rc<VecModel<Glyph>>,
     /// The two of them as they were last given, in seconds.
     seek_times: Option<(u32, u32)>,
+    /// The size of text and the accent colour the screens are drawn with.
+    look: (TextSize, Accent),
     /// The finger on the keyboard.
     typing: Option<Typing>,
     /// How high the finger is that moves a song of the queue.
@@ -617,6 +718,9 @@ pub struct Ui {
     banner_until: Option<u64>,
     /// Where on it a finger went down.
     on_banner: Option<f32>,
+    /// Where a finger went down while a setting was explained. It is that
+    /// panel's until it lifts.
+    on_about: Option<f32>,
     /// What was drawn for a screen that is off; nothing while it is on.
     dark: Option<Dark>,
     /// Whether the battery of the song there was drawn with the cable in.
@@ -657,7 +761,7 @@ struct Metrics {
     badge_w: f32,
     mark_w: f32,
     handle_w: f32,
-    heading_h: f32,
+    sizes: Sizes,
     /// A code's card.
     code: usize,
     code_small: usize,
@@ -691,6 +795,13 @@ struct Metrics {
     quick_h: f32,
     quick_w: f32,
     bar_x: f32,
+    /// The way of the balance's slider from end to end.
+    slider_w: f32,
+    /// The equaliser's sliders: where they begin, from the top and from the
+    /// side, and the way of a thumb.
+    band_y: f32,
+    band_x: f32,
+    band_h: f32,
     bar_w: f32,
     bar_h: f32,
     bar_min: f32,
@@ -713,27 +824,17 @@ struct Metrics {
 
 // How each piece of text from tags is drawn. These repeat what `app.slint`
 // says for the element, and must: a text is measured as it will be drawn.
-const ROW_TITLE: fit::Style = fit::Style::new(17.0, 400);
-const ROW_TITLE_PLAYING: fit::Style = fit::Style::new(17.0, 600);
 /// The best of a search, over the keys.
 const MATCH_TITLE: fit::Style = fit::Style::new(15.0, 400);
 const MATCH_SUBTITLE: fit::Style = fit::Style::new(12.0, 400);
-const ROW_TEXT: fit::Style = fit::Style::new(15.0, 400);
-const ROW_HEADING: fit::Style = fit::Style::new(13.0, 600);
-const ROW_SUBTITLE: fit::Style = fit::Style::new(13.0, 400);
 const LARGE_TITLE: fit::Style = fit::Style {
     size: 28.0,
     weight: 700,
     spacing: -0.4,
 };
 const NAV_TITLE: fit::Style = fit::Style::new(17.0, 600);
-const MINI_TITLE: fit::Style = fit::Style::new(15.0, 600);
-const MINI_ARTIST: fit::Style = fit::Style::new(12.0, 400);
-const NOW_TITLE: fit::Style = fit::Style::new(18.0, 700);
-const NOW_BYLINE: fit::Style = fit::Style::new(13.0, 400);
 const SEEK_TIME: fit::Style = fit::Style::new(22.0, 600);
 const NOW_HEADER: fit::Style = fit::Style::new(12.0, 600);
-const ROW_VALUE: fit::Style = fit::Style::new(13.0, 400);
 
 /// The width `text` takes when drawn in `style`, from the toolkit's own text
 /// engine, by way of a hidden text element in the window.
@@ -818,7 +919,7 @@ impl Ui {
         view.on_next_mode(push(&requests, Request::NextMode));
         view.on_like(push(&requests, Request::Like));
         view.on_search(push(&requests, Request::Search));
-        view.set_search_glass(search_glass());
+        view.set_search_glass(search_glass(Accent::default()));
         view.on_open_queue(push(&requests, Request::OpenQueue));
         {
             let requests = requests.clone();
@@ -864,7 +965,7 @@ impl Ui {
             badge_w: theme.get_badge_w(),
             mark_w: theme.get_mark_w(),
             handle_w: theme.get_handle_w(),
-            heading_h: theme.get_heading_h(),
+            sizes: Sizes::NORMAL,
             code: theme.get_code() as usize,
             code_small: theme.get_code_small() as usize,
             trail_gap: theme.get_trail_gap(),
@@ -896,6 +997,10 @@ impl Ui {
             quick_h: theme.get_quick_h(),
             quick_w: theme.get_quick_w(),
             bar_x: theme.get_bar_x(),
+            slider_w: theme.get_slider_w(),
+            band_y: theme.get_band_y(),
+            band_x: theme.get_band_x(),
+            band_h: theme.get_band_h(),
             bar_w: theme.get_bar_w(),
             bar_h: theme.get_bar_h(),
             bar_min: theme.get_bar_min(),
@@ -951,7 +1056,7 @@ impl Ui {
             begins: false,
             began: false,
             shelf: RefCell::default(),
-            show_focus: true,
+            show_focus: false,
             metrics,
             fitter: fit::Fitter::default(),
             shown_track: None,
@@ -985,15 +1090,21 @@ impl Ui {
             setting_up: false,
             banner_until: None,
             on_banner: None,
+            on_about: None,
             grip: None,
             bar_end: None,
             seek_glyphs: Rc::default(),
             seek_times: None,
+            look: Default::default(),
         };
         ui.view.set_seek_glyphs(ui.seek_glyphs.clone().into());
         let (ruler, width) = (ui.view.clone_strong(), ui.metrics.page_text_w);
-        ui.app
-            .set_wrap(move |text| fit::wrap(text, width, |line| measure(&ruler, line, ROW_TEXT)));
+        ui.app.set_wrap(move |text| {
+            let size = ruler.global::<Theme>().get_text_size();
+            let style = fit::Style::new(size, 400);
+            fit::wrap(text, width, |line| measure(&ruler, line, style))
+        });
+        ui.sync_look();
         // Started with the set-up, which lies over Home.
         if ui.app.setting_up() {
             ui.setting_up = true;
@@ -1084,6 +1195,7 @@ impl Ui {
             (None, Page::Controls(_)) => "on the panel",
             (None, Page::Keyboard(_)) => "on the keyboard",
             (None, Page::Code(_)) => "on a code to be scanned",
+            (None, Page::Bands(_)) => "on the equaliser's sliders",
             (None, Page::Power(_)) => "on the power menu",
         }
     }
@@ -1141,8 +1253,23 @@ impl Ui {
 
     /// A physical key press.
     pub fn button(&mut self, button: Button, press: Press) {
+        if !self.app.lets(button, press) {
+            return;
+        }
         self.app.touched();
-        if let Some(command) = input::map(button, press, self.app.context()) {
+        for command in self.app.key(button, press).into_iter().flatten() {
+            self.command(command);
+        }
+    }
+
+    /// Goes through lists without a finger, for tests and for what runs by
+    /// itself: see [`input::walk`]. Elsewhere it is [`button`](Self::button).
+    pub fn walk(&mut self, button: Button, press: Press) {
+        if !self.app.lets(button, press) {
+            return;
+        }
+        self.app.touched();
+        if let Some(command) = input::walk(button, press, self.app.context()) {
             self.command(command);
         }
     }
@@ -1151,19 +1278,8 @@ impl Ui {
     pub fn command(&mut self, command: Command) {
         // Whatever a swipe was waiting for, this is something else.
         self.skip_slide = None;
-        let navigates = matches!(
-            command,
-            Command::Up | Command::Down | Command::Select | Command::Back
-        );
-        if navigates && !self.show_focus && self.app.screen_on() {
-            // The focus bar was hidden by a touch. The first key press only
-            // brings it back, so the user sees where they are before moving.
-            self.show_focus = true;
-            if matches!(command, Command::Up | Command::Down) {
-                self.sync_page(false);
-                self.keep_focus_visible();
-                return;
-            }
+        if matches!(command, Command::Up | Command::Down | Command::Select) {
+            self.show_focus = self.app.screen_on();
         }
         let song_stayed = self.app.staying_song().is_some();
         let was_on = self.app.screen_on();
@@ -1298,6 +1414,7 @@ impl Ui {
     pub fn touch(&mut self, kind: Touch, x: f32, y: f32) {
         if !self.app.screen_on() {
             self.on_banner = None;
+            self.on_about = None;
             self.forget_touch();
             self.touch_song(kind, x, y);
             return;
@@ -1307,7 +1424,7 @@ impl Ui {
             self.touch(Touch::Move, x, y);
         }
         self.app.touched();
-        if self.touch_banner(kind, x, y) {
+        if self.touch_banner(kind, x, y) || self.touch_about(kind, y) {
             return;
         }
         let position = LogicalPosition::new(x, y);
@@ -1324,12 +1441,16 @@ impl Ui {
                 self.slide = self
                     .bar_at(x, y)
                     .filter(|_| still && matches!(self.app.page(), Page::Controls(_)))
+                    .or_else(|| self.slider_at(y).filter(|_| still))
+                    .or_else(|| self.band_at(x, y).filter(|_| still))
                     .map(|bar| Slide {
                         bar,
                         from: (x, y),
                         level: match bar {
                             Bar::Brightness => self.app.brightness(),
                             Bar::Volume => self.shown_volume.unwrap_or(0),
+                            Bar::Balance => (self.app.balance().at() + Balance::END).unsigned_abs(),
+                            Bar::Band(band) => (self.band_level(band) + MOST).unsigned_abs(),
                         },
                         sliding: false,
                     });
@@ -1443,6 +1564,7 @@ impl Ui {
                 self.let_go();
                 self.pressing = None;
                 if self.slide.take().is_some() {
+                    self.slide_ended();
                     return;
                 }
                 if let Some(mut grip) = self.grip.take() {
@@ -1609,6 +1731,59 @@ impl Ui {
         true
     }
 
+    /// While a setting is explained nothing under it is touched. A finger
+    /// going down takes the panel away, and so does a tap beside it. Returns
+    /// true if the finger is the panel's.
+    fn touch_about(&mut self, kind: Touch, y: f32) -> bool {
+        if kind == Touch::Down {
+            self.on_about = self.app.explained().map(|_| y);
+        }
+        let Some(began) = self.on_about else {
+            return false;
+        };
+        let beside = began < self.view.get_about_top();
+        let done = match kind {
+            Touch::Down => false,
+            Touch::Move => y - began >= ABOUT_PUSH,
+            Touch::Up => {
+                self.on_about = None;
+                beside && (y - began).abs() <= PRESS_SLOP
+            }
+        };
+        if done && self.app.explained().is_some() {
+            let effect = self.app.back();
+            self.apply(effect);
+        }
+        true
+    }
+
+    /// Says what the setting that is asked about does. Returns how the panel
+    /// comes or goes, if it does.
+    fn sync_about(&mut self) -> Option<Motion> {
+        let what = self.app.explained();
+        let title = what.map_or("", |what| what.title());
+        if self.view.get_about_title() == title {
+            return None;
+        }
+        let was_at = self.view.get_about_top();
+        self.view.set_about_title(title.into());
+        if let Some(what) = what {
+            self.view.set_about_does(what.does().into());
+            self.view.set_about_brings(what.brings().into());
+            self.view.set_about_limits(what.limits().into());
+        }
+        let up = what.is_some();
+        let top = if up {
+            self.view.get_about_top()
+        } else {
+            was_at
+        };
+        Some(Motion::Cover {
+            top: top as usize,
+            up,
+        })
+    }
+
     fn hide_banner(&mut self, slides: bool) {
         if self.banner_until.take().is_some() {
             self.view.set_banner_moves(slides);
@@ -1642,11 +1817,15 @@ impl Ui {
             Page::List(_) => -self.rows_view().viewport_y(),
             _ => 0.0,
         });
+        let sizes = self.metrics.sizes;
         let heights: Vec<f32> = self
             .app
             .pages()
             .iter()
-            .map(|page| page.list().map_or(ROW_HEIGHT, row_height))
+            .map(|page| {
+                page.list()
+                    .map_or(sizes.row, |list| row_height(list, &sizes))
+            })
             .collect();
         let seen = |(scroll, height): (&f32, &f32)| (scroll.max(0.0) / height) as usize;
         let before: Vec<usize> = scrolls.iter().zip(&heights).map(seen).collect();
@@ -1689,7 +1868,9 @@ impl Ui {
     fn sync_banner(&mut self) {
         let now = self.clock_ms.get();
         if let Some(until) = self.banner_until {
-            let listing = matches!(self.app.page(), Page::List(_)) && self.app.screen_on();
+            let listing = matches!(self.app.page(), Page::List(_))
+                && self.app.screen_on()
+                && self.app.explained().is_none();
             if !listing {
                 self.hide_banner(false);
             } else if self.app.answers() && self.on_banner.is_none() {
@@ -1711,6 +1892,9 @@ impl Ui {
         let Some(message) = self.app.message() else {
             return;
         };
+        let mark = self.app.message_mark();
+        self.view.set_banner_done(mark == Mark::Done);
+        self.view.set_banner_failed(mark == Mark::Failed);
         self.app.message_shown();
         self.view.set_banner_title(message.title.into());
         self.view.set_banner_text(message.text.into());
@@ -1734,6 +1918,42 @@ impl Ui {
         } else {
             Bar::Brightness
         })
+    }
+
+    /// The slider of the list on screen, if a finger at this height is on it.
+    fn slider_at(&self, y: f32) -> Option<Bar> {
+        let list = match self.app.page() {
+            Page::List(list) => list,
+            _ => return None,
+        };
+        list.rows.get(self.row_at(y)?)?.slider.map(|_| Bar::Balance)
+    }
+
+    /// The equaliser's slider whose column a finger is on.
+    fn band_at(&self, x: f32, y: f32) -> Option<Bar> {
+        let m = &self.metrics;
+        let count = match self.app.page() {
+            Page::Bands(_) => self.app.equalizer()?.curve()?.levels().len(),
+            _ => return None,
+        };
+        let on = m.status_h + m.nav_h..m.status_h + m.band_y + m.band_h + 36.0;
+        let step = (WIDTH as f32 - 2.0 * m.band_x) / count as f32;
+        let band = ((x - m.band_x) / step).max(0.0) as usize;
+        on.contains(&y).then_some(Bar::Band(band.min(count - 1)))
+    }
+
+    fn band_level(&self, band: usize) -> i8 {
+        let curve = self.app.equalizer().and_then(|now| now.curve());
+        curve.map_or(0, |curve| curve.levels()[band])
+    }
+
+    /// The finger is off the bar it was on: what it chose is kept.
+    fn slide_ended(&mut self) {
+        self.app.keep_balance();
+        self.app.keep_bands();
+        if matches!(self.app.page(), Page::Bands(_)) {
+            self.sync_bands();
+        }
     }
 
     /// The button at a place on the panel, counted as its rows are.
@@ -2158,6 +2378,25 @@ impl Ui {
             return false;
         };
         let (right, up) = (x - slide.from.0, slide.from.1 - y);
+        if let Bar::Band(band) = slide.bar {
+            slide.sliding |= up.abs() >= SLIDE_SLOP && up.abs() >= right.abs();
+            if !slide.sliding {
+                // Sideways it is the way back.
+                let leaves = right.abs() >= pull::SLOP;
+                if leaves {
+                    self.slide = None;
+                }
+                return !leaves;
+            }
+            let steps = f32::from(MOST) * 2.0;
+            let at = f32::from(slide.level) + up * steps / self.metrics.band_h;
+            let effect = self
+                .app
+                .set_band(band, at.round().clamp(0.0, steps) as i8 - MOST);
+            self.apply(effect);
+            self.sync_bands();
+            return true;
+        }
         slide.sliding |= right.abs() >= SLIDE_SLOP && right.abs() >= up.abs();
         if !slide.sliding {
             // Upwards it is the panel that the finger has hold of.
@@ -2166,6 +2405,14 @@ impl Ui {
                 self.slide = None;
             }
             return !pulls;
+        }
+        if slide.bar == Bar::Balance {
+            let steps = f32::from(Balance::END) * 2.0;
+            let at = f32::from(slide.level) + right * steps / self.metrics.slider_w;
+            let at = Balance::new(at.round().clamp(0.0, steps) as i8 - Balance::END);
+            let effect = self.app.set_balance(at);
+            self.apply(effect);
+            return true;
         }
         // What the filled part's end has to go.
         let way = self.metrics.bar_w - self.metrics.bar_min;
@@ -2177,7 +2424,9 @@ impl Ui {
                     self.view.set_brightness(i32::from(level));
                 }
             }
+            Bar::Balance | Bar::Band(_) => {}
             Bar::Volume => {
+                let level = level.min(self.app.loudest());
                 if self.shown_volume != Some(level) {
                     self.app.set_volume(level);
                     let until = self.clock_ms.get() + VOLUME_ASKED_MS;
@@ -2345,6 +2594,55 @@ impl Ui {
         self.view.set_keys(Rc::new(VecModel::from(keys)).into());
     }
 
+    /// Shows the equaliser's sliders as they are now.
+    fn sync_bands(&mut self) {
+        let (Page::Bands(list), Some(now)) = (self.app.page(), self.app.equalizer()) else {
+            return;
+        };
+        let curve = now.curve().unwrap_or(Curve::FLAT);
+        let held = match self.slide {
+            Some(Slide {
+                bar: Bar::Band(band),
+                sliding: true,
+                ..
+            }) => Some(band),
+            _ => None,
+        };
+        let title = match held {
+            Some(band) => {
+                let (hz, level) = (curve.bands()[band], curve.levels()[band]);
+                let unit = if hz < 1_000 { "Hz" } else { "kHz" };
+                let sign = if level > 0 { "+" } else { "" };
+                format!(
+                    "{} {unit}  {sign}{level} dB",
+                    pitch(hz).trim_end_matches('k')
+                )
+                .into()
+            }
+            None => self.fit(&list.title, NAV_TITLE, self.metrics.nav_text_w),
+        };
+        self.view.set_bands_title(title);
+        self.view.set_band_held(held.map_or(-1, |band| band as i32));
+        let bands = curve.bands().iter().zip(curve.levels());
+        let bands = bands.map(|(&hz, &level)| BandData {
+            label: pitch(hz).into(),
+            level: i32::from(level),
+        });
+        let bands: Vec<BandData> = bands.collect();
+        // The sliders stay, and only what is another way about them changes.
+        let shown = self.view.get_bands();
+        if shown.row_count() == bands.len() {
+            for (n, band) in bands.into_iter().enumerate() {
+                if shown.row_data(n).as_ref() != Some(&band) {
+                    shown.set_row_data(n, band);
+                }
+            }
+        } else {
+            self.view.set_bands(Rc::new(VecModel::from(bands)).into());
+        }
+        self.view.set_screen(BANDS_SCREEN);
+    }
+
     /// Shows the code that is to be scanned as it is now.
     fn sync_code(&mut self, list: &ListPage) {
         self.view.set_screen(CODE_SCREEN);
@@ -2403,7 +2701,9 @@ impl Ui {
         self.frost_wanted = false;
         self.frosted = None;
         self.pressing = None;
-        self.slide = None;
+        if self.slide.take().is_some() {
+            self.slide_ended();
+        }
         if self.grip.take().is_some() {
             self.app.end_choosing(false);
         }
@@ -2550,6 +2850,9 @@ impl Ui {
         self.clock_ms
             .set(self.clock_ms.get() + u64::from(elapsed_ms));
         self.app.tick(elapsed_ms);
+        if self.app.play_is_due() {
+            self.command(Command::PlayPause);
+        }
         let moved = self.app.moved();
         if moved == Effect::Popped {
             // What the finger was on is gone.
@@ -2632,6 +2935,13 @@ impl Ui {
                         let ground = self.song_ground.as_deref();
                         let ground = ground.map(|g| (g, self.metrics.song_texts));
                         wake(out, &t.from, to, WIDTH, rise, progress, fixed_rows, ground);
+                    }
+                    Motion::Cover { top, up } => {
+                        let (bare, covered, shown) = match up {
+                            true => (&t.from[..], to, progress),
+                            false => (to, &t.from[..], 1.0 - progress),
+                        };
+                        cover(out, bare, covered, WIDTH, top, shown, fixed_rows);
                     }
                     Motion::NextTrack | Motion::PreviousTrack => pan(
                         out,
@@ -2790,10 +3100,13 @@ impl Ui {
         let ground = glass::picture(&colours);
         self.song_ground = Some(colours);
         let width = self.metrics.page_text_w;
+        let [title, byline] = self.metrics.sizes.now;
+        let now_title = fit::Style::new(title, 700);
+        let now_byline = fit::Style::new(byline, 400);
         self.view
-            .set_song_title(self.fit(&np.title, NOW_TITLE, width));
+            .set_song_title(self.fit(&np.title, now_title, width));
         self.view
-            .set_song_artist(self.fit(&np.artist, NOW_BYLINE, width));
+            .set_song_artist(self.fit(&np.artist, now_byline, width));
         self.view.set_song_tint(color(np.tint));
         self.view.set_song_ground(ground);
         self.view.set_song_has_cover(cover.is_some());
@@ -2937,13 +3250,56 @@ impl Ui {
         self.begins = true;
     }
 
+    /// Has the screens drawn in the size of text and the accent colour that
+    /// were chosen, if they are not yet.
+    fn sync_look(&mut self) {
+        let look = (self.app.text_size(), self.app.accent());
+        let shown = std::mem::replace(&mut self.look, look);
+        let theme = self.view.global::<Theme>();
+        theme.set_battery_figure(self.app.battery_percentage());
+        if shown.1 != look.1 {
+            theme.set_accent(color(look.1.color()));
+            self.view.set_search_glass(search_glass(look.1));
+        }
+        if shown.0 == look.0 {
+            return;
+        }
+        let sizes = Sizes::of(look.0);
+        theme.set_title_size(sizes.title);
+        theme.set_nav_size(sizes.nav);
+        theme.set_nav_title_w(sizes.nav_w);
+        theme.set_small_size(sizes.small);
+        theme.set_text_size(sizes.text);
+        theme.set_mini_title_size(sizes.mini[0]);
+        theme.set_mini_artist_size(sizes.mini[1]);
+        theme.set_now_title_size(sizes.now[0]);
+        theme.set_now_byline_size(sizes.now[1]);
+        theme.set_title_y(sizes.lines[0]);
+        theme.set_title_h(sizes.lines[1]);
+        theme.set_subtitle_h(sizes.lines[2]);
+        theme.set_heading_h(sizes.heading);
+        self.metrics.sizes = sizes;
+        // Its texts are to be measured again.
+        self.shown_track = None;
+        self.sync_page(true);
+    }
+
     fn apply(&mut self, effect: Effect) {
+        self.sync_look();
         if matches!(effect, Effect::Pushed | Effect::Popped) {
             self.end_sweep();
         }
         match effect {
             Effect::None => {}
             Effect::Changed => {
+                if let Some(motion) = self.sync_about().filter(|_| self.app.screen_on()) {
+                    self.transition = Some(Transition {
+                        motion,
+                        from: self.frame().to_vec(),
+                        start_ms: self.clock_ms.get(),
+                    });
+                    self.begins = true;
+                }
                 self.sync_page(false);
                 self.sync_player();
                 self.sync_live();
@@ -3010,7 +3366,9 @@ impl Ui {
                     back_to = self.scroll_stack.pop();
                 }
                 self.place = match (self.app.page(), back_to) {
-                    (Page::Controls(_) | Page::Power(_) | Page::Code(_), _) => Place::Panel,
+                    (Page::Controls(_) | Page::Power(_) | Page::Code(_) | Page::Bands(_), _) => {
+                        Place::Panel
+                    }
                     (_, Some((_, place))) => place,
                     // The other list screen than the last one, so that the
                     // page now left stays as it is.
@@ -3104,6 +3462,9 @@ impl Ui {
         let carried = self.app.carried();
         let (view, fitter, metrics) = (&self.view, &self.fitter, &self.metrics);
         let (shelf, pictures) = (&self.shelf, &self.pictures);
+        let sizes = &metrics.sizes;
+        let row_heading = fit::Style::new(sizes.small, 600);
+        let row_small = fit::Style::new(sizes.small, 400);
         let entry = |r: usize| {
             let row = &list.rows[r];
             let has_art = row.tint.is_some();
@@ -3137,34 +3498,38 @@ impl Ui {
                 0.0
             } else {
                 let heading = row.tone == Tone::Heading;
-                let style = if heading { ROW_HEADING } else { ROW_TITLE };
+                let style = if heading {
+                    row_heading
+                } else {
+                    sizes.row_title()
+                };
                 let title_w = measure(view, &row.title, style).ceil();
                 let room = (full - title_w - gap).max(full * 0.4);
-                value = cut(&row.value, ROW_VALUE, room);
-                measure(view, &value, ROW_VALUE).ceil().min(room) + gap
+                value = cut(&row.value, row_small, room);
+                measure(view, &value, row_small).ceil().min(room) + gap
             };
             let width = full - trail;
             // The playing row is drawn heavier, so wider, unless it has the
             // focus bar; measured heavy either way, it fits both.
             let title_style = if row.tone == Tone::Text {
-                ROW_TEXT
+                fit::Style::new(sizes.text, 400)
             } else if row.tone == Tone::Heading {
-                ROW_HEADING
+                row_heading
             } else if playing {
-                ROW_TITLE_PLAYING
+                fit::Style::new(sizes.title, 600)
             } else {
-                ROW_TITLE
+                sizes.row_title()
             };
-            let fit = |text: &str, style| cut(text, style, width);
             RowData {
                 index: r as i32,
-                raised: r as f32 * row_height - row_top(list, metrics.heading_h, r),
-                title: fit(&row.title, title_style),
-                subtitle: fit(&row.subtitle, ROW_SUBTITLE),
+                raised: r as f32 * row_height - row_top(list, sizes, r),
+                title: cut(&row.title, title_style, width),
+                subtitle: cut(&row.subtitle, row_small, width),
                 title_rtl: fit::reads_rtl(&row.title),
                 subtitle_rtl: fit::reads_rtl(&row.subtitle),
                 chevron: row.chevron,
                 has_art,
+                dot: row.dot,
                 art: color(row.tint.unwrap_or([0, 0, 0])),
                 has_cover: cover.is_some(),
                 cover: cover.unwrap_or_default(),
@@ -3182,6 +3547,10 @@ impl Ui {
                 },
                 badge: row.badge,
                 progress: row.progress.map_or(-1, i32::from),
+                slides: row.slider.is_some(),
+                slider: row
+                    .slider
+                    .map_or(0.0, |b| f32::from(b.at()) / f32::from(Balance::END)),
                 toggle: toggle_code(row.switch),
                 handle: row.handle,
                 lifted: carried == Some(r),
@@ -3216,6 +3585,7 @@ impl Ui {
     /// Pushes the current page into the Slint properties.
     fn sync_page(&mut self, rebuild_rows: bool) {
         self.view.set_screen_on(self.app.screen_on());
+        self.sync_about();
         let (text, row) = self.app.bar().unwrap_or_default();
         if self.view.get_bar_text() != text {
             self.view.set_bar_text(text.into());
@@ -3225,6 +3595,10 @@ impl Ui {
         match self.app.page() {
             Page::NowPlaying => self.view.set_screen(1),
             Page::Keyboard(_) => self.sync_keyboard(),
+            Page::Bands(_) => {
+                self.place = Place::Panel;
+                self.sync_bands();
+            }
             Page::Code(list) => {
                 let list = list.clone();
                 self.place = Place::Panel;
@@ -3252,7 +3626,8 @@ impl Ui {
                 let (style, width) = if list.large_title {
                     (LARGE_TITLE, self.metrics.page_text_w)
                 } else {
-                    (NAV_TITLE, self.metrics.nav_text_w)
+                    let sizes = &self.metrics.sizes;
+                    (fit::Style::new(sizes.nav, 600), sizes.nav_w)
                 };
                 self.rows_view().set_header(
                     self.fit(&list.title, style, width),
@@ -3264,9 +3639,10 @@ impl Ui {
         }
         // The rows, which a list screen and the panel have alike.
         if let Some(list) = self.app.page().list() {
-            self.rows_view().set_row_height(row_height(list));
+            let height = row_height(list, &self.metrics.sizes);
+            self.rows_view().set_row_height(height);
             self.rows_view().set_row_count(list.rows.len() as i32);
-            let raised = list.rows.len() as f32 * row_height(list) - self.row_top(list.rows.len());
+            let raised = list.rows.len() as f32 * height - self.row_top(list.rows.len());
             self.rows_view().set_raised(raised);
             let focus = if self.show_focus {
                 list.focus as i32
@@ -3437,6 +3813,9 @@ impl Ui {
             self.mode_until = None;
         }
         self.view.set_liked(np.liked);
+        self.view.set_bit_perfect(state.bit_perfect);
+        self.view
+            .set_equalized(self.app.is_equalized() && state.track.is_some());
         self.view.set_play_mode(match state.mode {
             PlayMode::InOrder => 0,
             PlayMode::Shuffle => 1,
@@ -3451,6 +3830,7 @@ impl Ui {
             .as_ref()
             .is_some_and(|shown| shown.iter().eq(texts));
         if !same {
+            let sizes = self.metrics.sizes;
             let (mini, page, nav) = (
                 self.metrics.mini_text_w,
                 self.metrics.now_text_w,
@@ -3463,7 +3843,11 @@ impl Ui {
             if self.shown_track.as_ref().is_none_or(|s| s[0] != np.title) {
                 // A name that fits stands still, one that does not is given
                 // whole and scrolls.
-                self.title_runs = [(MINI_TITLE, mini), (NOW_TITLE, page)].map(|(style, room)| {
+                let titles = [
+                    (fit::Style::new(sizes.mini[0], 600), mini),
+                    (fit::Style::new(sizes.now[0], 700), page),
+                ];
+                self.title_runs = titles.map(|(style, room)| {
                     let width = measure(&self.view, &np.title, style).ceil();
                     if width > room {
                         width + self.metrics.scroll_gap
@@ -3478,9 +3862,9 @@ impl Ui {
                 self.scroll_from = now;
             }
             self.view
-                .set_track_artist(self.fit(artist, MINI_ARTIST, mini));
+                .set_track_artist(self.fit(artist, fit::Style::new(sizes.mini[1], 400), mini));
             self.view
-                .set_now_byline(self.fit(&byline, NOW_BYLINE, page));
+                .set_now_byline(self.fit(&byline, fit::Style::new(sizes.now[1], 400), page));
             self.view.set_queue_text(self.fit(&header, NOW_HEADER, nav));
             self.view.set_track_title_rtl(fit::reads_rtl(&np.title));
             self.view.set_track_artist_rtl(fit::reads_rtl(artist));
@@ -3570,7 +3954,8 @@ impl Ui {
         }
         self.shown_bluetooth = version;
         if let Some(clock) = self.app.clock() {
-            self.view.set_clock(clock.text().unwrap_or_default().into());
+            let time = clock.short(self.app.hours()).unwrap_or_default();
+            self.view.set_clock(time.into());
         }
         self.view.set_wifi_status(match self.app.wifi() {
             Some(wifi) if wifi.connected().is_some() => 2,
@@ -3622,12 +4007,24 @@ impl Ui {
     /// What a list row's title is cut to, for a row with art and no chevron
     /// (a row of Songs). For tests.
     pub fn fitted_row_title(&self, title: &str) -> String {
-        self.fit(title, ROW_TITLE, self.row_title_box()).to_string()
+        self.fit(title, self.metrics.sizes.row_title(), self.row_title_box())
+            .to_string()
     }
 
     /// The width `text` takes as a list row's title, in pixels. For tests.
     pub fn row_title_width(&self, text: &str) -> f32 {
-        measure(&self.view, text, ROW_TITLE)
+        measure(&self.view, text, self.metrics.sizes.row_title())
+    }
+
+    /// The titles of the rows held now that are too long for their rows. For
+    /// tests: a name of DACOS's own is to fit with every size of text.
+    pub fn titles_cut(&self) -> Vec<String> {
+        let window = &self.windows[self.place as usize];
+        let rows = window.rows.iter().filter(|row| {
+            let full = self.metrics.row_text_w[usize::from(row.has_art)][usize::from(row.chevron)];
+            self.row_title_width(&row.title) > full - row.trail
+        });
+        rows.map(|row| row.title.to_string()).collect()
     }
 
     /// The width of the box the title of a row of Songs is drawn in. For tests.
@@ -3645,14 +4042,14 @@ impl Ui {
     /// Where a row of the list on screen begins, from the top of the first.
     fn row_top(&self, row: usize) -> f32 {
         let list = self.app.page().list();
-        list.map_or(0.0, |list| row_top(list, self.metrics.heading_h, row))
+        list.map_or(0.0, |list| row_top(list, &self.metrics.sizes, row))
     }
 
     /// The row of the list on screen that is `y` under the top of the first;
     /// past the end, as if there were more.
     fn row_under(&self, y: f32) -> Option<usize> {
         let list = self.app.page().list()?;
-        let height = row_height(list);
+        let height = row_height(list, &self.metrics.sizes);
         let mut row = (y.max(0.0) / height) as usize;
         while self.row_top(row + 1) <= y {
             row += 1;
@@ -3726,30 +4123,31 @@ impl Ui {
 }
 
 /// How high the rows of a list are.
-fn row_height(list: &ListPage) -> f32 {
+fn row_height(list: &ListPage, sizes: &Sizes) -> f32 {
     if list.text {
-        ROW_HEIGHT_TEXT
+        sizes.row_text
     } else if list.rows.iter().any(|r| !r.subtitle.is_empty()) {
-        ROW_HEIGHT_TWO_LINE
+        sizes.row_two_line
     } else {
-        ROW_HEIGHT
+        sizes.row
     }
 }
 
 /// Where a row of a list begins, from the top of the first. Its headings are
 /// lower than the rows are.
-fn row_top(list: &ListPage, heading_h: f32, row: usize) -> f32 {
-    let height = row_height(list);
+fn row_top(list: &ListPage, sizes: &Sizes, row: usize) -> f32 {
+    let height = row_height(list, sizes);
     // Only the queue has headings.
     let over = if list.is_queue() { row } else { 0 };
     let over = list.rows.iter().take(over);
     let headings = over.filter(|row| row.tone == Tone::Heading).count();
-    row as f32 * height - headings as f32 * (height - heading_h)
+    row as f32 * height - headings as f32 * (height - sizes.heading)
 }
 
 /// The magnifying glass beside Home's title, 18 pixels across, in the accent
 /// colour.
-fn search_glass() -> Image {
+fn search_glass(accent: Accent) -> Image {
+    let [r, g, b] = accent.color();
     const SIDE: u32 = 18;
     /// The ring's middle and radius, and half of the line's thickness.
     const MIDDLE: f32 = 7.5;
@@ -3766,9 +4164,9 @@ fn search_glass() -> Image {
         let handle = (x - along).hypot(y - along);
         let cover = (HALF + 0.5 - ring.min(handle)).clamp(0.0, 1.0);
         *pixel = Rgba8Pixel {
-            r: 0x3d,
-            g: 0xdc,
-            b: 0x97,
+            r,
+            g,
+            b,
             a: (cover * 255.0).round() as u8,
         };
     }

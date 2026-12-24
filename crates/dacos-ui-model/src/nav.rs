@@ -6,14 +6,25 @@
 
 mod add_pages;
 
+use crate::about::{Facts, Space};
 use crate::add_music::{self, AddMusic, At, Download, Picture};
-use crate::arrivals::{Arrival, Arrivals};
+use crate::adventurousness::Adventurousness;
+use crate::arrivals::{Arrival, Arrivals, Looked, Mixes};
+use crate::balance::Balance;
 use crate::battery::{Battery, Charge, Gauge};
 use crate::bluetooth::{self, Bluetooth, Link, NoBluetooth, Power};
 use crate::catalog::{AlbumId, ArtistId, Catalog, Tint, TrackId};
+use crate::charging::{ChargeLimit, Charger, Charging, Habit};
+use crate::clock::Hours;
 use crate::clock::{self, Clock};
-use crate::input::{Command, Context};
+use crate::dac_filter::DacFilter;
+use crate::equalizer::{self, Curve, Equalizer};
+use crate::explained::Explained;
+use crate::input::{
+    self, Button, Command, Context, DOUBLE_PRESS_MS, DarkButtons, DoublePress, Press,
+};
 use crate::keyboard::{Key, Keyboard, Wanted};
+use crate::look::{Accent, TextSize};
 use crate::order::{Edit, PlayMode};
 use crate::player::{PlayedFrom, Player, PlayerState};
 use crate::search::{Found, Near, Odds, Search};
@@ -34,6 +45,8 @@ pub struct Row {
     pub chevron: bool,
     /// Colour of the art thumbnail, if the row has one.
     pub tint: Option<Tint>,
+    /// That colour is what the row offers: a dot, and no thumbnail.
+    pub dot: bool,
     /// The album whose cover the thumbnail is, if it is one's.
     pub cover: Option<AlbumId>,
     /// Or a picture of its own, over the same colour.
@@ -53,8 +66,12 @@ pub struct Row {
     pub badge: bool,
     /// How far something has got, of 100: a bar along the row.
     pub progress: Option<u8>,
+    /// The row is a slider between left and right, and this is its place.
+    pub slider: Option<Balance>,
     /// The row can be taken by a handle at its right end and moved.
     pub handle: bool,
+    /// Holding a finger on it says this about it.
+    pub explained: Option<Explained>,
     action: Action,
 }
 
@@ -105,7 +122,6 @@ pub enum Switch {
 enum Action {
     None,
     Open(Target),
-    Search,
     /// Play this page's tracks starting from the row's own track.
     PlayHere,
     /// Play the song at this place in the order of playing.
@@ -126,8 +142,43 @@ enum Action {
     NextStep,
     /// The screen goes off by itself after this many seconds, or never.
     ScreenOffAfter(Option<u32>),
+    PowerOffAfter(Option<u32>),
+    DarkButtons(DarkButtons),
+    DoublePress(DoublePress),
     /// The song stays on the screen that went off by itself, or does not.
     SongStays,
+    BatteryPercentage,
+    /// Hours to 12 or to 24.
+    Hours,
+    /// Looks through the card for songs.
+    LookAtCard,
+    /// Every choice in Settings as it was at first.
+    Reset,
+    ChargeLimit(ChargeLimit),
+    Sleep(SleepAfter),
+    TextSize(TextSize),
+    Accent(Accent),
+    Adventurousness(Adventurousness),
+    Filter(DacFilter),
+    VolumeLimit(u8),
+    StartVolume(Option<u8>),
+    /// Both sides are to be as loud again.
+    Center,
+    /// Puts a preset of the equaliser on, or none; one's own opens too.
+    Preset(Option<usize>),
+    NewPreset,
+    RenamePreset,
+    DeletePreset,
+    /// Ten bands instead of five, or five again.
+    TenBands,
+    /// Every band back to the middle.
+    Flat,
+    Mono,
+    Crossfade(u8),
+    /// Go on with the next album at the end of one, or stop.
+    NextAlbum(bool),
+    /// Turn the DAC's oversampling off, or on again.
+    Nos,
     End(Ending),
     /// Leaves the page, as going back does.
     Cancel,
@@ -247,6 +298,32 @@ enum Live {
     Network(wifi::Network),
     /// When the screen goes off by itself.
     Display,
+    ChargeLimit,
+    SleepTimer,
+    AutoPowerOff,
+    DarkButtons,
+    /// What Play does, pressed twice.
+    DoublePress,
+    About,
+    Reset,
+    TextSize,
+    Accent,
+    /// How much of the mixes has not been heard yet.
+    Adventurousness,
+    /// What there is to choose about the sound, and of it the DAC's filter
+    /// and how loud it can get and begins.
+    Sound,
+    Filter,
+    VolumeLimit,
+    StartVolume,
+    Balance,
+    Crossfade,
+    AfterAnAlbum,
+    /// The equaliser's presets, the bands of the one that is on, and what
+    /// else can be done with it.
+    Equalizer,
+    Bands,
+    Preset,
     /// Software Update, and from there what is new, in lines that fit, and
     /// the way back to the version before.
     Updates,
@@ -288,7 +365,26 @@ enum About {
     Updates,
     Songs,
     Queue,
+    Card,
+    /// Something that was done, and that leads nowhere.
+    Done,
+    /// What came of looking through the card; not, if it could not be done.
+    Looked(bool),
 }
+
+/// What the picture beside a message is to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Something has come.
+    Came,
+    /// What was asked for is done.
+    Done,
+    /// It could not be done.
+    Failed,
+}
+
+/// The screen goes off after this long, unless another time was chosen.
+pub const DARK_S: u32 = 30;
 
 /// What the time after which the screen goes off can be set to, in seconds.
 pub const SCREEN_OFF_AFTER: [(Option<u32>, &str); 6] = [
@@ -299,6 +395,95 @@ pub const SCREEN_OFF_AFTER: [(Option<u32>, &str); 6] = [
     (Some(300), "5 Minutes"),
     (None, "Never"),
 ];
+
+/// How long the player can be left alone before it turns itself off, in
+/// seconds.
+pub const POWER_OFF_AFTER: [(Option<u32>, &str); 7] = [
+    (Some(5 * 60), "5 Minutes"),
+    (Some(10 * 60), "10 Minutes"),
+    (Some(REST_S), "30 Minutes"),
+    (Some(60 * 60), "1 Hour"),
+    (Some(2 * 60 * 60), "2 Hours"),
+    (Some(6 * 60 * 60), "6 Hours"),
+    (None, "Never"),
+];
+
+/// When the music is to stop by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepAfter {
+    Never,
+    Song,
+    Minutes(u32),
+}
+
+pub const SLEEP_AFTER: [(SleepAfter, &str); 8] = [
+    (SleepAfter::Never, "Off"),
+    (SleepAfter::Song, "End of Song"),
+    (SleepAfter::Minutes(10), "10 Minutes"),
+    (SleepAfter::Minutes(20), "20 Minutes"),
+    (SleepAfter::Minutes(30), "30 Minutes"),
+    (SleepAfter::Minutes(45), "45 Minutes"),
+    (SleepAfter::Minutes(60), "1 Hour"),
+    (SleepAfter::Minutes(120), "2 Hours"),
+];
+
+/// For the last of that time the music gets quieter.
+const SLEEP_FADE_MS: u32 = 30_000;
+
+/// A time after which the music stops, and how much of it is left.
+#[derive(Debug, Clone, Copy)]
+struct SleepTimer {
+    minutes: u32,
+    left_ms: u32,
+    /// The music is getting quieter.
+    fades: bool,
+}
+
+/// What the volume can be limited to. The whole scale is no limit.
+pub const VOLUME_LIMITS: [u8; 9] = [100, 90, 80, 70, 60, 50, 40, 30, 20];
+
+/// What the volume can be when the player is turned on. Nothing is what it
+/// was, as far as the last of these.
+pub const START_VOLUMES: [Option<u8>; 8] = [
+    None,
+    Some(10),
+    Some(15),
+    Some(20),
+    Some(25),
+    Some(30),
+    Some(35),
+    Some(40),
+];
+
+/// For how many seconds one song can fade into the next.
+pub const CROSSFADES: [u8; 6] = [0, 2, 4, 6, 8, 12];
+
+fn crossfade_name(seconds: u8) -> String {
+    match seconds {
+        0 => "Off".to_string(),
+        seconds => format!("{seconds} seconds"),
+    }
+}
+
+fn after_album_name(on: bool) -> &'static str {
+    if on { "Next Album" } else { "Stop" }
+}
+
+/// So long after another mode was chosen the player may still tell the order
+/// of the one before.
+const MODE_SETTLES_MS: u32 = 1_000;
+
+fn start_name(at: Option<u8>) -> String {
+    at.map_or("Last Volume".to_string(), |at| at.to_string())
+}
+
+fn limit_name(most: u8) -> String {
+    match most {
+        100.. => "No Limit".to_string(),
+        most => most.to_string(),
+    }
+}
+
 /// The screen is dimmed for this long before it goes off, so that there is
 /// time to touch it.
 const DIM_S: u32 = 5;
@@ -306,9 +491,10 @@ const DIM_S: u32 = 5;
 /// it stays on at least this long.
 const UNHURRIED_S: u32 = 120;
 
-/// Paused and left alone for this long, the player turns itself off: DACOS
-/// does not put it to sleep, and the battery would go empty in a bag.
-const REST_S: u32 = 30 * 60;
+/// Paused and left alone for this long, the player turns itself off, unless
+/// another time was chosen: DACOS does not put it to sleep, and the battery
+/// would go empty in a bag.
+pub const REST_S: u32 = 30 * 60;
 /// Nobody has touched it for this long, and nothing has played.
 const QUIET_MS: u32 = 60_000;
 /// Below this charge, and without the cable, no songs are downloaded.
@@ -321,9 +507,104 @@ struct Timeout {
     keep: Box<dyn Fn(Option<u32>)>,
 }
 
+/// The DAC's filter, and who is told of another choice.
+struct Filtered {
+    chosen: DacFilter,
+    keep: Box<dyn Fn(DacFilter)>,
+}
+
+/// How loud it can get, and who is told of another choice.
+struct Limited {
+    most: u8,
+    keep: Box<dyn Fn(u8)>,
+}
+
+/// For how many seconds songs fade into each other, and who is told of
+/// another choice.
+struct Crossfaded {
+    seconds: u8,
+    keep: Box<dyn Fn(u8)>,
+}
+
+/// How loud it is when it is turned on, or nothing for how it was, and who
+/// is told of another choice.
+struct Started {
+    at: Option<u8>,
+    keep: Box<dyn Fn(Option<u8>)>,
+}
+
+/// How loud the two sides are to each other, and who is told of another
+/// choice, once it is made.
+struct Balanced {
+    at: Balance,
+    /// What was told last.
+    told: Balance,
+    keep: Box<dyn Fn(Balance)>,
+}
+
+/// The equaliser, and who is told of a change, once it is made.
+struct Equalized {
+    now: Equalizer,
+    /// It is another than was told last.
+    changed: bool,
+    keep: Box<dyn Fn(&Equalizer)>,
+}
+
+impl Equalized {
+    fn keep(&mut self) {
+        if std::mem::take(&mut self.changed) {
+            (self.keep)(&self.now);
+        }
+    }
+}
+
+/// A switch of the page Sound (NOS, Mono), and who is told of a change.
+struct Switched {
+    on: bool,
+    keep: Box<dyn Fn(bool)>,
+}
+
+impl Switched {
+    fn turn(&mut self) {
+        self.on = !self.on;
+        (self.keep)(self.on);
+    }
+
+    fn row(&self, title: &str, action: Action, explained: Explained) -> Row {
+        let mut r = plain(title, action);
+        r.explained = Some(explained);
+        r.switch = Some(if self.on { Switch::On } else { Switch::Off });
+        r
+    }
+}
+
+/// How much new music the mixes are to have, and who is told of another
+/// choice.
+struct HowNew {
+    chosen: Adventurousness,
+    keep: Box<dyn Fn(Adventurousness)>,
+}
+
 /// The song is on a dark screen only while it plays. This long without any
 /// may be one song giving way to the next.
 const BETWEEN_SONGS_MS: u32 = 3_000;
+
+/// One of a few, and who is told of another choice.
+struct Chosen<T> {
+    now: T,
+    keep: Box<dyn Fn(T)>,
+}
+
+impl<T: Copy + PartialEq> Chosen<T> {
+    fn choose(this: &mut Option<Self>, new: T) {
+        if let Some(this) = this
+            && this.now != new
+        {
+            this.now = new;
+            (this.keep)(new);
+        }
+    }
+}
 
 /// The song staying on a screen that is otherwise off.
 struct SongStays {
@@ -409,6 +690,9 @@ pub enum Page {
     /// A code to be scanned with the phone ([`App::code`]), and a button or
     /// two under it, which are rows to the buttons.
     Code(ListPage),
+    /// The sliders of a preset of the equaliser ([`App::equalizer`]), and two
+    /// buttons under them, which are its rows.
+    Bands(ListPage),
     /// The panel that is pulled down from the top of any screen. It is a
     /// list to the buttons, with rows doing the things they do anywhere; only
     /// they are drawn as round buttons (Bluetooth, play, Wi-Fi, Settings) and
@@ -424,18 +708,22 @@ impl Page {
     /// The page's rows and focus, if it is made of rows.
     pub fn list(&self) -> Option<&ListPage> {
         match self {
-            Page::List(list) | Page::Controls(list) | Page::Power(list) | Page::Code(list) => {
-                Some(list)
-            }
+            Page::List(list)
+            | Page::Controls(list)
+            | Page::Power(list)
+            | Page::Code(list)
+            | Page::Bands(list) => Some(list),
             Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
 
     fn list_mut(&mut self) -> Option<&mut ListPage> {
         match self {
-            Page::List(list) | Page::Controls(list) | Page::Power(list) | Page::Code(list) => {
-                Some(list)
-            }
+            Page::List(list)
+            | Page::Controls(list)
+            | Page::Power(list)
+            | Page::Code(list)
+            | Page::Bands(list) => Some(list),
             Page::NowPlaying | Page::Keyboard(_) => None,
         }
     }
@@ -483,6 +771,22 @@ pub struct App {
     wifi: Option<Box<dyn Wifi>>,
     /// Music that comes while DACOS runs, if any can.
     arrivals: Option<Box<dyn Arrivals>>,
+    /// The card is being looked through.
+    looking: bool,
+    how_new: Option<HowNew>,
+    filter: Option<Filtered>,
+    mono: Option<Switched>,
+    crossfade: Option<Crossfaded>,
+    /// An album that ends is followed by the next one.
+    next_album: Option<Switched>,
+    /// The mode last seen, and how long until its order can be relied on.
+    mode_seen: (PlayMode, u32),
+    equalizer: Option<Equalized>,
+    /// The DAC works without oversampling.
+    nos: Option<Switched>,
+    volume_limit: Option<Limited>,
+    start_volume: Option<Started>,
+    balance: Option<Balanced>,
     /// What has come and not been taken in yet.
     arrived: Option<Arrival>,
     /// Sources to download songs from, and which of their states the pages
@@ -496,6 +800,8 @@ pub struct App {
     /// What the last message was about.
     said: About,
     stack: Vec<Page>,
+    /// The setting explained over the page this far up the stack.
+    explained: Option<(usize, Explained)>,
     screen_on: bool,
     /// How bright the screen is, 0..=100. 0 is the dimmest it can still be
     /// read at, not dark.
@@ -504,6 +810,25 @@ pub struct App {
     version: String,
     timeout: Option<Timeout>,
     song_stays: Option<SongStays>,
+    battery_percentage: Option<Chosen<bool>>,
+    hours: Option<Chosen<Hours>>,
+    charging: Option<Charging>,
+    /// The sleep timer is offered.
+    sleeps: bool,
+    /// Settings can be put back to how it was at first.
+    resets: bool,
+    /// Left alone for so many seconds it turns itself off.
+    power_off: Option<Chosen<Option<u32>>>,
+    /// The keys that work with the screen off.
+    dark_buttons: Option<Chosen<DarkButtons>>,
+    double_press: Option<Chosen<DoublePress>>,
+    /// Play was pressed, and may be pressed again for this much longer.
+    play_waits: Option<u32>,
+    sleep: Option<SleepTimer>,
+    /// What it said when the pages were made.
+    sleep_seen: String,
+    text_size: Option<Chosen<TextSize>>,
+    accent: Option<Chosen<Accent>>,
     song_light: SongLight,
     /// How long nothing has been playing.
     paused_ms: u32,
@@ -512,7 +837,16 @@ pub struct App {
     ending: Option<Ending>,
     /// Whether DACOS is to be started again when nobody is there.
     worn: Option<Box<dyn Fn() -> bool>>,
+    /// Whether the card cannot be written, and whether that is still to be
+    /// said.
+    card: Option<Box<dyn Fn() -> bool>>,
+    card_stuck: bool,
+    card_untold: bool,
     battery: Option<Battery>,
+    /// Asks how much room the card has.
+    space: Option<Box<dyn Fn() -> Option<Space>>>,
+    /// What it said when About was opened.
+    space_seen: Option<Space>,
     /// There is another system to go back to.
     stock: bool,
     /// How long it has been paused and left alone.
@@ -545,7 +879,7 @@ pub struct App {
     /// chosen, so they play.
     added: Vec<TrackId>,
     /// What was just done to the queue, to be said.
-    told: Option<Message>,
+    told: Option<(About, Message)>,
     /// The radio's state that the live pages were last made from.
     radio_seen: bluetooth::State,
     /// And the clock's.
@@ -582,6 +916,7 @@ pub struct App {
 impl App {
     pub fn new(catalog: Catalog, player: Box<dyn Player>) -> App {
         // It may have taken up a queue from the last time DACOS was on.
+        let mode = player.state().mode;
         let queue_mix = match player.playing_from() {
             PlayedFrom::Mix(slot) => Some(slot),
             _ => None,
@@ -593,6 +928,18 @@ impl App {
             clock: None,
             wifi: None,
             arrivals: None,
+            looking: false,
+            how_new: None,
+            filter: None,
+            mono: None,
+            crossfade: None,
+            next_album: None,
+            mode_seen: (mode, 0),
+            equalizer: None,
+            nos: None,
+            volume_limit: None,
+            start_volume: None,
+            balance: None,
             arrived: None,
             add_music: None,
             add_seen: None,
@@ -600,11 +947,25 @@ impl App {
             moved: Effect::None,
             said: About::Updates,
             stack: Vec::new(),
+            explained: None,
             screen_on: true,
             brightness: 75,
             version: String::new(),
             timeout: None,
             song_stays: None,
+            battery_percentage: None,
+            hours: None,
+            charging: None,
+            sleeps: false,
+            resets: false,
+            power_off: None,
+            dark_buttons: None,
+            double_press: None,
+            play_waits: None,
+            sleep: None,
+            sleep_seen: String::new(),
+            text_size: None,
+            accent: None,
             // The least there is: the light is nearly all that it costs.
             song_light: SongLight {
                 level: 0,
@@ -615,7 +976,12 @@ impl App {
             idle_ms: 0,
             ending: None,
             worn: None,
+            card: None,
+            card_stuck: false,
+            card_untold: false,
             battery: None,
+            space: None,
+            space_seen: None,
             stock: false,
             rest_ms: 0,
             queue_mix,
@@ -710,12 +1076,43 @@ impl App {
         self.arrived.is_some()
     }
 
+    /// Has the card looked through for songs, if that is not going on.
+    fn look_through_card(&mut self) {
+        if let Some(arrivals) = self.arrivals.as_mut().filter(|_| !self.looking) {
+            arrivals.look();
+            self.looking = true;
+            self.live_version = self.live_version.wrapping_add(1);
+            self.remake_live();
+        }
+    }
+
     fn look_for_arrivals(&mut self) {
+        // Asked before the songs, which come before it: whoever reads of them
+        // finds them.
+        let looked = self.arrivals.as_mut().and_then(|a| a.looked());
+        if let Some(looked) = looked {
+            let (title, text) = match looked {
+                Looked::Found(found) => found.says(),
+                Looked::Unreadable => (
+                    "Scan Failed".to_string(),
+                    "The card can't be read".to_string(),
+                ),
+                Looked::Locked => (
+                    "Scan Failed".to_string(),
+                    "Can't save to the card".to_string(),
+                ),
+            };
+            let done = matches!(looked, Looked::Found(_));
+            self.told = Some((About::Looked(done), Message { title, text }));
+            self.looking = false;
+            self.live_version = self.live_version.wrapping_add(1);
+            self.remake_live();
+        }
         while let Some(mut new) = self.arrivals.as_mut().and_then(|a| a.take()) {
             // Each holds the whole library, so only the last one counts.
             if let Some(before) = self.arrived.take() {
                 new.albums.extend(before.albums);
-                new.new_day |= before.new_day;
+                new.mixes = new.mixes.max(before.mixes);
             }
             self.arrived = Some(new);
         }
@@ -730,11 +1127,14 @@ impl App {
     /// which row is the first to be seen, and is told where that row is now.
     pub fn take_in(&mut self, tops: &mut [usize]) -> Option<Vec<AlbumId>> {
         let arrival = self.arrived.take()?;
-        if arrival.new_day {
-            // What plays goes on, as a queue of a mix that is no more.
-            if let Some(slot) = self.queue_mix.take() {
-                self.old_mix = self.catalog.mix(slot).map(|mix| mix.title.clone());
-            }
+        let new_day = arrival.mixes == Mixes::NewDay;
+        // What plays goes on, as a queue of a mix that is no more.
+        if arrival.mixes != Mixes::Same
+            && let Some(slot) = self.queue_mix.take()
+        {
+            self.old_mix = self.catalog.mix(slot).map(|mix| mix.title.clone());
+        }
+        if new_day {
             self.taste.new_day();
         }
         self.catalog = arrival.catalog;
@@ -767,12 +1167,12 @@ impl App {
                     live: Some(live @ (Live::Liked | Live::Queue | Live::Found(_))),
                     ..
                 }) => self.live_page(live.clone()),
-                Some(ListPage { live: None, .. }) if level == 0 && arrival.new_day => self.home(),
+                Some(ListPage { live: None, .. }) if level == 0 && arrival.mixes != Mixes::Same => {
+                    self.home()
+                }
                 _ => {
                     // The menu of a song in a mix.
-                    if arrival.new_day
-                        && let Some(list) = self.stack[level].list_mut()
-                    {
+                    if new_day && let Some(list) = self.stack[level].list_mut() {
                         let old = |a: &Action| matches!(a, Action::Say(_, Said::NotForMix(_)));
                         list.rows.retain(|row| !old(&row.action));
                         list.focus = list.focus.min(list.rows.len().saturating_sub(1));
@@ -783,6 +1183,10 @@ impl App {
             let Some(list) = self.stack[level].list_mut() else {
                 continue;
             };
+            if page.title.is_empty() {
+                // The last of its songs has gone from the card.
+                page.title = std::mem::take(&mut list.title);
+            }
             page.focus = row_now(&list.rows, list.focus, &page.rows);
             if let Some(top) = tops.get_mut(level) {
                 *top = row_now(&list.rows, *top, &page.rows);
@@ -846,14 +1250,26 @@ impl App {
     /// [`message_shown`](Self::message_shown). Only over a list: never over
     /// a song's controls, a password or the set-up.
     pub fn message(&self) -> Option<Message> {
-        let free = matches!(self.page(), Page::List(_)) && self.screen_on && !self.setting_up();
+        let free = matches!(self.page(), Page::List(_))
+            && self.screen_on
+            && !self.setting_up()
+            && self.explained().is_none();
         if !free {
             return None;
         }
-        self.told
-            .clone()
+        let told = self.told.as_ref().map(|(_, message)| message.clone());
+        told.or_else(|| self.card_message())
             .or_else(|| self.update_message())
             .or_else(|| self.songs_message())
+    }
+
+    /// What the message is, for the picture beside it.
+    pub fn message_mark(&self) -> Mark {
+        match self.told {
+            Some((About::Done | About::Looked(true), _)) => Mark::Done,
+            Some((About::Looked(false), _)) => Mark::Failed,
+            _ => Mark::Came,
+        }
     }
 
     /// There is something to say about what was just asked for: it does not
@@ -904,8 +1320,12 @@ impl App {
 
     /// The message is on screen, and is not shown again.
     pub fn message_shown(&mut self) {
-        if self.told.take().is_some() {
-            self.said = About::Queue;
+        if let Some((about, _)) = self.told.take() {
+            self.said = about;
+            return;
+        }
+        if std::mem::take(&mut self.card_untold) {
+            self.said = About::Card;
             return;
         }
         self.said = About::Updates;
@@ -933,6 +1353,7 @@ impl App {
     pub fn open_message(&mut self) -> Effect {
         match self.said {
             About::Queue => self.open_now_playing(),
+            About::Card | About::Done | About::Looked(_) => Effect::None,
             About::Songs => {
                 let songs = self.list_for(Target::Songs);
                 if self.page().list().and_then(|l| l.target) == songs.target {
@@ -1056,6 +1477,13 @@ impl App {
     }
 
     /// Tells the app which build it is, for Settings to say.
+    /// About says how much room the card has. It is asked when the page is
+    /// opened, and not again while it is.
+    pub fn with_space(mut self, space: Box<dyn Fn() -> Option<Space>>) -> App {
+        self.space = Some(space);
+        self
+    }
+
     pub fn with_version(mut self, version: &str) -> App {
         self.version = version.to_string();
         self
@@ -1073,11 +1501,566 @@ impl App {
         self
     }
 
+    /// Settings offers to choose how long the player can be left alone before
+    /// it turns itself off, or never, and `keep` is told what was chosen.
+    /// Without this it is [`REST_S`].
+    pub fn with_power_off_after(
+        mut self,
+        after_s: Option<u32>,
+        keep: Box<dyn Fn(Option<u32>)>,
+    ) -> App {
+        self.power_off = Some(Chosen { now: after_s, keep });
+        self
+    }
+
+    /// Settings offers to choose which keys work while the screen is off, and
+    /// `keep` is told what was chosen. Without this all of them do.
+    pub fn with_dark_buttons(mut self, chosen: DarkButtons, keep: Box<dyn Fn(DarkButtons)>) -> App {
+        self.dark_buttons = Some(Chosen { now: chosen, keep });
+        self
+    }
+
+    /// Whether a key is to do anything now. One that is not counts as nobody
+    /// having touched the player: it may be in a pocket.
+    pub fn lets(&self, button: Button, press: Press) -> bool {
+        let chosen = self.dark_buttons.as_ref();
+        self.screen_on || chosen.is_none_or(|chosen| chosen.now.lets(button, press))
+    }
+
+    /// Settings offers to choose what Play does when it is pressed twice, and
+    /// `keep` is told what was chosen. Without this it is two presses.
+    pub fn with_double_press(mut self, chosen: DoublePress, keep: Box<dyn Fn(DoublePress)>) -> App {
+        self.double_press = Some(Chosen { now: chosen, keep });
+        self
+    }
+
+    /// What a key asks for, in this order. If pressing Play twice means
+    /// something, a first press asks for nothing yet: see
+    /// [`play_is_due`](Self::play_is_due).
+    pub fn key(&mut self, button: Button, press: Press) -> [Option<Command>; 2] {
+        let waited = self.play_waits.take().is_some();
+        let twice = self.double_press.as_ref().and_then(|c| c.now.command());
+        if let (Button::Play, Press::Short, Some(twice)) = (button, press, twice) {
+            if waited {
+                return [Some(twice), None];
+            }
+            self.play_waits = Some(DOUBLE_PRESS_MS);
+            return [None, None];
+        }
+        // Another key: the press before it was a single one.
+        [
+            waited.then_some(Command::PlayPause),
+            input::map(button, press, self.context()),
+        ]
+    }
+
+    /// Play was pressed once and not again. Said once; whoever passes the
+    /// keys on then does what a single press does.
+    pub fn play_is_due(&mut self) -> bool {
+        self.play_waits.take_if(|left| *left == 0).is_some()
+    }
+
+    /// Settings offers to choose how much new music the mixes have, and `keep`
+    /// is told what was chosen. Other mixes come as an [`Arrival`].
+    pub fn with_adventurousness(
+        mut self,
+        chosen: Adventurousness,
+        keep: Box<dyn Fn(Adventurousness)>,
+    ) -> App {
+        self.how_new = Some(HowNew { chosen, keep });
+        self
+    }
+
+    /// Settings offers to choose the DAC's filter, and `keep` is told what was
+    /// chosen, to give it to the DAC.
+    pub fn with_dac_filter(mut self, chosen: DacFilter, keep: Box<dyn Fn(DacFilter)>) -> App {
+        self.filter = Some(Filtered { chosen, keep });
+        self
+    }
+
+    /// Settings offers to limit the volume, and `keep` is told what was
+    /// chosen. The player is held to `most` from now on.
+    pub fn with_volume_limit(mut self, most: u8, keep: Box<dyn Fn(u8)>) -> App {
+        let most = most.min(100);
+        self.player.limit_volume(most);
+        self.volume_limit = Some(Limited { most, keep });
+        self
+    }
+
+    /// Settings offers to choose how loud the player is when it is turned on,
+    /// and `keep` is told what was chosen. Nothing changes before that.
+    pub fn with_start_volume(mut self, at: Option<u8>, keep: Box<dyn Fn(Option<u8>)>) -> App {
+        self.start_volume = Some(Started { at, keep });
+        self
+    }
+
+    /// Settings offers a balance between left and right, which is `at` now,
+    /// and `keep` is told what was chosen.
+    pub fn with_balance(mut self, at: Balance, keep: Box<dyn Fn(Balance)>) -> App {
+        self.balance = Some(Balanced { at, told: at, keep });
+        self
+    }
+
+    /// Where the balance is.
+    pub fn balance(&self) -> Balance {
+        self.balance.as_ref().map_or(Balance::default(), |b| b.at)
+    }
+
+    /// The balance is here now: a finger is on its slider. It is heard at
+    /// once, and kept when the finger is lifted ([`App::keep_balance`]).
+    pub fn set_balance(&mut self, at: Balance) -> Effect {
+        match &mut self.balance {
+            Some(balance) if balance.at != at => balance.at = at,
+            _ => return Effect::None,
+        }
+        self.player.set_balance(at);
+        self.remake(Live::Balance, 0)
+    }
+
+    /// Has the balance kept, if it is another than was kept last.
+    pub fn keep_balance(&mut self) {
+        if let Some(balance) = &mut self.balance
+            && balance.told != balance.at
+        {
+            balance.told = balance.at;
+            (balance.keep)(balance.at);
+        }
+    }
+
+    /// The loudest it can be set to, 0..=100.
+    pub fn loudest(&self) -> u8 {
+        self.volume_limit.as_ref().map_or(100, |limit| limit.most)
+    }
+
+    /// Settings offers to have the DAC work without oversampling, and `keep`
+    /// is told what was chosen.
+    pub fn with_nos(mut self, on: bool, keep: Box<dyn Fn(bool)>) -> App {
+        self.nos = Some(Switched { on, keep });
+        self
+    }
+
+    /// Settings offers the equaliser, which is `now` as it was kept, and
+    /// `keep` is told of a change. The player already does as it says.
+    pub fn with_equalizer(mut self, now: Equalizer, keep: Box<dyn Fn(&Equalizer)>) -> App {
+        self.equalizer = Some(Equalized {
+            now,
+            changed: false,
+            keep,
+        });
+        self
+    }
+
+    pub fn equalizer(&self) -> Option<&Equalizer> {
+        self.equalizer.as_ref().map(|equalized| &equalized.now)
+    }
+
+    /// Whether anything is being done to the sound by it.
+    pub fn is_equalized(&self) -> bool {
+        self.equalizer().is_some_and(|now| now.curve().is_some())
+    }
+
+    /// A finger is on a band's slider: heard at once, and kept when it is
+    /// lifted ([`App::keep_bands`]).
+    pub fn set_band(&mut self, band: usize, level: i8) -> Effect {
+        self.change_curve(|curve| curve.set(band, level))
+    }
+
+    /// Has the equaliser kept, if it is another than was kept last.
+    pub fn keep_bands(&mut self) {
+        if let Some(equalized) = &mut self.equalizer {
+            equalized.keep();
+        }
+    }
+
+    fn change_curve(&mut self, change: impl FnOnce(&mut Curve) -> bool) -> Effect {
+        let Some(equalized) = &mut self.equalizer else {
+            return Effect::None;
+        };
+        if !equalized.now.change(change) {
+            return Effect::None;
+        }
+        equalized.changed = true;
+        self.player.set_equalizer(equalized.now.curve());
+        Effect::Changed
+    }
+
+    /// Changes the presets themselves, at once and for good. Returns false
+    /// if there was nothing to change.
+    fn change_presets(&mut self, change: impl FnOnce(&mut Equalizer) -> bool) -> bool {
+        let Some(equalized) = &mut self.equalizer else {
+            return false;
+        };
+        if !change(&mut equalized.now) {
+            return false;
+        }
+        equalized.changed = true;
+        equalized.keep();
+        self.player.set_equalizer(equalized.now.curve());
+        self.remake_live();
+        self.live_version = self.live_version.wrapping_add(1);
+        true
+    }
+
+    /// A name was typed for a preset: a new one, which opens, or the one
+    /// that is on.
+    fn name_preset(&mut self, new: bool, name: &str) -> Effect {
+        let named = self.change_presets(|presets| {
+            if new {
+                presets.add(name)
+            } else {
+                presets.rename(name)
+            }
+        });
+        if !named {
+            if let Some(Page::Keyboard(keyboard)) = self.stack.last_mut() {
+                let empty = keyboard.text().trim().is_empty();
+                keyboard.note = if empty {
+                    "A name needs a letter"
+                } else {
+                    "That name is taken"
+                }
+                .to_string();
+            }
+            return Effect::Changed;
+        }
+        if !new {
+            return self.back();
+        }
+        self.stack.pop();
+        self.open_live(Live::Bands)
+    }
+
+    /// Settings offers to play both sides together, and `keep` is told of
+    /// a change. The player already does as `on` says.
+    pub fn with_mono(mut self, on: bool, keep: Box<dyn Fn(bool)>) -> App {
+        self.mono = Some(Switched { on, keep });
+        self
+    }
+
+    /// Settings offers to fade songs into each other, and `keep` is told what
+    /// was chosen. The player already does it for so many `seconds`.
+    pub fn with_crossfade(mut self, seconds: u8, keep: Box<dyn Fn(u8)>) -> App {
+        self.crossfade = Some(Crossfaded { seconds, keep });
+        self
+    }
+
+    /// Settings offers to go on with the next album when one has ended, and
+    /// `keep` is told what was chosen. Without this the music stops there.
+    pub fn with_next_album(mut self, on: bool, keep: Box<dyn Fn(bool)>) -> App {
+        self.next_album = Some(Switched { on, keep });
+        self
+    }
+
+    /// Puts the next album into the queue once the last song of one is on:
+    /// from there it is the same queue, so that nothing is between them, and
+    /// Next goes there too.
+    fn go_on_after_album(&mut self, elapsed_ms: u32) {
+        let state = self.player.state();
+        if self.mode_seen.0 != state.mode {
+            self.mode_seen = (state.mode, MODE_SETTLES_MS);
+            return;
+        }
+        self.mode_seen.1 = self.mode_seen.1.saturating_sub(elapsed_ms);
+        let ended = !state.playing && state.position_ms >= state.duration_ms;
+        if !self.next_album.as_ref().is_some_and(|next| next.on)
+            || self.player.playing_from() != PlayedFrom::Album
+            || state.mode != PlayMode::InOrder
+            || self.mode_seen.1 > 0
+            || state.queue_index + state.up_next + 1 != state.queue_len
+            || ended
+        {
+            return;
+        }
+        // One that was put in by hand is not of the album.
+        let last = state.queue_index.checked_sub(state.from_up_next.into());
+        let song = last.and_then(|at| self.player.queued(at));
+        let Some(song) = song.and_then(|song| self.catalog.track(song)) else {
+            return;
+        };
+        let mut album = song.album;
+        while let Some(next) = self.catalog.album_after(album) {
+            album = next;
+            let songs = self.catalog.tracks_on(album).map(|t| t.id);
+            let songs = songs.filter(|&t| !self.taste.bars(&self.catalog, t, None));
+            let songs = self.catalog.queue_of(&songs.collect::<Vec<_>>());
+            if !songs.is_empty() {
+                self.change_queue(Edit::Extend(songs));
+                return;
+            }
+        }
+    }
+
+    /// Takes the next album out of the queue again, if it has not been
+    /// reached. With `one` the albums before the one that is on go too: what
+    /// is shuffled or looped is one album.
+    fn take_next_album_out(&mut self, one: bool) {
+        if self.player.playing_from() != PlayedFrom::Album {
+            return;
+        }
+        for _ in 0..if one { 2 } else { 1 } {
+            let state = self.player.state();
+            let on = state.queue_index;
+            let by_hand = on + usize::from(!state.from_up_next)..=on + state.up_next;
+            let started: Vec<_> = (0..state.queue_len)
+                .filter(|at| !by_hand.contains(at))
+                .filter_map(|at| Some((at, self.catalog.track(self.player.queued(at)?)?.album)))
+                .collect();
+            let Some(&(_, last)) = started.last() else {
+                return;
+            };
+            let of_it = started.iter().rev().take_while(|song| song.1 == last);
+            let (before, album) = started.split_at(started.len() - of_it.count());
+            // One song that was moved there by hand is no album.
+            if before.is_empty() || album.len() * 2 <= self.catalog.tracks_on(last).count() {
+                return;
+            }
+            let out = match album[0].0 > on {
+                true => album,
+                false if one => before,
+                false => return,
+            };
+            for &(at, _) in out.iter().rev() {
+                self.change_queue(Edit::Remove(at));
+            }
+        }
+    }
+
     /// Settings offers to leave the song on a screen that goes off, and `keep`
     /// is told what was chosen. Without this it goes dark.
     pub fn with_song_staying(mut self, on: bool, keep: Box<dyn Fn(bool)>) -> App {
         self.song_stays = Some(SongStays { on, keep });
         self
+    }
+
+    /// Settings offers to leave the figure out of the battery, and `keep` is
+    /// told what was chosen. The renderer asks [`App::battery_percentage`].
+    pub fn with_battery_percentage(mut self, now: bool, keep: Box<dyn Fn(bool)>) -> App {
+        self.battery_percentage = Some(Chosen { now, keep });
+        self
+    }
+
+    /// Date & Time offers to count the hours to 12 or to 24, and `keep` is
+    /// told what was chosen. Without this they are counted to 24.
+    pub fn with_hours(mut self, now: Hours, keep: Box<dyn Fn(Hours)>) -> App {
+        self.hours = Some(Chosen { now, keep });
+        self
+    }
+
+    pub fn hours(&self) -> Hours {
+        self.hours.as_ref().map_or(Hours::default(), |h| h.now)
+    }
+
+    pub fn battery_percentage(&self) -> bool {
+        self.battery_percentage.as_ref().is_none_or(|b| b.now)
+    }
+
+    /// Settings offers to stop charging at 80%, which `charger` does, and
+    /// `keep` is told what was chosen. `habit` is when the listener listens.
+    pub fn with_charge_limit(
+        mut self,
+        now: ChargeLimit,
+        habit: Habit,
+        charger: Box<dyn Charger>,
+        keep: Box<dyn Fn(ChargeLimit)>,
+    ) -> App {
+        self.charging = Some(Charging::new(now, habit, charger, keep));
+        self.tend_charging();
+        self
+    }
+
+    /// Settings, and the menu of the song that is on, offer to stop the
+    /// music after a time.
+    pub fn with_sleep_timer(mut self) -> App {
+        self.sleeps = true;
+        self
+    }
+
+    /// Settings offers to put every choice back to how it was at first.
+    pub fn with_reset(mut self) -> App {
+        self.resets = true;
+        self
+    }
+
+    /// Every choice made in Settings is as it was at first, and kept so.
+    /// What the listener made or put in stays: their presets, which are only
+    /// turned off, the networks and devices, the clock and all that is known
+    /// of their listening. A setting that is new belongs here too.
+    fn reset(&mut self) {
+        // The sound.
+        self.change_presets(|presets| presets.choose(None));
+        if let Some(limit) = self.volume_limit.as_mut().filter(|l| l.most != 100) {
+            limit.most = 100;
+            self.player.limit_volume(100);
+            (limit.keep)(100);
+        }
+        if let Some(start) = self.start_volume.as_mut().filter(|s| s.at.is_some()) {
+            start.at = None;
+            (start.keep)(None);
+        }
+        if let Some(balance) = &mut self.balance {
+            balance.at = Balance::default();
+            self.player.set_balance(balance.at);
+        }
+        self.keep_balance();
+        if let Some(mono) = self.mono.as_mut().filter(|mono| mono.on) {
+            mono.turn();
+            self.player.set_mono(false);
+        }
+        if let Some(fade) = self.crossfade.as_mut().filter(|fade| fade.seconds != 0) {
+            fade.seconds = 0;
+            self.player.set_crossfade(0);
+            (fade.keep)(0);
+        }
+        if let Some(next) = self.next_album.as_mut().filter(|next| next.on) {
+            next.turn();
+            self.take_next_album_out(false);
+        }
+        let filter = DacFilter::default();
+        if let Some(chosen) = self.filter.as_mut().filter(|f| f.chosen != filter) {
+            chosen.chosen = filter;
+            (chosen.keep)(filter);
+        }
+        if let Some(nos) = self.nos.as_mut().filter(|nos| nos.on) {
+            nos.turn();
+        }
+        // The mixes. They are made again only if this was another.
+        let usual = Adventurousness::default();
+        if let Some(how_new) = self.how_new.as_mut().filter(|h| h.chosen != usual) {
+            how_new.chosen = usual;
+            (how_new.keep)(usual);
+        }
+        // The screen.
+        let dark = Some(DARK_S);
+        if let Some(timeout) = self.timeout.as_mut().filter(|t| t.after_s != dark) {
+            timeout.after_s = dark;
+            (timeout.keep)(dark);
+        }
+        if let Some(stays) = self.song_stays.as_mut().filter(|stays| stays.on) {
+            stays.on = false;
+            (stays.keep)(false);
+        }
+        Chosen::choose(&mut self.text_size, TextSize::default());
+        Chosen::choose(&mut self.accent, Accent::default());
+        Chosen::choose(&mut self.battery_percentage, true);
+        Chosen::choose(&mut self.hours, Hours::default());
+        // The keys and the battery.
+        Chosen::choose(&mut self.dark_buttons, DarkButtons::default());
+        Chosen::choose(&mut self.double_press, DoublePress::default());
+        Chosen::choose(&mut self.power_off, Some(REST_S));
+        self.sleep_after(SleepAfter::Never);
+        self.sleep_seen = self.sleep_says();
+        let off = ChargeLimit::Off;
+        if let Some(charging) = self.charging.as_mut().filter(|c| c.limit != off) {
+            charging.limit = off;
+            (charging.keep)(off);
+        }
+        self.tend_charging();
+        self.live_version = self.live_version.wrapping_add(1);
+        self.remake_live();
+        let said = Message {
+            title: "Settings Reset".to_string(),
+            text: "Back to how they began".to_string(),
+        };
+        self.told = Some((About::Done, said));
+    }
+
+    /// When the music is to stop by itself, as it was chosen.
+    pub fn sleeps_after(&self) -> SleepAfter {
+        match self.sleep {
+            Some(timer) => SleepAfter::Minutes(timer.minutes),
+            None if self.player.state().stops_after_song => SleepAfter::Song,
+            None => SleepAfter::Never,
+        }
+    }
+
+    /// What is left of that, beside its name.
+    fn sleep_says(&self) -> String {
+        match (self.sleep, self.sleeps_after()) {
+            (Some(timer), _) => format!("{} min", timer.left_ms.div_ceil(60_000).max(1)),
+            (None, SleepAfter::Song) => "End of Song".to_string(),
+            (None, _) => "Off".to_string(),
+        }
+    }
+
+    fn sleep_row(&self) -> Row {
+        let mut r = plain("Sleep Timer", Action::OpenLive(Live::SleepTimer));
+        r.value = self.sleep_says();
+        r.explained = Some(Explained::SleepTimer);
+        r.chevron = true;
+        r
+    }
+
+    /// Another choice, also the same again, begins anew.
+    fn sleep_after(&mut self, after: SleepAfter) {
+        if self.sleep.take().is_some_and(|timer| timer.fades) {
+            self.player.fade_out(None);
+        }
+        self.player.stop_after_song(after == SleepAfter::Song);
+        if let SleepAfter::Minutes(minutes) = after {
+            self.sleep = Some(SleepTimer {
+                minutes,
+                left_ms: minutes * 60_000,
+                fades: false,
+            });
+        }
+    }
+
+    fn tend_sleep(&mut self, elapsed_ms: u32) {
+        let state = self.player.state();
+        if state.stops_after_song && self.paused_ms >= REST_S * 1000 {
+            // Whoever plays a song tomorrow does not mean this one's end.
+            self.player.stop_after_song(false);
+        }
+        let Some(timer) = &mut self.sleep else {
+            return;
+        };
+        let before = timer.left_ms;
+        timer.left_ms = before.saturating_sub(elapsed_ms);
+        if timer.left_ms > SLEEP_FADE_MS {
+            return;
+        }
+        if state.playing && !timer.fades {
+            timer.fades = true;
+            self.player.fade_out(Some(timer.left_ms.max(1_000)));
+        } else if !state.playing {
+            // It is quiet, by this or by hand.
+            self.sleep = None;
+        }
+    }
+
+    /// Lets the battery charge or not, by how full it is now.
+    fn tend_charging(&mut self) {
+        let clock = self.clock.as_ref().map(|clock| clock.state());
+        let charge = self.battery.as_ref().and_then(|battery| battery.charge());
+        if let (Some(charging), Some(charge)) = (&mut self.charging, charge) {
+            charging.look(charge.percent, charge.plugged, clock.as_ref());
+        }
+    }
+
+    /// Settings offers other sizes of text, and `keep` is told what was
+    /// chosen. The renderer asks [`App::text_size`].
+    pub fn with_text_size(mut self, now: TextSize, keep: Box<dyn Fn(TextSize)>) -> App {
+        self.text_size = Some(Chosen { now, keep });
+        self
+    }
+
+    pub fn text_size(&self) -> TextSize {
+        self.text_size
+            .as_ref()
+            .map_or_else(Default::default, |t| t.now)
+    }
+
+    /// Settings offers other accent colours, and `keep` is told what was
+    /// chosen. The renderer asks [`App::accent`].
+    pub fn with_accent(mut self, now: Accent, keep: Box<dyn Fn(Accent)>) -> App {
+        self.accent = Some(Chosen { now, keep });
+        self
+    }
+
+    pub fn accent(&self) -> Accent {
+        self.accent
+            .as_ref()
+            .map_or_else(Default::default, |a| a.now)
     }
 
     /// The song that stays on the screen is this bright there, and `keep` is
@@ -1149,6 +2132,7 @@ impl App {
             && self.paused_ms >= QUIET_MS
             && self.bluetooth.state().connected().is_none()
             && !self.is_fetching()
+            && !self.looking
             && !self
                 .updates
                 .as_ref()
@@ -1156,6 +2140,29 @@ impl App {
         if quiet && self.worn.as_ref().is_some_and(|worn| worn()) {
             self.ending.get_or_insert(Ending::Again);
         }
+    }
+
+    /// `stuck` says when nothing can be kept on the card, and nothing more is
+    /// done about it.
+    pub fn with_card(mut self, stuck: Box<dyn Fn() -> bool>) -> App {
+        self.card = Some(stuck);
+        self
+    }
+
+    /// Said once each time it comes to that, and not when it is over.
+    fn look_at_card(&mut self) {
+        let stuck = self.card.as_ref().is_some_and(|stuck| stuck());
+        if stuck != self.card_stuck {
+            self.card_stuck = stuck;
+            self.card_untold = stuck;
+        }
+    }
+
+    fn card_message(&self) -> Option<Message> {
+        self.card_untold.then(|| Message {
+            title: "Can't Save to Card".to_string(),
+            text: "Turn the player off and on".to_string(),
+        })
     }
 
     /// The power menu offers to start the player's own system.
@@ -1177,19 +2184,39 @@ impl App {
     }
 
     fn tend_battery(&mut self, elapsed_ms: u32) {
-        let busy = self.is_fetching();
+        let busy = self.is_fetching() || self.looking;
         let Some(battery) = &mut self.battery else {
             return;
         };
-        battery.tick(elapsed_ms);
+        let read = battery.tick(elapsed_ms);
         let resting = !battery.plugged() && !self.player.state().playing && !busy;
         self.rest_ms = if resting {
             self.rest_ms.saturating_add(elapsed_ms)
         } else {
             0
         };
-        if battery.is_empty() || self.rest_ms >= REST_S * 1000 {
+        let chosen = self.power_off.as_ref();
+        let after_s = chosen.map_or(Some(REST_S), |chosen| chosen.now);
+        let rested = after_s.is_some_and(|after_s| self.rest_ms >= after_s * 1000);
+        if battery.is_empty() || rested {
             self.ending.get_or_insert(Ending::PowerOff);
+        }
+        if let Some(charging) = &mut self.charging
+            && self.player.state().playing
+        {
+            let clock = self.clock.as_ref().map(|clock| clock.state());
+            charging.plays(elapsed_ms, clock.as_ref());
+        }
+        if read {
+            if self
+                .page()
+                .list()
+                .is_some_and(|list| list.live == Some(Live::About))
+            {
+                self.remake_live();
+                self.live_version = self.live_version.wrapping_add(1);
+            }
+            self.tend_charging();
         }
     }
 
@@ -1265,13 +2292,15 @@ impl App {
         Effect::Pushed
     }
 
-    /// Makes the rows of the Display page again after `row` was chosen.
-    fn remake_display(&mut self, row: usize) -> Effect {
-        let mut page = self.live_page(Live::Display);
+    /// Makes the rows of a page of settings again after `row` was chosen.
+    fn remake(&mut self, live: Live, row: usize) -> Effect {
+        let mut page = self.live_page(live);
         page.focus = row;
         if let Some(list) = self.stack.last_mut().and_then(Page::list_mut) {
             *list = page;
         }
+        // The page it was opened from may say what was chosen.
+        self.remake_live();
         // Its rows have changed, as when a radio's do.
         self.live_version = self.live_version.wrapping_add(1);
         Effect::Changed
@@ -1306,7 +2335,8 @@ impl App {
 
     /// Sets the volume, 0..=100.
     pub fn set_volume(&mut self, level: u8) -> Effect {
-        self.changed(|p| p.set_volume(level.min(100)))
+        let most = self.loudest();
+        self.changed(|p| p.set_volume(level.min(most)))
     }
 
     /// The radio and its devices, as they are now.
@@ -1348,7 +2378,9 @@ impl App {
                 Page::List(_) => Context::List,
                 Page::NowPlaying => Context::NowPlaying,
                 // The panel is a list to the buttons: up, down, choose, back.
-                Page::Controls(_) | Page::Power(_) | Page::Code(_) => Context::List,
+                Page::Controls(_) | Page::Power(_) | Page::Code(_) | Page::Bands(_) => {
+                    Context::List
+                }
                 // So is the keyboard: from key to key, and press.
                 Page::Keyboard(_) => Context::List,
             }
@@ -1384,6 +2416,9 @@ impl App {
         let state = self.player.state();
         let (before, place) = (state.track, state.queue_index);
         self.idle_ms = self.idle_ms.saturating_add(elapsed_ms);
+        if let Some(left) = &mut self.play_waits {
+            *left = left.saturating_sub(elapsed_ms);
+        }
         self.player.tick(elapsed_ms);
         self.bluetooth.tick(elapsed_ms);
         if let Some(clock) = &mut self.clock {
@@ -1428,9 +2463,12 @@ impl App {
         }
         self.backwards_ms = self.backwards_ms.saturating_sub(elapsed_ms);
         self.tend_battery(elapsed_ms);
+        self.tend_sleep(elapsed_ms);
         self.look_for_new_start();
+        self.look_at_card();
         self.look_for_updates();
         self.look_for_arrivals();
+        self.go_on_after_album(elapsed_ms);
         self.follow_queue();
         self.follow();
         let state = self.player.state();
@@ -1572,9 +2610,17 @@ impl App {
             Command::SeekDone => return self.end_choosing(true),
             Command::NextMode => {
                 let mode = self.player.state().mode.after();
-                let effect = self.changed(|p| p.set_mode(mode));
-                self.follow_queue();
-                return effect;
+                return self.play_in(mode);
+            }
+            Command::Shuffle => {
+                let on = self.player.state().mode != PlayMode::Shuffle;
+                let (mode, title, text) = if on {
+                    (PlayMode::Shuffle, "Shuffle On", "Songs in any order")
+                } else {
+                    (PlayMode::InOrder, "Shuffle Off", "Songs in their order")
+                };
+                self.say_done(title, text);
+                return self.play_in(mode);
             }
             Command::ToggleScreen => {
                 self.screen_on = !self.screen_on;
@@ -1591,11 +2637,15 @@ impl App {
             Command::PowerMenu => return self.open_power(),
             Command::Back => return self.back(),
             Command::Like => return self.like_playing(),
+            Command::LikeOnly => return self.like_only(),
             Command::SongMenu => {
                 let Some(track) = self.player.state().track else {
                     return Effect::None;
                 };
-                let menu = self.song_menu(track, self.queue_mix, false);
+                let mut menu = self.song_menu(track, self.queue_mix, false);
+                if self.sleeps {
+                    menu.rows.push(self.sleep_row());
+                }
                 self.stack.push(Page::List(menu));
                 return Effect::Pushed;
             }
@@ -1603,6 +2653,13 @@ impl App {
         }
         if !self.screen_on {
             return Effect::None;
+        }
+        if self.explained().is_some() {
+            // There is nothing to go through or to choose.
+            return match command {
+                Command::Select => self.back(),
+                _ => Effect::None,
+            };
         }
         if let Some(Page::Keyboard(keyboard)) = self.stack.last_mut() {
             let keys = keyboard.layer.keys();
@@ -1635,6 +2692,23 @@ impl App {
             }
             _ => Effect::None,
         }
+    }
+
+    /// Opens the panel that says what the setting on a row does.
+    fn explain(&mut self, row: usize) -> Effect {
+        let list = self.page().list();
+        let Some(what) = list.and_then(|list| list.rows.get(row)?.explained) else {
+            return Effect::None;
+        };
+        self.explained = Some((self.stack.len(), what));
+        Effect::Changed
+    }
+
+    /// The setting that is being explained, over the page on screen. Under a
+    /// page that came over it (the power menu) it waits.
+    pub fn explained(&self) -> Option<Explained> {
+        let (depth, what) = self.explained?;
+        (depth == self.stack.len()).then_some(what)
     }
 
     /// Opens the keyboard that artists, albums and songs are searched with.
@@ -1744,6 +2818,10 @@ impl App {
             }
             return effect;
         }
+        if keyboard.wanted == Wanted::Preset {
+            let (new, name) = (keyboard.id.is_empty(), keyboard.text().to_string());
+            return self.name_preset(new, &name);
+        }
         if keyboard.wanted != Wanted::Network {
             let (id, text) = (keyboard.id.clone(), keyboard.text().to_string());
             return self.answer_sign_in(&id, &text);
@@ -1757,7 +2835,8 @@ impl App {
 
     /// A finger was held on one of the panel's buttons: the page behind a
     /// switch opens, which a tap would have switched. Held on a song or an
-    /// artist in a list, it opens what can be said about them.
+    /// artist in a list, it opens what can be said about them, and held on a
+    /// setting whose name does not say it, what that does.
     pub fn hold(&mut self, row: usize) -> Effect {
         let Page::Controls(panel) = self.page() else {
             return self.hold_row(row);
@@ -1785,7 +2864,6 @@ impl App {
                 self.stack.push(Page::List(page));
                 Effect::Pushed
             }
-            Action::Search => self.open_search(),
             Action::NowPlaying => self.open_now_playing(),
             Action::Toggle => self.handle(Command::PlayPause),
             Action::Brightness => {
@@ -1818,14 +2896,187 @@ impl App {
                     timeout.after_s = after_s;
                     (timeout.keep)(after_s);
                 }
-                self.remake_display(row)
+                self.remake(Live::Display, row)
+            }
+            Action::DarkButtons(which) => {
+                Chosen::choose(&mut self.dark_buttons, which);
+                self.remake(Live::DarkButtons, row)
+            }
+            Action::DoublePress(which) => {
+                Chosen::choose(&mut self.double_press, which);
+                self.remake(Live::DoublePress, row)
+            }
+            Action::PowerOffAfter(after_s) => {
+                Chosen::choose(&mut self.power_off, after_s);
+                self.remake(Live::AutoPowerOff, row)
+            }
+            Action::Sleep(after) => {
+                self.sleep_after(after);
+                self.sleep_seen = self.sleep_says();
+                self.live_version = self.live_version.wrapping_add(1);
+                self.remake_live();
+                Effect::Changed
+            }
+            Action::ChargeLimit(limit) => {
+                if let Some(charging) = &mut self.charging
+                    && charging.limit != limit
+                {
+                    charging.limit = limit;
+                    (charging.keep)(limit);
+                }
+                self.tend_charging();
+                self.remake(Live::ChargeLimit, row)
+            }
+            Action::TextSize(size) => {
+                Chosen::choose(&mut self.text_size, size);
+                self.remake(Live::TextSize, row)
+            }
+            Action::Accent(accent) => {
+                Chosen::choose(&mut self.accent, accent);
+                self.remake(Live::Accent, row)
+            }
+            Action::LookAtCard => {
+                self.look_through_card();
+                Effect::None
+            }
+            Action::Reset => {
+                self.reset();
+                self.back()
+            }
+            Action::Hours => {
+                let new = match self.hours() {
+                    Hours::Twelve => Hours::TwentyFour,
+                    Hours::TwentyFour => Hours::Twelve,
+                };
+                Chosen::choose(&mut self.hours, new);
+                self.remake(Live::Clock, row)
+            }
+            Action::BatteryPercentage => {
+                let new = !self.battery_percentage();
+                Chosen::choose(&mut self.battery_percentage, new);
+                self.remake(Live::Display, row)
             }
             Action::SongStays => {
                 if let Some(stays) = &mut self.song_stays {
                     stays.on = !stays.on;
                     (stays.keep)(stays.on);
                 }
-                self.remake_display(row)
+                self.remake(Live::Display, row)
+            }
+            Action::Adventurousness(chosen) => {
+                if let Some(how_new) = &mut self.how_new
+                    && how_new.chosen != chosen
+                {
+                    how_new.chosen = chosen;
+                    (how_new.keep)(chosen);
+                }
+                self.remake(Live::Adventurousness, row)
+            }
+            Action::Preset(preset) => {
+                self.change_presets(|presets| presets.choose(preset));
+                let own = |n| self.equalizer().is_some_and(|now| now.is_own(n));
+                if preset.is_some_and(own) {
+                    return self.open_live(Live::Bands);
+                }
+                self.remake(Live::Equalizer, row)
+            }
+            Action::NewPreset => {
+                let keyboard = Keyboard::to_type(Wanted::Preset, "", equalizer::NEW);
+                self.stack.push(Page::Keyboard(keyboard));
+                Effect::Pushed
+            }
+            Action::RenamePreset => {
+                let name = self.equalizer().map_or("", Equalizer::name);
+                let keyboard = Keyboard::to_type(Wanted::Preset, name, "Rename").with_text(name);
+                self.stack.push(Page::Keyboard(keyboard));
+                Effect::Pushed
+            }
+            Action::DeletePreset => {
+                self.change_presets(Equalizer::delete);
+                self.open_live(Live::Equalizer)
+            }
+            Action::TenBands => {
+                self.change_curve(|curve| {
+                    *curve = curve.other();
+                    true
+                });
+                self.keep_bands();
+                self.remake(Live::Preset, row)
+            }
+            Action::Flat => {
+                let effect = self.change_curve(|curve| {
+                    let flat = curve.flat();
+                    std::mem::replace(curve, flat) != flat
+                });
+                self.keep_bands();
+                effect
+            }
+            Action::Mono => {
+                if let Some(mono) = &mut self.mono {
+                    mono.turn();
+                    self.player.set_mono(mono.on);
+                }
+                self.remake(Live::Sound, row)
+            }
+            Action::NextAlbum(on) => {
+                if let Some(next) = &mut self.next_album
+                    && next.on != on
+                {
+                    next.turn();
+                    if !on {
+                        self.take_next_album_out(false);
+                    }
+                }
+                self.remake(Live::AfterAnAlbum, row)
+            }
+            Action::Crossfade(seconds) => {
+                if let Some(fade) = &mut self.crossfade
+                    && fade.seconds != seconds
+                {
+                    fade.seconds = seconds;
+                    self.player.set_crossfade(seconds);
+                    (fade.keep)(seconds);
+                }
+                self.remake(Live::Crossfade, row)
+            }
+            Action::Nos => {
+                if let Some(nos) = &mut self.nos {
+                    nos.turn();
+                }
+                self.remake(Live::Sound, row)
+            }
+            Action::VolumeLimit(most) => {
+                if let Some(limit) = &mut self.volume_limit
+                    && limit.most != most
+                {
+                    limit.most = most;
+                    self.player.limit_volume(most);
+                    (limit.keep)(most);
+                }
+                self.remake(Live::VolumeLimit, row)
+            }
+            Action::Center => {
+                let effect = self.set_balance(Balance::default());
+                self.keep_balance();
+                effect
+            }
+            Action::StartVolume(at) => {
+                if let Some(start) = &mut self.start_volume
+                    && start.at != at
+                {
+                    start.at = at;
+                    (start.keep)(at);
+                }
+                self.remake(Live::StartVolume, row)
+            }
+            Action::Filter(chosen) => {
+                if let Some(filter) = &mut self.filter
+                    && filter.chosen != chosen
+                {
+                    filter.chosen = chosen;
+                    (filter.keep)(chosen);
+                }
+                self.remake(Live::Filter, row)
             }
             Action::End(ending) => {
                 self.ending = Some(ending);
@@ -1946,6 +3197,9 @@ impl App {
         let Some(held) = list.rows.get(row) else {
             return Effect::None;
         };
+        if held.explained.is_some() {
+            return self.explain(row);
+        }
         if let Action::Add(Ask::Place(at)) = &held.action {
             let settings = Live::Add(AddPage::PlaceSettings(at.clone()));
             return self.open_live(settings);
@@ -2105,7 +3359,7 @@ impl App {
         let state = self.player.state();
         let mut said = |title: &str, text: String| {
             let title = title.to_string();
-            self.told = Some(Message { title, text });
+            self.told = Some((About::Queue, Message { title, text }));
         };
         if state.track.is_none() {
             // There is nothing for them to come after.
@@ -2296,6 +3550,42 @@ impl App {
         Effect::Changed
     }
 
+    fn play_in(&mut self, mode: PlayMode) -> Effect {
+        if self.player.state().mode == PlayMode::InOrder {
+            self.take_next_album_out(true);
+        }
+        let effect = self.changed(|p| p.set_mode(mode));
+        self.follow_queue();
+        effect
+    }
+
+    /// Says what a key did, if a list is on screen. Now Playing shows it by
+    /// itself, and in the dark it would be said long after.
+    fn say_done(&mut self, title: &str, text: &str) {
+        if self.screen_on && matches!(self.page(), Page::List(_)) {
+            let said = Message {
+                title: title.to_string(),
+                text: text.to_string(),
+            };
+            self.told = Some((About::Done, said));
+        }
+    }
+
+    fn like_only(&mut self) -> Effect {
+        let track = self.player.state().track;
+        let Some(song) = track.and_then(|track| self.catalog.track(track)) else {
+            return Effect::None;
+        };
+        let (track, title) = (song.id, song.title.clone());
+        if self.taste.likes(track) {
+            self.say_done("Already Liked", &title);
+        } else {
+            self.say(track, Said::Like);
+            self.say_done("Liked", &title);
+        }
+        Effect::Changed
+    }
+
     /// The heart on Now Playing.
     fn like_playing(&mut self) -> Effect {
         let Some(track) = self.player.state().track else {
@@ -2377,7 +3667,10 @@ impl App {
 
     /// The panel can be pulled down now.
     pub fn may_pull(&self) -> bool {
-        !self.controls_open() && !self.setting_up() && !matches!(self.page(), Page::Power(_))
+        !self.controls_open()
+            && !self.setting_up()
+            && !matches!(self.page(), Page::Power(_))
+            && self.explained().is_none()
     }
 
     /// The albums of the next track in the queue and of the one before, with
@@ -2417,9 +3710,15 @@ impl App {
             return Effect::Popped;
         }
         let code = matches!(live, Live::Add(AddPage::Scan(_) | AddPage::Ad(_)));
+        let bands = live == Live::Bands;
+        if live == Live::About {
+            self.space_seen = self.space.as_ref().and_then(|space| space());
+        }
         let page = self.live_page(live);
         self.stack.push(if code {
             Page::Code(page)
+        } else if bands {
+            Page::Bands(page)
         } else {
             Page::List(page)
         });
@@ -2527,6 +3826,7 @@ impl App {
     /// were made: all of them, so that going back shows
     /// what is true.
     fn follow(&mut self) {
+        let sleep = self.sleep_says();
         let clock = self.clock.as_ref().map(|clock| clock.state());
         let wifi = self.wifi.as_ref().map(|wifi| wifi.state());
         let updates = self.updates.as_ref().map(|updates| updates.state());
@@ -2540,6 +3840,7 @@ impl App {
             && updates == self.updates_seen.as_ref()
             && low == self.low_seen
             && add == self.add_seen
+            && sleep == self.sleep_seen
         {
             return;
         }
@@ -2550,6 +3851,7 @@ impl App {
         if was_fetching && updates.is_some_and(|u| u.stage == Stage::Ready) {
             self.fetched = !self.on_updates();
         }
+        self.sleep_seen = sleep;
         self.updates_seen = updates.cloned();
         self.low_seen = low;
         self.add_seen = add;
@@ -2569,6 +3871,15 @@ impl App {
     /// Makes every live page again from what is true now. The focus stays on
     /// the row that does the same thing, if there still is one.
     fn remake_live(&mut self) {
+        // A song's menu is not live, but this row of it is.
+        let left = self.sleep_says();
+        for list in self.stack.iter_mut().filter_map(Page::list_mut) {
+            for row in &mut list.rows {
+                if row.action == Action::OpenLive(Live::SleepTimer) {
+                    row.value = left.clone();
+                }
+            }
+        }
         for i in 0..self.stack.len() {
             let Some(list) = self.stack[i].list() else {
                 continue;
@@ -2696,50 +4007,460 @@ impl App {
                 let mut rows = Vec::new();
                 rows.extend(self.wifi_seen.as_ref().map(wifi_row));
                 rows.push(bluetooth_row(state));
-                rows.extend(clock.map(clock_row));
-                rows.extend(
-                    ["Output", "Adventurousness", "Buttons"]
-                        .map(|title| plain(title, Action::None)),
-                );
+                rows.extend(clock.map(|clock| clock_row(clock, self.hours())));
+                if self.volume_limit.is_some()
+                    || self.start_volume.is_some()
+                    || self.balance.is_some()
+                    || self.mono.is_some()
+                    || self.crossfade.is_some()
+                    || self.next_album.is_some()
+                    || self.equalizer.is_some()
+                    || self.filter.is_some()
+                    || self.nos.is_some()
+                {
+                    let mut r = plain("Sound", Action::OpenLive(Live::Sound));
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if self.sleeps {
+                    rows.push(self.sleep_row());
+                }
+                // Its name leaves no room for what was chosen.
+                let mut how_new = plain("Adventurousness", Action::None);
+                if self.how_new.is_some() {
+                    how_new.action = Action::OpenLive(Live::Adventurousness);
+                    how_new.chevron = true;
+                    how_new.explained = Some(Explained::Adventurousness);
+                }
+                rows.push(how_new);
+                if self.dark_buttons.is_some() {
+                    let open = Action::OpenLive(Live::DarkButtons);
+                    let mut r = plain("Screen-Off Buttons", open);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(chosen) = &self.double_press {
+                    let mut r = plain("Double Press", Action::OpenLive(Live::DoublePress));
+                    r.value = chosen.now.name().to_string();
+                    r.explained = Some(Explained::DoublePress);
+                    r.chevron = true;
+                    rows.push(r);
+                }
                 let mut display = plain("Display", Action::None);
                 if self.timeout.is_some() {
                     display.action = Action::OpenLive(Live::Display);
                     display.chevron = true;
                 }
                 rows.push(display);
+                if let Some(charging) = &self.charging {
+                    let mut r = plain("Charge Limit", Action::OpenLive(Live::ChargeLimit));
+                    r.value = charging.limit.name().to_string();
+                    r.explained = Some(Explained::ChargeLimit);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(chosen) = &self.power_off {
+                    let mut r = plain("Auto Power Off", Action::OpenLive(Live::AutoPowerOff));
+                    r.value = match chosen.now {
+                        None => "Never".to_string(),
+                        Some(s) if s < 3600 => format!("{} min", s / 60),
+                        Some(s) => format!("{} h", s / 3600),
+                    };
+                    r.explained = Some(Explained::AutoPowerOff);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if self.arrivals.as_ref().is_some_and(|a| a.can_look()) {
+                    rows.push(if self.looking {
+                        muted("Scanning…")
+                    } else {
+                        plain("Scan for Songs", Action::LookAtCard)
+                    });
+                }
                 if self.updates_seen.is_some() {
                     let mut r = plain("Software Update", Action::OpenLive(Live::Updates));
                     r.chevron = true;
                     r.badge = self.update_waits();
                     rows.push(r);
                 }
-                let mut about = plain("About", Action::None);
+                let mut about = plain("About", Action::OpenLive(Live::About));
                 about.value = self.version.clone();
+                about.chevron = true;
                 rows.push(about);
+                if self.resets {
+                    let mut r = plain("Reset Settings", Action::OpenLive(Live::Reset));
+                    r.explained = Some(Explained::ResetSettings);
+                    r.chevron = true;
+                    rows.push(r);
+                }
                 (Live::Settings, "Settings".to_string(), rows)
             }
             Live::Display => {
                 let now = self.timeout.as_ref().and_then(|t| t.after_s);
                 let mut rows = Vec::new();
+                if let Some(size) = &self.text_size {
+                    let mut r = plain("Text Size", Action::OpenLive(Live::TextSize));
+                    r.value = size.now.name().to_string();
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(accent) = &self.accent {
+                    let mut r = plain("Accent Color", Action::OpenLive(Live::Accent));
+                    r.value = accent.now.name().to_string();
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(shown) = &self.battery_percentage {
+                    let mut r = plain("Battery Percent", Action::BatteryPercentage);
+                    r.switch = Some(if shown.now { Switch::On } else { Switch::Off });
+                    rows.push(r);
+                }
                 if let Some(stays) = &self.song_stays {
                     let mut r = plain("Always-On Song", Action::SongStays);
+                    r.explained = Some(Explained::AlwaysOnSong);
                     r.switch = Some(if stays.on { Switch::On } else { Switch::Off });
                     rows.push(r);
                 }
-                rows.push(muted("Turn off the screen after"));
+                let alone = rows.is_empty();
+                rows.push(muted("Screen off after"));
                 for (after_s, name) in SCREEN_OFF_AFTER {
                     let mut r = plain(name, Action::ScreenOffAfter(after_s));
                     if after_s == now {
                         r.tone = Tone::Action;
                         // A page opens scrolled to its focus. Here that would
-                        // put the switch above out of sight.
-                        if self.song_stays.is_none() {
+                        // put what is above out of sight.
+                        if alone {
                             focus = rows.len();
                         }
                     }
                     rows.push(r);
                 }
                 (Live::Display, "Display".to_string(), rows)
+            }
+            Live::Reset => {
+                let mut r = plain("Reset All Settings", Action::Reset);
+                r.subtitle = "Your music and likes stay".to_string();
+                r.tone = Tone::Danger;
+                let rows = vec![r, plain("Cancel", Action::Cancel)];
+                (Live::Reset, "Reset Settings".to_string(), rows)
+            }
+            Live::About => {
+                let about = Facts {
+                    version: &self.version,
+                    music: [
+                        self.catalog.tracks().len(),
+                        self.catalog.albums().len(),
+                        self.catalog.artists().len(),
+                    ],
+                    space: self.space_seen,
+                    charge: self.charge(),
+                };
+                (Live::About, "About".to_string(), about.rows())
+            }
+            Live::DarkButtons => {
+                let mut rows = Vec::new();
+                for which in DarkButtons::ALL {
+                    let mut r = plain(which.name(), Action::DarkButtons(which));
+                    r.subtitle = match which {
+                        DarkButtons::All => "Songs and volume",
+                        DarkButtons::Volume => "No skipping or pausing",
+                        DarkButtons::None => "Only Power works",
+                    }
+                    .to_string();
+                    if self.dark_buttons.as_ref().is_some_and(|c| c.now == which) {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::DarkButtons, "Screen Off".to_string(), rows)
+            }
+            Live::DoublePress => {
+                let mut rows = vec![muted("Pressing Play twice")];
+                for which in DoublePress::ALL {
+                    let mut r = plain(which.name(), Action::DoublePress(which));
+                    if self.double_press.as_ref().is_some_and(|c| c.now == which) {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::DoublePress, "Double Press".to_string(), rows)
+            }
+            Live::AutoPowerOff => {
+                let mut rows = Vec::new();
+                for (after_s, name) in POWER_OFF_AFTER {
+                    let mut r = plain(name, Action::PowerOffAfter(after_s));
+                    if self.power_off.as_ref().is_some_and(|c| c.now == after_s) {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::AutoPowerOff, "Auto Power Off".to_string(), rows)
+            }
+            Live::SleepTimer => {
+                let now = self.sleeps_after();
+                let mut rows = vec![muted("Pause the music after")];
+                for (after, name) in SLEEP_AFTER {
+                    let mut r = plain(name, Action::Sleep(after));
+                    if after == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                        if self.sleep.is_some() {
+                            r.value = format!("{} left", self.sleep_says());
+                        }
+                    } else if after == SleepAfter::Song && self.player.state().track.is_none() {
+                        r = muted(name);
+                    }
+                    rows.push(r);
+                }
+                (Live::SleepTimer, "Sleep Timer".to_string(), rows)
+            }
+            Live::ChargeLimit => {
+                let mut rows = Vec::new();
+                for limit in ChargeLimit::ALL {
+                    let mut r = plain(limit.name(), Action::ChargeLimit(limit));
+                    r.subtitle = match (limit, &self.charging) {
+                        (ChargeLimit::Off, _) => "Charges to 100%".to_string(),
+                        (ChargeLimit::Eighty, _) => "Always stops at 80%".to_string(),
+                        (ChargeLimit::Smart, Some(charging)) => {
+                            charging.plan(clock).says(self.hours())
+                        }
+                        (ChargeLimit::Smart, None) => String::new(),
+                    };
+                    if self.charging.as_ref().is_some_and(|c| c.limit == limit) {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::ChargeLimit, "Charge Limit".to_string(), rows)
+            }
+            Live::TextSize => {
+                let mut rows = Vec::new();
+                for size in TextSize::ALL {
+                    let mut r = plain(size.name(), Action::TextSize(size));
+                    if size == self.text_size() {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::TextSize, "Text Size".to_string(), rows)
+            }
+            Live::Accent => {
+                let mut rows = Vec::new();
+                for accent in Accent::ALL {
+                    let mut r = plain(accent.name(), Action::Accent(accent));
+                    r.tint = Some(accent.color());
+                    r.dot = true;
+                    if accent == self.accent() {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::Accent, "Accent Color".to_string(), rows)
+            }
+            Live::Adventurousness => {
+                let now = self.how_new.as_ref().map(|h| h.chosen);
+                let mut rows = vec![muted("In your mixes")];
+                for choice in Adventurousness::ALL {
+                    let mut r = plain(choice.title(), Action::Adventurousness(choice));
+                    r.subtitle = choice.says().to_string();
+                    if Some(choice) == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::Adventurousness, "Adventurousness".to_string(), rows)
+            }
+            Live::Sound => {
+                let mut rows = Vec::new();
+                if let Some(now) = self.equalizer() {
+                    let mut r = plain("Equalizer", Action::OpenLive(Live::Equalizer));
+                    r.subtitle = now.name().to_string();
+                    r.explained = Some(Explained::Equalizer);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(limit) = &self.volume_limit {
+                    let mut r = plain("Volume Limit", Action::OpenLive(Live::VolumeLimit));
+                    r.subtitle = limit_name(limit.most);
+                    r.explained = Some(Explained::VolumeLimit);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(start) = &self.start_volume {
+                    let mut r = plain("Starting Volume", Action::OpenLive(Live::StartVolume));
+                    r.subtitle = start_name(start.at);
+                    r.explained = Some(Explained::StartingVolume);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(balance) = &self.balance {
+                    let mut r = plain("Balance", Action::OpenLive(Live::Balance));
+                    r.subtitle = balance.at.says();
+                    r.explained = Some(Explained::Balance);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(mono) = &self.mono {
+                    rows.push(mono.row("Mono", Action::Mono, Explained::Mono));
+                }
+                if let Some(fade) = &self.crossfade {
+                    let mut r = plain("Crossfade", Action::OpenLive(Live::Crossfade));
+                    r.subtitle = crossfade_name(fade.seconds);
+                    r.explained = Some(Explained::Crossfade);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(next) = &self.next_album {
+                    let mut r = plain("After an Album", Action::OpenLive(Live::AfterAnAlbum));
+                    r.subtitle = after_album_name(next.on).to_string();
+                    r.explained = Some(Explained::AfterAnAlbum);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(filter) = &self.filter {
+                    let mut r = plain("DAC Filter", Action::OpenLive(Live::Filter));
+                    r.subtitle = filter.chosen.title().to_string();
+                    r.explained = Some(Explained::DacFilter);
+                    r.chevron = true;
+                    rows.push(r);
+                }
+                if let Some(nos) = &self.nos {
+                    rows.push(nos.row("NOS", Action::Nos, Explained::Nos));
+                }
+                (Live::Sound, "Sound".to_string(), rows)
+            }
+            Live::VolumeLimit => {
+                let now = self.loudest();
+                let mut rows = Vec::new();
+                for most in VOLUME_LIMITS {
+                    let mut r = plain(&limit_name(most), Action::VolumeLimit(most));
+                    if most == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::VolumeLimit, "Volume Limit".to_string(), rows)
+            }
+            Live::AfterAnAlbum => {
+                let now = self.next_album.as_ref().map(|next| next.on);
+                let mut rows = Vec::new();
+                for on in [false, true] {
+                    let mut r = plain(after_album_name(on), Action::NextAlbum(on));
+                    if Some(on) == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::AfterAnAlbum, "After an Album".to_string(), rows)
+            }
+            Live::Crossfade => {
+                let now = self.crossfade.as_ref().map(|fade| fade.seconds);
+                let mut rows = Vec::new();
+                for seconds in CROSSFADES {
+                    let mut r = plain(&crossfade_name(seconds), Action::Crossfade(seconds));
+                    if Some(seconds) == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::Crossfade, "Crossfade".to_string(), rows)
+            }
+            Live::Balance => {
+                let at = self.balance();
+                let mut slider = plain("", Action::None);
+                slider.slider = Some(at);
+                let mut center = plain("Center", Action::Center);
+                center.tone = if at == Balance::default() {
+                    Tone::Muted
+                } else {
+                    Tone::Action
+                };
+                let rows = vec![slider, muted(&at.says()), center];
+                (Live::Balance, "Balance".to_string(), rows)
+            }
+            Live::Equalizer => {
+                let mut rows = Vec::new();
+                if let Some(now) = self.equalizer() {
+                    let mut add = |name: &str, preset: Option<usize>| {
+                        let mut r = plain(name, Action::Preset(preset));
+                        r.chevron = preset.is_some_and(|n| now.is_own(n));
+                        if preset == now.chosen() {
+                            r.tone = Tone::Action;
+                            focus = rows.len();
+                        }
+                        rows.push(r);
+                    };
+                    add(equalizer::OFF, None);
+                    for (n, name) in now.names().enumerate() {
+                        add(name, Some(n));
+                    }
+                    if now.has_room() {
+                        rows.push(plain(equalizer::NEW, Action::NewPreset));
+                    }
+                }
+                (Live::Equalizer, "Equalizer".to_string(), rows)
+            }
+            Live::Bands => {
+                let name = self.equalizer().map_or("", Equalizer::name);
+                let rows = vec![
+                    plain("Reset", Action::Flat),
+                    plain("Options", Action::OpenLive(Live::Preset)),
+                ];
+                (Live::Bands, name.to_string(), rows)
+            }
+            Live::Preset => {
+                let curve = self.equalizer().and_then(Equalizer::curve);
+                let mut ten = plain("Ten Bands", Action::TenBands);
+                ten.switch = Some(if curve.is_some_and(|curve| curve.is_ten()) {
+                    Switch::On
+                } else {
+                    Switch::Off
+                });
+                let mut delete = plain("Delete Preset", Action::DeletePreset);
+                delete.tone = Tone::Danger;
+                let rows = vec![ten, plain("Rename", Action::RenamePreset), delete];
+                (Live::Preset, "Options".to_string(), rows)
+            }
+            Live::StartVolume => {
+                let now = self.start_volume.as_ref().map(|start| start.at);
+                let mut rows = Vec::new();
+                for at in START_VOLUMES {
+                    let mut r = plain(&start_name(at), Action::StartVolume(at));
+                    if Some(at) == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::StartVolume, "Starting Volume".to_string(), rows)
+            }
+            Live::Filter => {
+                let now = self.filter.as_ref().map(|f| f.chosen);
+                // Without oversampling the DAC uses none of them.
+                let mut rows = vec![muted(match &self.nos {
+                    Some(nos) if nos.on => "Not used while NOS is on",
+                    _ => "For wired headphones",
+                })];
+                for choice in DacFilter::ALL {
+                    let mut r = plain(choice.title(), Action::Filter(choice));
+                    r.subtitle = choice.says().to_string();
+                    if Some(choice) == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::Filter, "DAC Filter".to_string(), rows)
             }
             Live::Updates => {
                 let online = self
@@ -2905,7 +4626,15 @@ impl App {
                 (Live::Network(network), title, rows)
             }
             Live::Clock => {
-                let mut rows = clock.map(clock_rows).unwrap_or_default();
+                let hours = self.hours();
+                let rows = clock.map(|clock| clock_rows(clock, hours));
+                let mut rows = rows.unwrap_or_default();
+                if self.hours.is_some() && !rows.is_empty() {
+                    let mut r = plain("24-Hour Time", Action::Hours);
+                    let on = hours == Hours::TwentyFour;
+                    r.switch = Some(if on { Switch::On } else { Switch::Off });
+                    rows.insert(1, r);
+                }
                 if self.setting_up() && !rows.is_empty() {
                     // The zone has just been chosen.
                     rows.remove(0);
@@ -2916,7 +4645,8 @@ impl App {
                 (Live::Clock, "Date & Time".to_string(), rows)
             }
             Live::Choose(part) => {
-                let (title, rows, now) = choices(part, clock.map(clock::State::local));
+                let (title, rows, now) =
+                    choices(part, clock.map(clock::State::local), self.hours());
                 focus = now;
                 (Live::Choose(part), title.to_string(), rows)
             }
@@ -3044,6 +4774,10 @@ impl App {
     }
 
     pub fn back(&mut self) -> Effect {
+        if self.explained().is_some() {
+            self.explained = None;
+            return Effect::Changed;
+        }
         if !self.can_go_back() {
             return Effect::None;
         }
@@ -3103,7 +4837,6 @@ impl App {
         ] {
             rows.push(row(title, "", true, None, None, Action::Open(target)));
         }
-        rows.push(row("Search", "", true, None, None, Action::Search));
         if self.add_music.is_some() {
             let add = Action::OpenLive(Live::Add(AddPage::Root));
             rows.push(row("Add Music", "", true, None, None, add));
@@ -3318,6 +5051,7 @@ fn row(
         subtitle: subtitle.to_string(),
         chevron,
         tint,
+        dot: false,
         cover: None,
         picture: None,
         track,
@@ -3327,7 +5061,9 @@ fn row(
         mark: None,
         badge: false,
         progress: None,
+        slider: None,
         handle: false,
+        explained: None,
         action,
     }
 }
@@ -3359,6 +5095,13 @@ fn song_row(c: &Catalog, id: TrackId, with_artist: bool) -> Row {
     } else {
         row
     }
+}
+
+/// A row that only says something: nothing happens when it is chosen.
+pub(crate) fn fact(title: &str, value: String) -> Row {
+    let mut r = plain(title, Action::None);
+    r.value = value;
+    r
 }
 
 /// A row with a title and nothing else.
@@ -3576,10 +5319,12 @@ fn wifi_rows(state: &wifi::State) -> Vec<Row> {
 }
 
 /// The way into Date & Time, with the time.
-fn clock_row(clock: &clock::State) -> Row {
+fn clock_row(clock: &clock::State, hours: Hours) -> Row {
     let mut r = plain("Date & Time", Action::OpenLive(Live::Clock));
     r.chevron = true;
-    r.value = clock.text().unwrap_or_else(|| "Not set".to_string());
+    r.value = clock
+        .text_in(hours)
+        .unwrap_or_else(|| "Not set".to_string());
     r
 }
 
@@ -3599,7 +5344,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// The zone, and each part of the date and the time with what it is now.
-fn clock_rows(clock: &clock::State) -> Vec<Row> {
+fn clock_rows(clock: &clock::State, hours: Hours) -> Vec<Row> {
     let now = clock.local();
     let zone = clock.zone.as_deref();
     [
@@ -3615,7 +5360,7 @@ fn clock_rows(clock: &clock::State) -> Vec<Row> {
             Live::Choose(Part::Month),
         ),
         ("Day", now.day.to_string(), Live::Choose(Part::Day)),
-        ("Hour", now.hour.to_string(), Live::Choose(Part::Hour)),
+        ("Hour", hours.hour(now.hour), Live::Choose(Part::Hour)),
         (
             "Minute",
             format!("{:02}", now.minute),
@@ -3633,7 +5378,7 @@ fn clock_rows(clock: &clock::State) -> Vec<Row> {
 
 /// Everything a part of the date or the time can be, with the one it is now
 /// in colour, and that one's place in the list.
-fn choices(part: Part, now: Option<clock::Local>) -> (&'static str, Vec<Row>, usize) {
+fn choices(part: Part, now: Option<clock::Local>, hours: Hours) -> (&'static str, Vec<Row>, usize) {
     let days = now.map_or(31, |now| clock::month_length(now.year, now.month));
     let (title, range) = match part {
         Part::Year => ("Year", clock::YEARS),
@@ -3654,6 +5399,7 @@ fn choices(part: Part, now: Option<clock::Local>) -> (&'static str, Vec<Row>, us
         let text = match part {
             Part::Month => MONTHS[value as usize - 1].to_string(),
             Part::Minute => format!("{value:02}"),
+            Part::Hour => hours.hour(value as u32),
             _ => value.to_string(),
         };
         let mut r = plain(&text, Action::SetClock(part, value));
@@ -3702,6 +5448,7 @@ fn device_rows(devices: &[bluetooth::Device], open: bool) -> Vec<Row> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrivals::Found;
     use crate::catalog::demo;
     use crate::player::FakePlayer;
 
@@ -3742,10 +5489,7 @@ mod tests {
                 "Ambient · Drone"
             ]
         );
-        assert_eq!(
-            &titles[4..],
-            ["Artists", "Albums", "Songs", "Search", "Settings"]
-        );
+        assert_eq!(&titles[4..], ["Artists", "Albums", "Songs", "Settings"]);
         assert_eq!(app.context(), Context::List);
     }
 
@@ -3759,7 +5503,7 @@ mod tests {
     #[test]
     fn a_search_shows_its_best_and_then_all_of_it() {
         let mut app = app();
-        assert_eq!(app.activate(row_titled(&app, "Search")), Effect::Pushed);
+        assert_eq!(app.open_search(), Effect::Pushed);
         assert_eq!(app.press_key(Key::Join), Effect::None, "nothing is typed");
         type_in(&mut app, "night f");
         assert_eq!(
@@ -3796,7 +5540,7 @@ mod tests {
         assert!(!app.best_found().is_empty());
         app.back();
         assert!(app.best_found().is_empty(), "it is over");
-        assert_eq!(list(&app).rows[list(&app).focus].title, "Search");
+        assert_eq!(list(&app).title, "Today");
     }
 
     fn tracks_listed_on(page: &ListPage) -> Vec<TrackId> {
@@ -3808,7 +5552,7 @@ mod tests {
         let mut app = app();
         let song = app.catalog().tracks()[40].clone();
         let artist = app.catalog().artist_name(song.artist).to_lowercase();
-        app.activate(row_titled(&app, "Search"));
+        app.open_search();
         type_in(&mut app, &format!("{} {artist}", song.title.to_lowercase()));
         assert_eq!(app.best_found()[0].0, song.title);
         assert_eq!(app.open_found(0), Effect::Pushed);
@@ -3836,7 +5580,7 @@ mod tests {
     fn a_song_that_comes_while_searching_is_found() {
         let (send, news) = std::sync::mpsc::channel();
         let mut app = app().with_arrivals(Box::new(news));
-        app.activate(row_titled(&app, "Search"));
+        app.open_search();
         type_in(&mut app, "brand");
         assert!(app.best_found().is_empty());
         let c = demo();
@@ -3854,7 +5598,7 @@ mod tests {
                 c.mixes().to_vec(),
             ),
             albums: Vec::new(),
-            new_day: false,
+            mixes: Mixes::Same,
         };
         send.send(arrival).unwrap();
         app.tick(16);
@@ -4210,7 +5954,7 @@ mod tests {
 
     #[test]
     fn a_held_key_chooses_a_place_and_letting_go_goes_there() {
-        use crate::input::{Button, Press, map};
+        use crate::input::map;
         let mut app = app();
         app.player
             .play_queue(vec![(1, 100_000)], 0, PlayedFrom::Library);
@@ -4284,6 +6028,21 @@ mod tests {
 
         fn set_volume(&mut self, level: u8) {
             self.0.set_volume(level);
+        }
+        fn limit_volume(&mut self, most: u8) {
+            self.0.limit_volume(most);
+        }
+        fn set_balance(&mut self, balance: Balance) {
+            self.0.set_balance(balance);
+        }
+        fn set_mono(&mut self, on: bool) {
+            self.0.set_mono(on);
+        }
+        fn set_crossfade(&mut self, seconds: u8) {
+            self.0.set_crossfade(seconds);
+        }
+        fn set_equalizer(&mut self, curve: Option<Curve>) {
+            self.0.set_equalizer(curve);
         }
         fn tick(&mut self, elapsed_ms: u32) {
             self.0.tick(elapsed_ms);
@@ -4704,6 +6463,584 @@ mod tests {
     }
 
     #[test]
+    fn how_new_the_mixes_are_is_chosen_in_settings() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app().with_adventurousness(
+            Adventurousness::Balanced,
+            Box::new(move |chosen| told.borrow_mut().push(chosen)),
+        );
+        let marked = |app: &App| -> Vec<String> {
+            let marked = list(app).rows.iter().filter(|r| r.tone == Tone::Action);
+            marked.map(|r| r.title.clone()).collect()
+        };
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Adventurousness");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(marked(&app), ["Balanced"]);
+        app.handle(Command::Select);
+        assert!(kept.borrow().is_empty(), "it is that already");
+        focus_on(&mut app, "Familiar");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(marked(&app), ["Familiar"]);
+        assert_eq!(*kept.borrow(), [Adventurousness::Familiar]);
+        app.back();
+        app.handle(Command::Select);
+        assert_eq!(marked(&app), ["Familiar"], "and when it is opened again");
+    }
+
+    #[test]
+    fn the_dacs_filter_is_chosen_in_settings() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut without = app();
+        focus_on(&mut without, "Settings");
+        without.handle(Command::Select);
+        assert!(list(&without).rows.iter().all(|r| r.title != "Sound"));
+
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app().with_dac_filter(
+            DacFilter::default(),
+            Box::new(move |chosen| told.borrow_mut().push(chosen)),
+        );
+        let marked = |app: &App| -> Vec<String> {
+            let marked = list(app).rows.iter().filter(|r| r.tone == Tone::Action);
+            marked.map(|r| r.title.clone()).collect()
+        };
+        for page in ["Settings", "Sound", "DAC Filter"] {
+            focus_on(&mut app, page);
+            assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        }
+        assert_eq!(marked(&app), ["Fast, Low Latency"]);
+        app.handle(Command::Select);
+        assert!(kept.borrow().is_empty(), "it is that already");
+        focus_on(&mut app, "Slow, Phase Matched");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(marked(&app), ["Slow, Phase Matched"]);
+        assert_eq!(*kept.borrow(), [DacFilter::SlowPhaseCompensated]);
+        app.back();
+        app.handle(Command::Select);
+        assert_eq!(marked(&app), ["Slow, Phase Matched"], "opened again");
+    }
+
+    #[test]
+    fn oversampling_is_turned_off_in_settings() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app()
+            .with_dac_filter(DacFilter::default(), Box::new(|_| ()))
+            .with_nos(false, Box::new(move |on| told.borrow_mut().push(on)));
+        let filters_say = |app: &mut App| {
+            focus_on(app, "DAC Filter");
+            app.handle(Command::Select);
+            let said = list(app).rows[0].title.clone();
+            app.back();
+            said
+        };
+        for page in ["Settings", "Sound"] {
+            focus_on(&mut app, page);
+            app.handle(Command::Select);
+        }
+        assert_eq!(filters_say(&mut app), "For wired headphones");
+        let switch = |app: &App| list(app).rows[row_titled(app, "NOS")].switch;
+        assert_eq!(switch(&app), Some(Switch::Off));
+        focus_on(&mut app, "NOS");
+        assert_eq!(app.handle(Command::Select), Effect::Changed);
+        assert_eq!(switch(&app), Some(Switch::On));
+        assert_eq!(filters_say(&mut app), "Not used while NOS is on");
+        focus_on(&mut app, "NOS");
+        app.handle(Command::Select);
+        assert_eq!(switch(&app), Some(Switch::Off));
+        assert_eq!(*kept.borrow(), [true, false]);
+    }
+
+    #[test]
+    fn the_volume_stops_at_its_limit() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app()
+            .with_volume_limit(100, Box::new(move |most| told.borrow_mut().push(most)))
+            .with_dac_filter(Default::default(), Box::new(|_| ()));
+        for page in ["Settings", "Sound"] {
+            focus_on(&mut app, page);
+            app.handle(Command::Select);
+        }
+        app.set_volume(72);
+        let volume = |app: &App| app.player_state().volume;
+        let choose = |app: &mut App, page: &str, title: &str| {
+            for row in [page, title] {
+                focus_on(app, row);
+                app.handle(Command::Select);
+            }
+            app.back();
+            list(app).rows[row_titled(app, page)].subtitle.clone()
+        };
+        assert_eq!(choose(&mut app, "Volume Limit", "80"), "80");
+        assert_eq!(volume(&app), 72, "it is below");
+        assert_eq!(choose(&mut app, "Volume Limit", "50"), "50");
+        assert_eq!(volume(&app), 50, "down at once");
+        // Neither the keys nor a bar gets past it.
+        app.handle(Command::VolumeUp);
+        app.set_volume(100);
+        assert_eq!((volume(&app), app.loudest()), (50, 50));
+        app.handle(Command::VolumeDown);
+        assert_eq!(volume(&app), 49);
+        // Without it nothing gets louder by itself. The same choice again is
+        // none.
+        choose(&mut app, "Volume Limit", "50");
+        assert_eq!(choose(&mut app, "Volume Limit", "No Limit"), "No Limit");
+        assert_eq!(volume(&app), 49);
+        app.set_volume(100);
+        assert_eq!(volume(&app), 100);
+        assert_eq!(*kept.borrow(), [80, 50, 100]);
+
+        // The page says what was chosen on the others too.
+        let slow = DacFilter::SlowLowLatency.title();
+        assert_eq!(choose(&mut app, "DAC Filter", slow), slow);
+    }
+
+    /// The titles of what is queued.
+    fn queue_titles(app: &App) -> Vec<&str> {
+        let all = (0..app.player_state().queue_len).filter_map(|at| app.player.queued(at));
+        all.map(|t| app.catalog.track(t).unwrap().title.as_str())
+            .collect()
+    }
+
+    /// Two albums by one artist, and one by the next: "a1", "a2", then "b1",
+    /// "b2", and "c1", "c2".
+    fn three_albums(on: bool) -> App {
+        use crate::catalog::{Album, Artist, Track};
+        let artist = |id, name: &str| Artist {
+            id,
+            name: name.to_string(),
+        };
+        let album = |id, artist, title: &str| Album {
+            id,
+            artist,
+            title: title.to_string(),
+            year: 2000,
+            tint: [0; 3],
+        };
+        let track = |album: AlbumId, artist, number: u32| Track {
+            id: album * 10 + number,
+            album,
+            artist,
+            title: format!("{}{number}", ["", "a", "b", "c"][album as usize]),
+            duration_s: 100,
+            number,
+        };
+        let songs = [(1, 1), (2, 1), (3, 2)];
+        let tracks = songs
+            .iter()
+            .flat_map(|&(a, by)| [1, 2].map(|n| track(a, by, n)));
+        let catalog = Catalog::new(
+            vec![artist(1, "One"), artist(2, "Two")],
+            vec![album(1, 1, "A"), album(2, 1, "B"), album(3, 2, "C")],
+            tracks.collect(),
+            Vec::new(),
+        );
+        let mut app =
+            App::new(catalog, Box::new(FakePlayer::new())).with_next_album(on, Box::new(|_| ()));
+        play_album(&mut app, "A", 0);
+        app
+    }
+
+    fn play_album(app: &mut App, title: &str, song: usize) {
+        while app.back() == Effect::Popped {}
+        for row in ["Albums", title] {
+            focus_on(app, row);
+            app.handle(Command::Select);
+        }
+        app.activate(song);
+        app.tick(1_000);
+    }
+
+    #[test]
+    fn the_next_album_follows_one_that_ends() {
+        let mut app = three_albums(true);
+        assert_eq!(queue_titles(&app), ["a1", "a2"], "not before it is wanted");
+        app.tick(100_000);
+        assert_eq!(queue_titles(&app), ["a1", "a2", "b1", "b2"]);
+        assert_eq!(app.player_state().queue_index, 1, "the song plays on");
+        // On by itself, through the next artist's, and to the last of all.
+        app.tick(200_000);
+        app.tick(1);
+        assert_eq!(queue_titles(&app), ["a1", "a2", "b1", "b2", "c1", "c2"]);
+        app.tick(300_000);
+        let state = app.player_state();
+        assert_eq!((state.queue_index, state.queue_len), (5, 6));
+        assert!(!state.playing);
+
+        // Next goes there as well, after what was put in by hand.
+        play_album(&mut app, "B", 1);
+        let own = app.player.queued(0).unwrap();
+        app.put_up_next(&[own], true, String::new());
+        app.tick(1);
+        assert_eq!(queue_titles(&app), ["b1", "b2", "b1", "c1", "c2"]);
+        app.handle(Command::NextTrack);
+        app.handle(Command::NextTrack);
+        assert_eq!(app.player_state().track, Some(31));
+
+        // One put in by hand is the last there is, and of another album: it
+        // goes on from the one that was started.
+        app.next_album.as_mut().unwrap().turn();
+        play_album(&mut app, "A", 1);
+        app.put_up_next(&[31], true, String::new());
+        app.handle(Command::NextTrack);
+        assert_eq!(queue_titles(&app), ["a1", "a2", "c1"]);
+        app.next_album.as_mut().unwrap().turn();
+        app.tick(1);
+        assert_eq!(queue_titles(&app), ["a1", "a2", "c1", "b1", "b2"]);
+
+        // Not after a list that is no album, and not without it.
+        while app.back() == Effect::Popped {}
+        focus_on(&mut app, "Songs");
+        app.handle(Command::Select);
+        app.activate(5);
+        app.tick(1_000);
+        assert_eq!(queue_titles(&app).len(), 6);
+        app.tick(200_000);
+        assert!(!app.player_state().playing);
+        let mut app = three_albums(false);
+        app.tick(300_000);
+        assert!(!app.player_state().playing);
+        assert_eq!(queue_titles(&app), ["a1", "a2"]);
+        // Chosen after the end, it does not take the last song away.
+        app.next_album.as_mut().unwrap().turn();
+        app.tick(1_000);
+        assert_eq!(
+            (queue_titles(&app).len(), app.player_state().track),
+            (2, Some(12))
+        );
+    }
+
+    #[test]
+    fn what_is_looped_or_shuffled_is_one_album() {
+        let mut app = three_albums(true);
+        app.tick(100_000);
+        assert_eq!(queue_titles(&app).len(), 4);
+        app.handle(Command::NextMode);
+        let mut left = queue_titles(&app);
+        left.sort_unstable();
+        assert_eq!(left, ["a1", "a2"]);
+        // Loop, Loop One, and in order again: it is back a moment later.
+        for _ in 0..3 {
+            app.handle(Command::NextMode);
+            app.tick(10);
+            assert_eq!(queue_titles(&app), ["a1", "a2"]);
+        }
+        app.tick(10);
+        assert_eq!(queue_titles(&app).len(), 2);
+        app.tick(1_000);
+        assert_eq!(queue_titles(&app), ["a1", "a2", "b1", "b2"]);
+
+        // In the last album the ones before it go, and what was put in stays.
+        app.handle(Command::NextTrack);
+        app.handle(Command::NextTrack);
+        app.tick(1);
+        assert_eq!(queue_titles(&app).len(), 6);
+        app.put_up_next(&[11], true, String::new());
+        app.handle(Command::NextMode);
+        let on = app.player_state();
+        assert_eq!((on.track, on.up_next), (Some(22), 1));
+        assert_eq!(queue_titles(&app), ["b2", "a1", "b1"]);
+    }
+
+    #[test]
+    fn stop_takes_the_next_album_out_again() {
+        let mut app = three_albums(true);
+        app.tick(100_000);
+        let choose = |app: &mut App, row: &str| {
+            while app.back() == Effect::Popped {}
+            for row in ["Settings", "Sound", "After an Album", row] {
+                focus_on(app, row);
+                app.handle(Command::Select);
+            }
+            app.tick(1_000);
+        };
+        choose(&mut app, "Stop");
+        assert_eq!(queue_titles(&app), ["a1", "a2"]);
+        assert_eq!(app.player_state().track, Some(12));
+        choose(&mut app, "Next Album");
+        assert_eq!(queue_titles(&app), ["a1", "a2", "b1", "b2"]);
+        // It has been reached: it is played to its end.
+        app.handle(Command::NextTrack);
+        choose(&mut app, "Stop");
+        assert_eq!(queue_titles(&app), ["a1", "a2", "b1", "b2"]);
+        app.tick(300_000);
+        assert!(!app.player_state().playing);
+    }
+
+    fn kept_presets() -> (App, std::rc::Rc<std::cell::RefCell<Vec<Equalizer>>>) {
+        let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app().with_equalizer(
+            Equalizer::default(),
+            Box::new(move |now| told.borrow_mut().push(now.clone())),
+        );
+        focus_on(&mut app, "Settings");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Sound");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).rows[0].subtitle, "Off");
+        focus_on(&mut app, "Equalizer");
+        app.handle(Command::Select);
+        (app, kept)
+    }
+
+    fn type_name(app: &mut App, name: &str) -> Effect {
+        for c in name.chars() {
+            app.press_key(Key::Char(c));
+        }
+        app.press_key(Key::Join)
+    }
+
+    #[test]
+    fn a_preset_is_named_changed_and_kept() {
+        let (mut app, kept) = kept_presets();
+        focus_on(&mut app, "Bass Boost");
+        app.handle(Command::Select);
+        assert!(app.is_equalized());
+        assert_eq!(kept.borrow().last().unwrap().name(), "Bass Boost");
+        assert!(
+            matches!(app.page(), Page::List(_)),
+            "a ready one just plays"
+        );
+        assert_eq!(app.set_band(0, 1), Effect::None, "and stays as it is");
+
+        // A name first, then the sliders, which begin where it was.
+        let depth = app.depth();
+        focus_on(&mut app, "New Preset");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert_eq!(type_name(&mut app, "bass boost"), Effect::Changed);
+        let Page::Keyboard(typed) = app.page() else {
+            panic!("it asks for another");
+        };
+        assert_eq!(typed.hint(), "That name is taken");
+        for _ in 0..10 {
+            app.press_key(Key::Delete);
+        }
+        assert_eq!(type_name(&mut app, "Gym"), Effect::Pushed);
+        assert_eq!((list(&app).title.as_str(), app.depth()), ("Gym", depth + 1));
+        assert!(matches!(app.page(), Page::Bands(_)));
+        let levels = |app: &App| app.equalizer().unwrap().curve().unwrap().levels().to_vec();
+        assert_eq!(levels(&app), [5, 2, 0, 0, 0]);
+
+        // Heard as it moves, kept once.
+        let before = kept.borrow().len();
+        app.set_band(4, -1);
+        app.set_band(4, -2);
+        assert_eq!(kept.borrow().len(), before);
+        app.keep_bands();
+        app.keep_bands();
+        assert_eq!(kept.borrow().len(), before + 1);
+        assert_eq!(levels(&app), [5, 2, 0, 0, -2]);
+
+        // Ten bands, another name, and all of it kept.
+        focus_on(&mut app, "Options");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Ten Bands");
+        app.handle(Command::Select);
+        assert_eq!(levels(&app).len(), 10);
+        focus_on(&mut app, "Rename");
+        app.handle(Command::Select);
+        for _ in 0..3 {
+            app.press_key(Key::Delete);
+        }
+        assert_eq!(type_name(&mut app, "Train"), Effect::Popped);
+        app.back();
+        assert_eq!(list(&app).title, "Train");
+        focus_on(&mut app, "Reset");
+        app.handle(Command::Select);
+        assert_eq!(levels(&app), [0; 10]);
+        assert_eq!(kept.borrow().last(), app.equalizer());
+
+        // Its row opens it again; gone, nothing is on.
+        app.back();
+        assert_eq!(app.depth(), depth);
+        focus_on(&mut app, "Off");
+        app.handle(Command::Select);
+        assert!(!app.is_equalized());
+        focus_on(&mut app, "Train");
+        assert_eq!(app.handle(Command::Select), Effect::Pushed);
+        assert!(app.is_equalized());
+        focus_on(&mut app, "Options");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Delete Preset");
+        assert_eq!(app.handle(Command::Select), Effect::Popped);
+        assert_eq!(
+            (list(&app).title.as_str(), app.depth()),
+            ("Equalizer", depth)
+        );
+        assert!(list(&app).rows.iter().all(|r| r.title != "Train"));
+        assert!(!app.is_equalized());
+        app.back();
+        assert_eq!(list(&app).rows[0].subtitle, "Off");
+    }
+
+    #[test]
+    fn the_balance_is_heard_at_once_and_kept_when_it_is_let_go() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app().with_balance(
+            Balance::new(2),
+            Box::new(move |b| told.borrow_mut().push(b.at())),
+        );
+        for page in ["Settings", "Sound"] {
+            focus_on(&mut app, page);
+            app.handle(Command::Select);
+        }
+        assert_eq!(list(&app).rows[0].subtitle, "Left side 2 dB quieter");
+        focus_on(&mut app, "Balance");
+        app.handle(Command::Select);
+        assert_eq!(list(&app).rows[0].slider, Some(Balance::new(2)));
+        for at in [1, 0, -1, -2, -2] {
+            app.set_balance(Balance::new(at));
+        }
+        assert_eq!(list(&app).rows[1].title, "Right side 2 dB quieter");
+        assert!(kept.borrow().is_empty(), "the finger is still on it");
+        app.keep_balance();
+        app.keep_balance();
+        assert_eq!(*kept.borrow(), [-2]);
+        // Back to the middle, which is then nothing to choose any more.
+        focus_on(&mut app, "Center");
+        app.handle(Command::Select);
+        focus_on(&mut app, "Center");
+        app.handle(Command::Select);
+        assert_eq!(*kept.borrow(), [-2, 0]);
+        assert_eq!(list(&app).rows[0].slider, Some(Balance::default()));
+        app.back();
+        assert_eq!(list(&app).rows[0].subtitle, "Both sides the same");
+        // Without one there is none.
+        let mut without = App::new(demo(), Box::new(FakePlayer::new()));
+        assert_eq!(without.set_balance(Balance::new(3)), Effect::None);
+        assert_eq!(without.balance(), Balance::default());
+    }
+
+    #[test]
+    fn the_starting_volume_is_chosen_and_changes_nothing_now() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let kept = Rc::new(RefCell::new(Vec::new()));
+        let told = kept.clone();
+        let mut app = app().with_start_volume(None, Box::new(move |at| told.borrow_mut().push(at)));
+        for page in ["Settings", "Sound"] {
+            focus_on(&mut app, page);
+            app.handle(Command::Select);
+        }
+        let volume = app.player_state().volume;
+        for (title, says) in [("20", "20"), ("20", "20"), ("Last Volume", "Last Volume")] {
+            for row in ["Starting Volume", title] {
+                focus_on(&mut app, row);
+                app.handle(Command::Select);
+            }
+            app.back();
+            assert_eq!(list(&app).rows[0].subtitle, says);
+        }
+        assert_eq!(*kept.borrow(), [Some(20), None], "the same again is none");
+        assert_eq!(app.player_state().volume, volume);
+    }
+
+    #[test]
+    fn a_setting_is_explained_over_its_page() {
+        let mut app = app()
+            .with_dac_filter(Default::default(), Box::new(|_| ()))
+            .with_nos(false, Box::new(|_| ()));
+        for page in ["Settings", "Sound"] {
+            focus_on(&mut app, page);
+            app.handle(Command::Select);
+        }
+        let (depth, nos) = (app.depth(), row_titled(&app, "NOS"));
+        assert_eq!(app.hold(nos), Effect::Changed);
+        assert_eq!(app.explained(), Some(Explained::Nos));
+        assert_eq!(app.depth(), depth, "it is no page");
+        assert!(!app.may_pull());
+        // The music's keys are the music's, and nothing is chosen under it.
+        app.handle(Command::VolumeUp);
+        assert_eq!(app.handle(Command::Down), Effect::None);
+        assert_eq!(app.explained(), Some(Explained::Nos));
+
+        // The power menu comes over it, and leaves it there.
+        app.handle(Command::PowerMenu);
+        assert_eq!(app.explained(), None);
+        assert_eq!(app.back(), Effect::Popped);
+        assert_eq!(app.explained(), Some(Explained::Nos));
+
+        // The way back leaves the panel first, then the page.
+        assert_eq!(app.handle(Command::Back), Effect::Changed);
+        assert_eq!((app.explained(), app.depth()), (None, depth));
+        assert_eq!(list(&app).rows[nos].switch, Some(Switch::Off));
+        assert_eq!(app.handle(Command::Back), Effect::Popped);
+
+        // A setting whose name says it all has nothing more to say.
+        let display = row_titled(&app, "Display");
+        assert_eq!(app.hold(display), Effect::None);
+        assert_eq!(app.explained(), None);
+    }
+
+    #[test]
+    fn mixes_made_again_the_same_day_keep_what_was_said_of_them() {
+        let (send, news) = std::sync::mpsc::channel();
+        let mut app = app().with_arrivals(Box::new(news));
+        app.activate(0);
+        let songs = tracks_listed(&app);
+        app.hold(1);
+        app.activate(row_titled(&app, "Not for This Mix"));
+        app.back();
+        let arrival = Arrival {
+            catalog: tomorrow(),
+            albums: Vec::new(),
+            mixes: Mixes::Remade,
+        };
+        send.send(arrival).unwrap();
+        app.tick(16);
+        app.take_in(&mut [0]).unwrap();
+        assert_eq!(titles(&app)[0], "Tomorrow", "Home has the new ones");
+        assert!(app.taste().keeps_out(0, songs[1]), "it is still today");
+    }
+
+    #[test]
+    fn a_card_that_cannot_be_written_is_said_once() {
+        let stuck = std::rc::Rc::new(std::cell::Cell::new(false));
+        let asks = stuck.clone();
+        let mut app = app().with_card(Box::new(move || asks.get()));
+        app.tick(33);
+        assert_eq!(app.message(), None);
+        stuck.set(true);
+        app.handle(Command::ToggleScreen);
+        app.tick(33);
+        assert_eq!(app.message(), None, "nobody is looking");
+        app.handle(Command::ToggleScreen);
+        app.tick(33);
+        assert_eq!(app.message().unwrap().title, "Can't Save to Card");
+        app.message_shown();
+        assert_eq!(app.open_message(), Effect::None);
+        app.tick(33);
+        assert_eq!(app.message(), None, "it was said");
+        // It got well, and went again.
+        stuck.set(false);
+        app.tick(33);
+        assert_eq!(app.message(), None);
+        stuck.set(true);
+        app.tick(33);
+        assert!(app.message().is_some());
+        // Over before it was said, it is not said.
+        stuck.set(false);
+        app.tick(33);
+        assert_eq!(app.message(), None);
+    }
+
+    #[test]
     fn a_new_start_waits_until_nobody_would_notice() {
         let worn = std::rc::Rc::new(std::cell::Cell::new(false));
         let asks = worn.clone();
@@ -4898,6 +7235,51 @@ mod tests {
     }
 
     #[test]
+    fn how_long_the_player_stays_on_alone_can_be_chosen() {
+        struct Full(u8);
+        impl Gauge for Full {
+            fn read(&mut self) -> Option<Charge> {
+                Some(Charge {
+                    percent: self.0,
+                    plugged: false,
+                })
+            }
+        }
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let kept = Rc::new(Cell::new(Some(REST_S)));
+        let says = |row: usize, percent: u8| {
+            // What is on already is not kept again.
+            kept.set(Some(REST_S));
+            let keep = kept.clone();
+            let mut app = app()
+                .with_battery(Box::new(Full(percent)))
+                .with_power_off_after(Some(REST_S), Box::new(move |after_s| keep.set(after_s)));
+            app.open_live(Live::AutoPowerOff);
+            app.activate(row);
+            assert_eq!(app.page().list().unwrap().rows[row].tone, Tone::Action);
+            app
+        };
+        for (row, (after_s, _)) in POWER_OFF_AFTER.into_iter().enumerate() {
+            let mut app = says(row, 80);
+            assert_eq!(kept.get(), after_s);
+            // Ten hours at the most.
+            let mut on_s = 0;
+            while app.ending().is_none() && on_s < 36_000 {
+                app.tick(20_000);
+                on_s += 20;
+            }
+            assert_eq!(on_s, after_s.unwrap_or(36_000));
+        }
+        // An empty battery ends it all the same.
+        let mut never = says(POWER_OFF_AFTER.len() - 1, 0);
+        for _ in 0..30 {
+            never.tick(20_000);
+        }
+        assert_eq!(never.ending(), Some(Ending::PowerOff));
+    }
+
+    #[test]
     fn the_players_own_system_is_offered_where_there_is_one() {
         let mut app = app().with_stock();
         app.handle(Command::PowerMenu);
@@ -4911,7 +7293,7 @@ mod tests {
 
     #[test]
     fn holding_power_asks_whether_to_power_off_or_restart() {
-        use crate::input::{Button, Press, map};
+        use crate::input::map;
         for context in [Context::List, Context::NowPlaying, Context::ScreenOff] {
             let held = map(Button::Power, Press::Long, context);
             assert_eq!(held, Some(Command::PowerMenu));
@@ -5467,7 +7849,7 @@ mod tests {
             let arrival = Arrival {
                 catalog,
                 albums: Vec::new(),
-                new_day: false,
+                mixes: Mixes::Same,
             };
             send.send(arrival).unwrap();
             app.tick(16);
@@ -5521,12 +7903,222 @@ mod tests {
         let arrival = Arrival {
             catalog: tomorrow(),
             albums: Vec::new(),
-            new_day: true,
+            mixes: Mixes::NewDay,
         };
         send.send(arrival).unwrap();
         app.tick(16);
         let mut tops = vec![0; app.depth()];
         app.take_in(&mut tops).unwrap();
+    }
+
+    /// How often it was asked, and what it answers.
+    type Asked = (usize, Option<Looked>, Option<Arrival>);
+
+    /// A card that is looked through when the test says so.
+    #[derive(Clone, Default)]
+    struct FakeCard(std::rc::Rc<std::cell::RefCell<Asked>>);
+
+    impl Arrivals for FakeCard {
+        fn take(&mut self) -> Option<Arrival> {
+            self.0.borrow_mut().2.take()
+        }
+        fn can_look(&self) -> bool {
+            true
+        }
+        fn look(&mut self) {
+            self.0.borrow_mut().0 += 1;
+        }
+        fn looked(&mut self) -> Option<Looked> {
+            self.0.borrow_mut().1.take()
+        }
+    }
+
+    #[test]
+    fn the_card_is_looked_through_once_at_a_time_and_it_is_said() {
+        let card = FakeCard::default();
+        let mut app = app().with_arrivals(Box::new(card.clone()));
+        app.open_live(Live::Settings);
+        let row = row_titled(&app, "Scan for Songs");
+        app.activate(row);
+        assert_eq!(titles(&app)[row], "Scanning…");
+        app.activate(row);
+        assert_eq!(card.0.borrow().0, 1, "it is going on already");
+        assert_eq!(app.message(), None);
+
+        let known = Catalog::new(
+            demo().artists().to_vec(),
+            demo().albums().to_vec(),
+            demo().tracks()[1..].to_vec(),
+            Vec::new(),
+        );
+        let left = known.tracks().len();
+        card.0.borrow_mut().2 = Some(Arrival {
+            catalog: known,
+            albums: Vec::new(),
+            mixes: Mixes::Same,
+        });
+        card.0.borrow_mut().1 = Some(Looked::Found(Found {
+            gone: 1,
+            ..Found::default()
+        }));
+        app.tick(16);
+        assert!(app.has_arrivals(), "what it says can be seen");
+        app.take_in(&mut vec![0; app.depth()]).unwrap();
+        assert_eq!(app.catalog().tracks().len(), left);
+        assert_eq!(titles(&app)[row], "Scan for Songs");
+        assert_eq!(app.message().unwrap().title, "1 Song Gone");
+        assert_eq!(app.message_mark(), Mark::Done);
+        app.message_shown();
+        assert_eq!(app.open_message(), Effect::None);
+
+        app.activate(row);
+        assert_eq!(card.0.borrow().0, 2, "it can be asked for again");
+        card.0.borrow_mut().1 = Some(Looked::Unreadable);
+        app.tick(16);
+        assert_eq!(app.message().unwrap().title, "Scan Failed");
+        assert_eq!(app.message_mark(), Mark::Failed);
+    }
+
+    #[test]
+    fn an_album_whose_songs_have_gone_keeps_its_name() {
+        let (send, news) = std::sync::mpsc::channel();
+        let mut app = app().with_arrivals(Box::new(news));
+        open_album(&mut app, 0);
+        let title = list(&app).title.clone();
+        let nothing = Catalog::new(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        send.send(Arrival {
+            catalog: nothing,
+            albums: Vec::new(),
+            mixes: Mixes::Same,
+        })
+        .unwrap();
+        app.tick(16);
+        app.take_in(&mut vec![0; app.depth()]).unwrap();
+        assert_eq!(
+            (list(&app).title.clone(), list(&app).rows.len()),
+            (title, 0)
+        );
+        // Nothing is there to be chosen, and nothing breaks.
+        app.handle(Command::Down);
+        app.handle(Command::Select);
+        app.back();
+    }
+
+    #[test]
+    fn what_was_found_is_said_in_few_words() {
+        let says = |new, gone, changed, broken| {
+            let (title, text) = Found {
+                new,
+                gone,
+                changed,
+                broken,
+            }
+            .says();
+            format!("{title}: {text}")
+        };
+        assert_eq!(says(0, 0, 0, 0), "No New Songs: Nothing has changed");
+        assert_eq!(says(0, 0, 0, 2), "No New Songs: 2 could not be read");
+        assert_eq!(says(1, 0, 0, 0), "1 New Song: Added to your library");
+        assert_eq!(says(12, 0, 3, 0), "12 New Songs: Added to your library");
+        assert_eq!(says(12, 4, 0, 0), "12 New Songs: 4 no longer there");
+        assert_eq!(says(0, 4, 0, 0), "4 Songs Gone: No longer on the card");
+        assert_eq!(says(0, 0, 3, 0), "Songs Updated: No new ones were found");
+    }
+
+    /// Presses Play as a key does, and does what comes of it.
+    fn play_key(app: &mut App) {
+        for command in app.key(Button::Play, Press::Short).into_iter().flatten() {
+            app.handle(command);
+        }
+    }
+
+    fn time_goes(app: &mut App, ms: u32) {
+        app.tick(ms);
+        if app.play_is_due() {
+            app.handle(Command::PlayPause);
+        }
+    }
+
+    #[test]
+    fn play_pressed_twice_likes_the_song_and_does_not_pause_it() {
+        let mut app = app().with_double_press(DoublePress::Like, Box::new(|_| ()));
+        open_album(&mut app, 0);
+        app.activate(0);
+        app.handle(Command::ToggleScreen);
+        let track = app.player_state().track.unwrap();
+        play_key(&mut app);
+        time_goes(&mut app, DOUBLE_PRESS_MS - 50);
+        assert!(app.player_state().playing, "it waits for a second one");
+        play_key(&mut app);
+        time_goes(&mut app, 5_000);
+        assert!(app.player_state().playing);
+        assert_eq!(app.taste.liked(), &[track]);
+        // In the dark there is no telling whether it was liked already, so
+        // it never takes the like back.
+        play_key(&mut app);
+        play_key(&mut app);
+        assert_eq!(app.taste.liked(), &[track]);
+        app.handle(Command::ToggleScreen);
+        while app.depth() > 1 {
+            app.back();
+        }
+        assert_eq!(app.message(), None, "nothing is said long after");
+        play_key(&mut app);
+        play_key(&mut app);
+        assert_eq!(app.message().unwrap().title, "Already Liked");
+        assert_eq!(app.message_mark(), Mark::Done);
+    }
+
+    #[test]
+    fn play_pressed_once_pauses_a_moment_later_or_before_another_key() {
+        let mut app = app().with_double_press(DoublePress::Like, Box::new(|_| ()));
+        open_album(&mut app, 0);
+        app.activate(0);
+        play_key(&mut app);
+        time_goes(&mut app, DOUBLE_PRESS_MS);
+        assert!(!app.player_state().playing);
+        time_goes(&mut app, 5_000);
+        assert!(!app.player_state().playing, "once");
+        assert_eq!(
+            app.key(Button::Next, Press::Short),
+            [None, Some(Command::NextTrack)]
+        );
+        play_key(&mut app);
+        assert_eq!(
+            app.key(Button::Next, Press::Short),
+            [Some(Command::PlayPause), Some(Command::NextTrack)]
+        );
+        assert!(app.taste.liked().is_empty());
+
+        // Off, there is nothing to wait for.
+        let mut app = self::app().with_double_press(DoublePress::Off, Box::new(|_| ()));
+        let at_once = [None, Some(Command::PlayPause)];
+        assert_eq!(app.key(Button::Play, Press::Short), at_once);
+        assert_eq!(app.key(Button::Play, Press::Short), at_once);
+    }
+
+    #[test]
+    fn play_pressed_twice_shuffles_and_puts_in_order_again() {
+        let mut app = app().with_double_press(DoublePress::Shuffle, Box::new(|_| ()));
+        open_album(&mut app, 0);
+        app.activate(0);
+        app.back();
+        for (mode, said) in [
+            (PlayMode::Shuffle, "Shuffle On"),
+            (PlayMode::InOrder, "Shuffle Off"),
+        ] {
+            play_key(&mut app);
+            play_key(&mut app);
+            assert_eq!(app.player_state().mode, mode);
+            assert_eq!(app.message().unwrap().title, said);
+            app.message_shown();
+        }
+        assert!(app.player_state().playing);
+        // With nothing on there is nothing to like, and nothing breaks.
+        let mut app = self::app().with_double_press(DoublePress::Like, Box::new(|_| ()));
+        play_key(&mut app);
+        play_key(&mut app);
+        assert_eq!(app.message(), None);
     }
 
     #[test]
@@ -6125,5 +8717,273 @@ mod tests {
         app.back();
         app.hold(4);
         assert!(titles(&app).contains(&"Not for This Mix".to_string()));
+    }
+
+    /// Opens the timer from Settings and chooses.
+    fn sleep(app: &mut App, row: usize) {
+        app.open_live(Live::SleepTimer);
+        app.activate(row + 1);
+        app.back();
+    }
+
+    #[test]
+    fn the_music_fades_and_pauses_when_the_time_is_over() {
+        let mut app = app().with_sleep_timer();
+        let songs: Vec<_> = (1..=40).map(|song| (song, 180_000)).collect();
+        app.player.play_queue(songs, 0, PlayedFrom::Library);
+        assert_eq!(app.sleep_says(), "Off");
+        sleep(&mut app, 2);
+        assert_eq!(app.sleep_says(), "10 min");
+        for _ in 0..61 {
+            app.tick(1_000);
+        }
+        assert_eq!(app.sleep_says(), "9 min");
+        // It goes on through a pause.
+        app.handle(Command::PlayPause);
+        app.tick(60_000);
+        app.handle(Command::PlayPause);
+        assert_eq!(app.sleep_says(), "8 min");
+        for _ in 0..478 {
+            app.tick(1_000);
+        }
+        assert_eq!(app.sleep_says(), "1 min");
+        assert!(app.player_state().playing);
+        app.tick(1_100);
+        assert_eq!(app.sleeps_after(), SleepAfter::Never);
+        assert!(!app.player_state().playing);
+        // It was for once.
+        app.handle(Command::PlayPause);
+        for _ in 0..700 {
+            app.tick(1_000);
+        }
+        assert!(app.player_state().playing);
+    }
+
+    #[test]
+    fn a_fade_can_be_taken_back_and_a_pause_ends_it() {
+        let mut app = app().with_sleep_timer();
+        app.player
+            .play_queue(vec![(1, 9_000_000)], 0, PlayedFrom::Library);
+        let nearly = |app: &mut App| {
+            sleep(app, 2);
+            for _ in 0..585 {
+                app.tick(1_000);
+            }
+            assert!(app.sleep.unwrap().fades);
+        };
+        nearly(&mut app);
+        // Ten minutes more.
+        sleep(&mut app, 2);
+        app.tick(60_000);
+        assert!(app.player_state().playing);
+        assert_eq!(app.sleep_says(), "9 min");
+        nearly(&mut app);
+        sleep(&mut app, 0);
+        app.tick(60_000);
+        assert!(app.player_state().playing);
+        nearly(&mut app);
+        app.handle(Command::PlayPause);
+        app.tick(100);
+        assert_eq!(app.sleeps_after(), SleepAfter::Never);
+        // Paused when its time comes, there is nothing to stop.
+        app.handle(Command::PlayPause);
+        sleep(&mut app, 2);
+        app.handle(Command::PlayPause);
+        app.tick(600_000);
+        assert_eq!(app.sleeps_after(), SleepAfter::Never);
+    }
+
+    #[test]
+    fn it_stops_at_the_end_of_the_song_that_is_on() {
+        let mut app = app().with_sleep_timer();
+        app.open_live(Live::SleepTimer);
+        let song = |app: &App| app.page().list().unwrap().rows[2].clone();
+        assert_eq!(song(&app).tone, Tone::Muted, "there is none");
+        app.back();
+        let songs = vec![(1, 100_000), (2, 100_000), (3, 100_000)];
+        app.player.play_queue(songs, 0, PlayedFrom::Library);
+        sleep(&mut app, 1);
+        assert_eq!(app.sleep_says(), "End of Song");
+        // Another song is on by then: the end of that one.
+        app.handle(Command::NextTrack);
+        app.tick(99_000);
+        assert_eq!(app.sleeps_after(), SleepAfter::Song);
+        app.tick(2_000);
+        let state = app.player_state();
+        assert_eq!((state.track, state.playing), (Some(3), false));
+        assert_eq!(state.position_ms, 0);
+        assert_eq!(app.sleeps_after(), SleepAfter::Never);
+
+        // A time instead of the song's end, and not both.
+        app.handle(Command::PlayPause);
+        sleep(&mut app, 1);
+        sleep(&mut app, 4);
+        assert!(!app.player_state().stops_after_song);
+        // Forgotten during a night's pause.
+        sleep(&mut app, 1);
+        app.handle(Command::PlayPause);
+        app.tick(REST_S * 1000);
+        app.tick(1_000);
+        assert_eq!(app.sleeps_after(), SleepAfter::Never);
+    }
+
+    /// Has every setting there is. `other`: each is another than at first.
+    fn with_all(other: bool, kept: &std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>) -> App {
+        struct Plug;
+        impl Charger for Plug {
+            fn allow(&mut self, _: bool) {}
+        }
+        fn note<T: 'static>(
+            kept: &std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+            what: &'static str,
+        ) -> Box<dyn Fn(T)> {
+            let kept = kept.clone();
+            Box::new(move |_| kept.borrow_mut().push(what))
+        }
+        let mut presets = Equalizer::default();
+        presets.add("Mine");
+        presets.choose(if other { Some(1) } else { None });
+        let equalized = kept.clone();
+        let (limit, crossed) = if other { (60, 6) } else { (100, 0) };
+        let mut app = app()
+            .with_clock(Box::new(crate::FakeClock::new(1_800_000_420, 0)))
+            .with_volume_limit(limit, note(kept, "limit"))
+            .with_start_volume(other.then_some(20), note(kept, "start"))
+            .with_balance(
+                if other {
+                    Balance::new(-4)
+                } else {
+                    Balance::default()
+                },
+                note(kept, "balance"),
+            )
+            .with_mono(other, note(kept, "mono"))
+            .with_crossfade(crossed, note(kept, "crossfade"))
+            .with_next_album(other, note(kept, "next album"))
+            .with_nos(other, note(kept, "nos"))
+            .with_equalizer(
+                presets,
+                Box::new(move |_| equalized.borrow_mut().push("equalizer")),
+            )
+            .with_screen_off_after(
+                if other { None } else { Some(DARK_S) },
+                note(kept, "screen off"),
+            )
+            .with_song_staying(other, note(kept, "song stays"))
+            .with_battery_percentage(!other, note(kept, "percent"))
+            .with_power_off_after(
+                if other { None } else { Some(REST_S) },
+                note(kept, "power off"),
+            )
+            .with_sleep_timer()
+            .with_reset();
+        let (last, twelve) = if other {
+            (1, Hours::Twelve)
+        } else {
+            (0, Hours::TwentyFour)
+        };
+        let how_new = Adventurousness::ALL;
+        let how_new = how_new
+            .into_iter()
+            .find(|h| (*h != Default::default()) == other);
+        let filter = DacFilter::ALL
+            .into_iter()
+            .find(|f| (*f != Default::default()) == other);
+        let size = TextSize::ALL
+            .into_iter()
+            .find(|t| (*t != Default::default()) == other);
+        let accent = Accent::ALL
+            .into_iter()
+            .find(|a| (*a != Default::default()) == other);
+        app = app
+            .with_adventurousness(how_new.unwrap(), note(kept, "how new"))
+            .with_dac_filter(filter.unwrap(), note(kept, "filter"))
+            .with_text_size(size.unwrap(), note(kept, "text size"))
+            .with_accent(accent.unwrap(), note(kept, "accent"))
+            .with_hours(twelve, note(kept, "hours"))
+            .with_dark_buttons(DarkButtons::ALL[last], note(kept, "buttons"))
+            .with_double_press(DoublePress::ALL[last], note(kept, "double press"))
+            .with_charge_limit(
+                ChargeLimit::ALL[last],
+                Habit::default(),
+                Box::new(Plug),
+                note(kept, "charge limit"),
+            );
+        if other {
+            app.sleep_after(SleepAfter::Minutes(30));
+        }
+        app
+    }
+
+    #[test]
+    fn a_reset_puts_every_setting_back_and_keeps_that() {
+        let kept = std::rc::Rc::default();
+        let (first, mut app) = (with_all(false, &kept), with_all(true, &kept));
+        // All the pages that say what was chosen.
+        let pages = [
+            Live::Settings,
+            Live::Sound,
+            Live::Display,
+            Live::Clock,
+            Live::Adventurousness,
+            Live::Filter,
+            Live::DarkButtons,
+            Live::Equalizer,
+        ];
+        let say = |app: &App| pages.clone().map(|page| app.live_page(page).rows);
+        for (page, (a, b)) in pages.iter().zip(say(&first).iter().zip(&say(&app))) {
+            assert_ne!(a, b, "{page:?} says that something is another");
+        }
+
+        app.open_live(Live::Settings);
+        app.open_live(Live::Reset);
+        // Nothing yet, and nothing by Cancel.
+        assert_eq!(app.activate(1), Effect::Popped);
+        assert!(kept.borrow().is_empty());
+        app.open_live(Live::Reset);
+        assert_eq!(app.activate(0), Effect::Popped);
+        assert_eq!(app.page().list().unwrap().title, "Settings");
+        for (a, b) in say(&first).iter().zip(&say(&app)) {
+            assert_eq!(a, b);
+        }
+        assert_eq!(app.message().unwrap().title, "Settings Reset");
+        app.message_shown();
+        assert_eq!(app.open_message(), Effect::None, "there is nowhere to go");
+        // One's own preset is still there.
+        assert!(app.equalizer().unwrap().names().any(|name| name == "Mine"));
+        let mut told = kept.borrow().clone();
+        told.sort_unstable();
+        assert_eq!(
+            told,
+            [
+                "accent",
+                "balance",
+                "buttons",
+                "charge limit",
+                "crossfade",
+                "double press",
+                "equalizer",
+                "filter",
+                "hours",
+                "how new",
+                "limit",
+                "mono",
+                "next album",
+                "nos",
+                "percent",
+                "power off",
+                "screen off",
+                "song stays",
+                "start",
+                "text size",
+            ],
+            "each is kept, once"
+        );
+
+        // Again there is nothing to change.
+        kept.borrow_mut().clear();
+        app.open_live(Live::Reset);
+        app.activate(0);
+        assert!(kept.borrow().is_empty());
     }
 }

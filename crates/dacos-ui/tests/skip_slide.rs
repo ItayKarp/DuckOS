@@ -68,6 +68,22 @@ impl Player for Late {
     fn set_volume(&mut self, level: u8) {
         self.player.set_volume(level);
     }
+
+    fn limit_volume(&mut self, most: u8) {
+        self.player.limit_volume(most);
+    }
+    fn set_balance(&mut self, balance: dacos_ui_model::Balance) {
+        self.player.set_balance(balance);
+    }
+    fn set_equalizer(&mut self, curve: Option<dacos_ui_model::Curve>) {
+        self.player.set_equalizer(curve);
+    }
+    fn set_mono(&mut self, on: bool) {
+        self.player.set_mono(on);
+    }
+    fn set_crossfade(&mut self, seconds: u8) {
+        self.player.set_crossfade(seconds);
+    }
     fn tick(&mut self, elapsed_ms: u32) {
         self.player.tick(elapsed_ms);
         for (left, _) in &mut self.waiting {
@@ -154,16 +170,16 @@ fn the_slide_waits_for_a_player_that_answers_late() {
         .position(|row| row.title == "Songs")
         .unwrap();
     for _ in 0..songs {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     for _ in 0..2 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(*ui.app().page(), Page::NowPlaying);
     let third = ui.app().player_state();
@@ -223,7 +239,7 @@ fn the_slide_waits_for_a_player_that_answers_late() {
     lift(&mut ui);
     ui.advance(96);
     assert_eq!(ui.app().player_state().queue_index, 2);
-    ui.button(Button::Next, Press::Short);
+    ui.walk(Button::Next, Press::Short);
     let old = ui.frame().to_vec();
     ui.advance(96);
     assert_eq!(ui.app().player_state().queue_index, 3, "the key's track");
@@ -263,7 +279,7 @@ fn the_slide_waits_for_a_player_that_answers_late() {
 
     // From a list, by the mini player: it waits for the player as well, and
     // then it alone slides.
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert!(matches!(ui.app().page(), Page::List(_)));
     swipe_and_hold(&mut ui, (200.0, 291.0), (150.0, 291.0));

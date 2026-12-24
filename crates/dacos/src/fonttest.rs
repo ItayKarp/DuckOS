@@ -70,12 +70,12 @@ pub fn draw() -> Result<Drawn, String> {
     ui.advance(16);
     // Home is Artists, Albums, Songs, Settings: open Songs.
     for _ in 0..2 {
-        ui.button(Button::Next, Press::Short);
+        ui.walk(Button::Next, Press::Short);
         ui.advance(16);
     }
     let before = ui.text_measurements();
     let start = std::time::Instant::now();
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     let open_ms = start.elapsed().as_secs_f64() * 1000.0;
     let measurements = ui.text_measurements() - before;
     ui.advance(TRANSITION_MS as u32 + 50);

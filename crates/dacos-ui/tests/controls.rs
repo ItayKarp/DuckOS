@@ -25,7 +25,7 @@ fn settle(ui: &mut Ui) {
 }
 
 fn press(ui: &mut Ui, button: Button) {
-    ui.button(button, Press::Short);
+    ui.walk(button, Press::Short);
     ui.advance(16);
 }
 
@@ -209,7 +209,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     hold(&mut ui, WIFI);
     assert_eq!(title(&ui), "Wi-Fi");
     assert_eq!(wifi(&ui), Power::On);
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert!(panel_down(&ui));
     tap(&mut ui, WIFI.0, WIFI.1);
@@ -217,12 +217,12 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     hold(&mut ui, WIFI);
     assert_eq!(title(&ui), "Wi-Fi");
     assert_eq!(wifi(&ui), Power::Off);
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     // Play and Settings have nothing to hold them for: that is a tap.
     hold(&mut ui, (98.0, 120.0));
     assert_eq!(title(&ui), "Settings");
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
 
     // Bluetooth held: its page comes, sideways over the panel, while the
@@ -269,9 +269,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     hold(&mut ui, SWITCH);
     assert_eq!(title(&ui), "Bluetooth");
 
-    // The buttons. The first press after a touch only shows the focus;
-    // Play chooses the row it is on.
-    press(&mut ui, Button::Next);
+    // Row by row, without a finger.
     press(&mut ui, Button::Next);
     press(&mut ui, Button::Play);
     assert_eq!(ui.app().bluetooth().devices[0].link, Link::Connecting);
@@ -328,7 +326,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert_eq!(ui.app().depth(), 4);
 
     // Back, back, and the panel is as it was left; its handle puts it away.
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert_eq!(title(&ui), "Bluetooth");
     swipe(&mut ui, (30.0, 200.0), (170.0, 203.0));
@@ -363,7 +361,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     ui.touch(Touch::Move, 120.0, 140.0);
     ui.advance(16);
     assert!(panel_down(&ui));
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     assert!(!panel_down(&ui));
     ui.advance(32);
     ui.touch(Touch::Move, 120.0, 200.0);
@@ -383,9 +381,8 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     tap(&mut ui, HANDLE.0, HANDLE.1);
     assert!(!panel_down(&ui));
 
-    // With the buttons on the panel: the two switches, and on to Settings.
+    // Through the panel without a finger: the two switches, and on to Settings.
     swipe(&mut ui, (120.0, 4.0), (120.0, 90.0));
-    press(&mut ui, Button::Next);
     assert_eq!(focus(&ui), 0);
     press(&mut ui, Button::Play);
     assert_ne!(ui.app().bluetooth().power, Power::Off);
@@ -394,10 +391,10 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     press(&mut ui, Button::Play);
     assert_ne!(wifi(&ui), Power::Off);
     press(&mut ui, Button::Next);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(title(&ui), "Settings");
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert!(panel_down(&ui));
     // The switch turns it off again.
@@ -405,7 +402,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert_eq!(ui.app().bluetooth().power, Power::Off);
     assert!(ui.app().bluetooth().devices.is_empty());
     // A long press of Play is Back: it puts the panel away.
-    ui.button(Button::Play, Press::Long);
+    ui.walk(Button::Play, Press::Long);
     settle(&mut ui);
     assert!(!panel_down(&ui));
 
@@ -414,7 +411,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     for _ in 0..8 {
         press(&mut ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(title(&ui), "Settings");
     let second = row(1, ROW);
@@ -427,7 +424,7 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     assert_eq!(title(&ui), "Bluetooth");
     assert_eq!(ui.app().depth(), depth);
     for _ in 0..2 {
-        ui.button(Button::Play, Press::Long);
+        ui.walk(Button::Play, Press::Long);
         settle(&mut ui);
     }
     assert_eq!(ui.app().depth(), 1);
@@ -442,9 +439,9 @@ fn the_panel_is_pulled_down_and_bluetooth_is_used() {
     for _ in 0..6 {
         press(&mut ui, Button::Next);
     }
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
-    ui.button(Button::Play, Press::Short);
+    ui.walk(Button::Play, Press::Short);
     settle(&mut ui);
     assert_eq!(*ui.app().page(), Page::NowPlaying, "a song from Songs");
     let depth = ui.app().depth();

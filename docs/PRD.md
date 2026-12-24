@@ -17,7 +17,7 @@
 
 ## 1. Summary
 
-DACOS turns an $89 pocket player into a calm, single-purpose music device. It plays local FLAC bit-perfect through the V1's two CS43131 DACs. Its interface feels like an iPod crossed with Apple Music: drill-down lists you can drive entirely from six buttons, with smooth iOS-style motion when you touch. Each morning it builds **Daily Mixes** on the device from the music you already own, and each week it suggests about 30 albums you **don't** own.
+DACOS turns an $89 pocket player into a calm, single-purpose music device. It plays local FLAC bit-perfect through the V1's two CS43131 DACs. Its interface feels like an iPod crossed with Apple Music: drill-down lists you move through by touch, with smooth iOS-style motion, and buttons that are always about the music. Each morning it builds **Daily Mixes** on the device from the music you already own, and each week it suggests about 30 albums you **don't** own.
 
 The stock vendor Linux kernel and its drivers stay. Everything above them is Rust: one binary running as an audio process and a UI process, plus a companion tool on the Mac that analyses the music and fetches discovery candidates.
 
@@ -58,7 +58,7 @@ The research inverted the project's centre of gravity. On this device the kernel
 |---|---|---|
 | G1 | Never brick the device | Stage 0 done before any change; a deliberate stock restore has succeeded; only `kernel`/`rootfs` ever written |
 | G2 | Bit-perfect wired playback | No conversion layer in the path at any rate the hardware accepts; **Bit-perfect** indicator is truthful |
-| G3 | Feels like an Apple product, not an Android one | Every screen usable from six buttons; pressed-state feedback within one frame; full-screen transitions at ≥ 30 fps |
+| G3 | Feels like an Apple product, not an Android one | The music worked from the buttons on every screen, without looking; pressed-state feedback within one frame; full-screen transitions at ≥ 30 fps |
 | G4 | Daily Mixes worth pressing play on | 3–6 mixes daily. Context-weighted skip rate inside mixes < 25% after 2 weeks. Slot names stable on > 80% of days. |
 | G5 | Weekly discovery outside the library | About 30 album suggestions a week with reasons, for 16 weeks between syncs |
 | G6 | Fits the device | About 30 MB of RAM for DACOS; daily mix job < 15 s and < 3 MB |
@@ -155,16 +155,16 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | ID | Requirement | Pri |
 |---|---|---|
 | FR-UI-1 | Screens: Home (mixes), Library, Now Playing, Queue, Discover, Settings. | P0 |
-| FR-UI-2 | Every screen is fully operable from the six buttons, with a visible focus bar. | P0 |
+| FR-UI-2 | Every screen is fully operable by touch. The buttons never move in a list or choose from one (the owner, 2026-12-23; before that every screen was to be operable from the buttons, with a focus bar). | P0 |
 | FR-UI-3 | Pressed-state feedback on touch-down or key-down within one frame. | P0 |
 | FR-UI-4 | Drill-down lists with remembered scroll positions; a Now Playing row reachable from everywhere. | P0 |
 | FR-UI-5 | Finger-tracked scrolling with momentum and rubber-band overscroll. | P1 |
 | FR-UI-6 | Push/pop transitions with swipe-back, from the left edge; elsewhere a swipe right on a song puts it into Up Next; mini-player rising into a Now Playing sheet. On Now Playing, a swipe left skips to the next track and a swipe right to the previous one, the old track's screen sliding off the way the finger went; the same on the mini-player, which then slides alone. A swipe always goes to the neighbour; where there is none it gives a little and the music goes on. | P1 |
 | FR-UI-7 | Now Playing with large rounded art over a pre-blurred, darkened art background. | P1 |
-| FR-UI-8 | The typography and spacing scale in [Software §10.4](software-architecture.md#104-design-scale-dacos-scale-pixels); dark by default; one accent colour. | P0 |
+| FR-UI-8 | The typography and spacing scale in [Software §10.4](software-architecture.md#104-design-scale-dacos-scale-pixels); dark by default; one accent colour at a time, which the owner can choose, as well as the size of the text. | P0 |
 | FR-UI-9 | Compact row mode for button-only use; large-text mode. | P2 |
 | FR-UI-10 | A macOS simulator running the same UI at 240×320. | P0 |
-| FR-UI-11 | A panel pulled down from the top edge of any screen, holding quick controls: Bluetooth and Wi-Fi (a tap switches, holding opens their pages in Settings), play and pause, Settings, brightness and volume. Frosted glass over the screen under it, following the finger down and up. Usable from the buttons once open. | P1 |
+| FR-UI-11 | A panel pulled down from the top edge of any screen, holding quick controls: Bluetooth and Wi-Fi (a tap switches, holding opens their pages in Settings), play and pause, Settings, brightness and volume. Frosted glass over the screen under it, following the finger down and up. | P1 |
 | FR-UI-12 | A start-up film: the DACOS logo (the owner's six-petal flower) drawn petal by petal for as long as DACOS takes to start, then completed, held for a moment, and Home showing through it. Never shorter than one drawing of every petal (about three seconds). | P1 |
 | FR-UI-13 | Always-on song: when the screen goes off while a song plays, by itself or with Power, the cover, the title, the artist and the battery stay on it at a low light, over the cover's own colours running into each other. One picture a song and nothing else: no time, no progress, no play state. Power takes it smoothly into the screen it covered, with the light coming up to the brightness that is set. A finger going up or down on the right edge, marked by a faint line that does not move, changes how bright the song is; that is a level of its own, which is remembered, and starts at the lowest. Off unless switched on in Settings → Display. | P1 |
 
@@ -172,8 +172,8 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 
 | ID | Requirement | Pri |
 |---|---|---|
-| FR-BTN-1 | Default mapping as in [Software §11](software-architecture.md#11-input-and-button-mapping): volume keys always volume; Previous/Next move focus in lists and are transport on Now Playing; Play selects; long-press Play goes back. | P0 |
-| FR-BTN-2 | Short Power turns the screen off and locks touch; buttons stay live. | P0 |
+| FR-BTN-1 | Default mapping as in [Software §11](software-architecture.md#11-input-and-button-mapping): volume keys always volume; Previous, Next and Play are the music's on every screen, and with the screen off; long-press Play goes back a page. | P0 |
+| FR-BTN-2 | Short Power turns the screen off and locks touch; buttons stay live, or only the volume or only Power, as chosen in Settings. | P0 |
 | FR-BTN-3 | Short, long, double and repeat presses detected in software. | P0 |
 | FR-BTN-4 | Remappable: button × press type × context → action, stored as TOML. | P1 |
 
@@ -220,14 +220,14 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | ID | Requirement | Pri |
 |---|---|---|
 | FR-SYS-1 | Boot back to the last state: queue, position, output, volume. | P0 |
-| FR-SYS-2 | Battery percentage; screen timeout; power menu. | P0 |
+| FR-SYS-2 | Battery percentage; screen timeout; power menu. A charge limit in Settings, off at first: 80%, or 80% but for the time before the listener usually listens. Left alone with no music, the player turns itself off after a time chosen in Settings, 30 minutes at first, or never. | P0 |
 | FR-SYS-3 | Radios off by default; their daemons run only while the radio is on. | P0 |
 | FR-BT-1 | Bluetooth A2DP source with SBC; then LDAC and aptX. Active codec shown; never labelled bit-perfect. | P1 |
 | FR-BT-2 | AVRCP: headphone buttons control playback. | P1 |
 | FR-NET-1 | Wi-Fi (2.4 GHz) with known networks; network time sync. | P1 |
 | FR-SYS-4 | Suspend-to-RAM when paused, if reliable. | P1 |
 | FR-SYS-5 | DACOS's own root filesystem with a Rust PID 1, shipped as a `.upt`. | P1 |
-| FR-SYS-6 | Date, time and time zone, set by hand in Settings; every zone comes with DACOS. | P1 |
+| FR-SYS-6 | Date, time and time zone, set by hand in Settings; every zone comes with DACOS. Hours to 24, or to 12 with AM and PM. | P1 |
 | FR-SYS-7 | First-time setup after installing: Wi-Fi, only to set the clock, with a way to go on without it; then the language; then the time zone. Without Wi-Fi the time is set by hand. | P1 |
 | FR-SYS-8 | With Wi-Fi connected, look for a newer DACOS, say so once, and install it from Settings with nothing plugged in. Signed; never unasked; a version that does not work is replaced by the one before. ([Plan](update-plan.md)) | P1 |
 
@@ -307,7 +307,7 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 | Stage | Scope | Done when |
 |---|---|---|
 | **0. Safety net** | Confirm SoC, firmware version and module names on the unit. Root ADB. Dump and hash all seven partitions. Build a rescue package the unit's recovery accepts. Rehearse Power + Volume Up recovery. | A deliberate stock reflash through recovery has succeeded |
-| **1. Mac foundations** *(parallel with 0 and 2)* | Cargo workspace. Event-log format frozen. `dacos-rec` v0 (activation, valuation, clustering on tags, three pools). History import and replay. Slint UI in the 240×320 simulator with a fake player. | Replay beats the baselines; core screens navigable with six keys |
+| **1. Mac foundations** *(parallel with 0 and 2)* | Cargo workspace. Event-log format frozen. `dacos-rec` v0 (activation, valuation, clustering on tags, three pools). History import and replay. Slint UI in the 240×320 simulator with a fake player. | Replay beats the baselines; core screens navigable |
 | **2. Spikes on the stock system** | Toolchain, framebuffer, input, ALSA, decode and dot-product measurements over ADB. Nothing flashed. | The estimates in the design docs are replaced by measurements |
 | **3. DACOS from the microSD** | The hook (the one `rootfs` write). `audiod`, `shell`, library scan, event logging and v0 mixes running from the card with fallback to stock. | Daily use for music, with stock one reboot away |
 | **4. Audio intelligence** | Companion analyzer, sidecars, audio-based clustering, style names, kernel-density selection, sequencing. | int8 recall ≥ 0.85; mix skip rate < 25% over two weeks; slot names stable on > 80% of days |
@@ -353,7 +353,7 @@ No calendar dates: this is one developer's spare time. Two tracks run in paralle
 
 ## 10. Open questions
 
-1. **Q1, button mapping.** Is "Previous/Next move focus, Play selects, long-press Play goes back" comfortable in real use, or should the volume keys scroll in lists?
+1. **Q1, button mapping.** Answered by the owner on 2026-12-23: Previous and Next do not move in lists, they are "purely for songs". Lists are for the finger.
 2. **Q2, sharing.** Will DACOS ever be published? **Yes** (the owner, 2026-12-20); what that asks for is in [update-plan.md §11](update-plan.md#11-before-duckos-becomes-public). It is public, under GPLv3 or later (the owner, 2026-12-20).
 3. **Q3, scripts.** Which non-Latin scripts appear in the library's tags (Hebrew, Cyrillic, CJK)? This decides how much the text path costs and may decide Slint vs LVGL.
 4. **Q4, history sources.** Which exports exist to bootstrap from: Spotify extended history, Last.fm, ListenBrainz, Music.app?

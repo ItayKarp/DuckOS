@@ -15,6 +15,11 @@
 //! with no new start. One of another kind starts the output again, as the
 //! card must be set up afresh for it; what is left of the one before is
 //! played out first.
+//!
+//! With [`Request::Crossfade`] a song that ends by itself fades out under the
+//! next one instead. The next one is the one that is on from the moment the
+//! fade begins. Two of another kind, two that follow each other on an album,
+//! and one that is looped follow as they do without it.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,10 +28,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use dacos_ui_model::{GoesOn, Order, PlayMode, Rearranged};
+use dacos_ui_model::{Balance, Curve, GoesOn, Order, PlayMode, Rearranged};
 
-use crate::decode::Decoder;
+use crate::convert::Mono;
+use crate::crossfade::Crossfade;
+use crate::decode::{Decoder, Format};
 use crate::engine::{End, Output, Ready};
+use crate::equalizer::Equalizer;
+use crate::quiet::Quiet;
+use crate::route::{Goes, Switch};
 use crate::volume::Volume;
 
 /// Previous restarts the track when it is further in than this.
@@ -34,6 +44,8 @@ const RESTART_AFTER_MS: u32 = 3_000;
 /// Files in a row that may be passed over because they cannot be read,
 /// before playing stops instead of going on down the queue.
 const PASSED_OVER: u32 = 5;
+/// Music that was made quiet is as loud as before after this long.
+const COMES_BACK_MS: u32 = 500;
 /// How long stopping waits for the thread. Nearly always it ends at once;
 /// Bluetooth headphones that do not answer can hold it for ten seconds, and
 /// the end of the program is not to wait for them.
@@ -119,6 +131,26 @@ pub enum Request {
     Volume(i8),
     /// To this step.
     VolumeTo(u8),
+    /// No louder than this step from now on, whoever asks.
+    VolumeLimit(u8),
+    /// How loud the two sides are to each other, on every output.
+    Balance(Balance),
+    /// Play the two sides together in both ears, or each in its own.
+    Mono(bool),
+    /// What each part of the sound is raised or lowered by; nothing leaves
+    /// it alone.
+    Equalizer(Option<Curve>),
+    /// For how many seconds the end of a song and the beginning of the next
+    /// are heard together; 0 for not at all.
+    Crossfade(u8),
+    /// Gets quieter for so many milliseconds, whatever plays meanwhile, and
+    /// then pauses. Nothing takes that back. Paused by hand before, it is
+    /// over too. While nothing plays it does nothing.
+    FadeOut(Option<u32>),
+    /// When the track that is on ends by itself, the one after it waits,
+    /// paused at its start. That is once, for whichever track it is then. It
+    /// is over, too, when nothing is loaded any more.
+    StopAfter(bool),
     Quit,
 }
 
@@ -164,6 +196,12 @@ pub struct Status {
     pub length_ms: u32,
     pub volume_step: u8,
     pub volume_ceiling: u8,
+    /// Of two outputs, the level of each: the main one's, and the other's if
+    /// there is one. `volume_step` is that of the one that is heard.
+    pub levels: (u8, Option<u8>),
+    /// The DAC receives exactly the samples that are stored in the file.
+    /// `None` while the track is still to be opened.
+    pub exact: Option<bool>,
     /// Times the card ran dry.
     pub dropouts: u32,
     /// The last thing that went wrong, for showing.
@@ -175,6 +213,8 @@ pub struct Status {
     pub seeks: u64,
     /// And how many `GoTo` requests.
     pub jumps: u64,
+    /// How many times a [`Request::StopAfter`] has been carried out.
+    pub stops: u32,
 }
 
 struct Shared {
@@ -202,11 +242,36 @@ impl Service {
     where
         F: FnMut() -> Result<Box<dyn Output>, String> + Send + 'static,
     {
+        Service::start(make_output, volume, None)
+    }
+
+    /// The same for an output that is two ([`crate::Routed`], with the same
+    /// `switch`), each with a volume of its own. What is asked of the volume
+    /// goes to the one that is heard, or would be.
+    pub fn spawn_routed<F>(
+        make_output: F,
+        main: Volume,
+        other: Volume,
+        switch: Arc<Switch>,
+    ) -> Service
+    where
+        F: FnMut() -> Result<Box<dyn Output>, String> + Send + 'static,
+    {
+        Service::start(make_output, main, Some(Other::new(other, switch)))
+    }
+
+    fn start<F>(make_output: F, volume: Volume, other: Option<Other>) -> Service
+    where
+        F: FnMut() -> Result<Box<dyn Output>, String> + Send + 'static,
+    {
+        let heard = other.as_ref().filter(|other| other.heard);
+        let heard = heard.map_or(volume, |other| other.volume);
         let (requests, inbox) = channel();
         let shared = Arc::new(Mutex::new(Shared {
             status: Status {
-                volume_step: volume.step(),
-                volume_ceiling: volume.ceiling(),
+                volume_step: heard.step(),
+                volume_ceiling: heard.ceiling(),
+                levels: (volume.step(), other.as_ref().map(|o| o.volume.step())),
                 ..Status::default()
             },
             current: None,
@@ -216,7 +281,7 @@ impl Service {
         let (for_thread, told) = (shared.clone(), quitting.clone());
         let thread = std::thread::Builder::new()
             .name("dacos-audio".into())
-            .spawn(move || Worker::new(inbox, for_thread, told, volume).run(make_output))
+            .spawn(move || Worker::new(inbox, for_thread, told, volume, other).run(make_output))
             .ok();
         Service {
             requests,
@@ -295,7 +360,45 @@ struct Ahead {
     plays: u64,
     index: usize,
     path: PathBuf,
-    opening: JoinHandle<Result<Decoder, String>>,
+    /// Nothing once it has ended and what came of it is in `opened`.
+    opening: Option<JoinHandle<Result<Decoder, String>>>,
+    opened: Option<Result<Decoder, String>>,
+}
+
+impl Ahead {
+    /// Waits for the opening to end, if it has not.
+    fn wait(&mut self) {
+        if let Some(opening) = self.opening.take() {
+            let failed = |_| Err(format!("{}: opening it failed", self.path.display()));
+            self.opened = Some(opening.join().unwrap_or_else(failed));
+        }
+    }
+
+    /// The track, if it is open by now.
+    fn ready(&mut self) -> Option<&Decoder> {
+        if self.opening.as_ref().is_some_and(JoinHandle::is_finished) {
+            self.wait();
+        }
+        self.opened.as_ref()?.as_ref().ok()
+    }
+}
+
+/// The second of two outputs, as far as the volume goes.
+struct Other {
+    volume: Volume,
+    switch: Arc<Switch>,
+    /// It is the one that is heard, or would be.
+    heard: bool,
+}
+
+impl Other {
+    fn new(volume: Volume, switch: Arc<Switch>) -> Other {
+        Other {
+            volume,
+            heard: switch.get() != Goes::Main,
+            switch,
+        }
+    }
 }
 
 struct Worker {
@@ -305,6 +408,19 @@ struct Worker {
     shared: Arc<Mutex<Shared>>,
     quitting: Arc<AtomicBool>,
     volume: Volume,
+    other: Option<Other>,
+    balance: Balance,
+    /// The two sides are played together.
+    mono: Option<Mono>,
+    equalizer: Option<Equalizer>,
+    crossfade_s: u8,
+    /// The track before, on its way out under the one that is on.
+    fading: Option<Crossfade>,
+    /// The sound is on its way down, or back up.
+    quiet: Option<Quiet>,
+    /// The next track is to wait when this one has ended.
+    stop_after: bool,
+    stops: u32,
     /// The output has not been given the level yet.
     level_due: bool,
     /// When it may be, while music plays.
@@ -358,6 +474,7 @@ impl Worker {
         shared: Arc<Mutex<Shared>>,
         quitting: Arc<AtomicBool>,
         volume: Volume,
+        other: Option<Other>,
     ) -> Worker {
         Worker {
             inbox,
@@ -365,6 +482,15 @@ impl Worker {
             shared,
             quitting,
             volume,
+            other,
+            balance: Balance::default(),
+            mono: None,
+            equalizer: None,
+            crossfade_s: 0,
+            fading: None,
+            quiet: None,
+            stop_after: false,
+            stops: 0,
             level_due: false,
             level_at: Instant::now(),
             output: None,
@@ -395,6 +521,34 @@ impl Worker {
         }
     }
 
+    /// Finds out which of two outputs is heard, and says so if it is the
+    /// other one now. While a track sounds that is where it sounds: the main
+    /// one plays on until the other takes the track.
+    fn see_where(&mut self) {
+        let sounds = self.decoder.is_some() && !self.paused;
+        let on_main = sounds && self.output.as_ref().is_some_and(|o| o.on_main());
+        if let Some(other) = self.other.as_mut() {
+            let heard = other.switch.get() != Goes::Main && !on_main;
+            if std::mem::replace(&mut other.heard, heard) != heard {
+                self.publish();
+            }
+        }
+    }
+
+    /// The volume of the output that is heard.
+    fn heard(&mut self) -> &mut Volume {
+        match self.other.as_mut() {
+            Some(other) if other.heard => &mut other.volume,
+            _ => &mut self.volume,
+        }
+    }
+
+    /// What each output is to be given.
+    fn attenuations(&self) -> (u8, u8) {
+        let other = self.other.as_ref().map_or(self.volume, |o| o.volume);
+        (self.volume.attenuation(), other.attenuation())
+    }
+
     fn position_ms(&self) -> u32 {
         self.from_ms.saturating_add(self.played_ms())
     }
@@ -419,6 +573,8 @@ impl Worker {
     }
 
     fn publish(&self) {
+        let heard = self.other.as_ref().filter(|other| other.heard);
+        let heard = heard.map_or(self.volume, |other| other.volume);
         if let Ok(mut shared) = self.shared.lock() {
             if let Some(current) = shared.current.as_mut() {
                 current.played_ms = self.heard_ms();
@@ -434,13 +590,30 @@ impl Worker {
                 queue_len: self.queue.len(),
                 position_ms: self.position_ms(),
                 length_ms: self.length_ms,
-                volume_step: self.volume.step(),
-                volume_ceiling: self.volume.ceiling(),
+                volume_step: heard.step(),
+                volume_ceiling: heard.ceiling(),
+                levels: (
+                    self.volume.step(),
+                    self.other.as_ref().map(|other| other.volume.step()),
+                ),
+                exact: match &self.decoder {
+                    None if self.to_open => None,
+                    None => Some(false),
+                    Some(decoder) => Some(
+                        decoder.format().exact
+                            && self.equalizer.is_none()
+                            && self.fading.is_none()
+                            && self.quiet.is_none()
+                            && !(self.mono.is_some() && self.channels == 2)
+                            && self.output.as_ref().is_some_and(|o| o.exact()),
+                    ),
+                },
                 dropouts: self.output.as_ref().map_or(0, |o| o.dropouts()),
                 error: self.error.clone(),
                 plays: self.plays,
                 seeks: self.seeks,
                 jumps: self.jumps,
+                stops: self.stops,
             };
         }
     }
@@ -466,6 +639,7 @@ impl Worker {
     fn begin(&mut self) {
         self.decoder = None;
         self.kept = None;
+        self.fading = None;
         self.rested = false;
         self.to_open = true;
         self.paused = false;
@@ -528,9 +702,11 @@ impl Worker {
             return;
         }
         self.level_due = false;
+        let (main, other) = self.attenuations();
         if let Some(output) = self.output.as_mut() {
             let asked = Instant::now();
-            let _ = output.set_attenuation(self.volume.attenuation());
+            output.set_balance(self.balance);
+            let _ = output.set_attenuations(main, other);
             self.level_at = Instant::now() + asked.elapsed() * LEVEL_REST;
         }
     }
@@ -617,7 +793,8 @@ impl Worker {
                 }
             };
             let format = decoder.format();
-            let kind = (format.rate, format.channels, format.wide());
+            let wide = format.wide() || self.equalizer.is_some();
+            let kind = (format.rate, format.channels, wide);
             // After one that ran to its end, a track of the same kind is
             // more of the same sound: the output goes on as it is, and the
             // two are heard with nothing between them.
@@ -625,17 +802,22 @@ impl Worker {
             if follows {
                 eprintln!("sound: the next track follows with no new start");
             } else {
+                self.fading = None;
                 self.level_due = false;
                 self.setup = None;
+                let (main, other) = self.attenuations();
                 let started = match self.output.as_mut() {
                     None => Err(self
                         .no_output
                         .clone()
                         .unwrap_or_else(|| "no sound output".into())),
                     // The level first, every time: it cannot be read back.
-                    Some(output) => output
-                        .set_attenuation(self.volume.attenuation())
-                        .and_then(|()| output.start(format.rate, format.channels, format.wide())),
+                    Some(output) => {
+                        output.set_balance(self.balance);
+                        output
+                            .set_attenuations(main, other)
+                            .and_then(|()| output.start(format.rate, format.channels, wide))
+                    }
                 };
                 if let Err(why) = started {
                     self.failed(path, why);
@@ -668,24 +850,78 @@ impl Worker {
     /// the opening to end, if it has not. A track opened ahead for another
     /// place (the queue, the order or the mode changed since) is let go.
     fn opened_ahead(&mut self, path: &PathBuf) -> Option<Result<Decoder, String>> {
-        let ahead = self.ahead.take()?;
+        let mut ahead = self.ahead.take()?;
         let wanted = ahead.plays == self.plays
             && ahead.index == self.order.index()
             && ahead.path == *path
             && self.from_ms == 0;
         // One not wanted ends by itself, and its file is closed then.
-        wanted.then(|| {
-            ahead
-                .opening
-                .join()
-                .unwrap_or_else(|_| Err(format!("{}: opening it failed", path.display())))
-        })
+        if !wanted {
+            return None;
+        }
+        ahead.wait();
+        ahead.opened
+    }
+
+    /// Whether the track that is on is to begin fading out now, and if so for
+    /// how many frames.
+    fn fades_now(&mut self) -> Option<u32> {
+        if self.crossfade_s == 0 || self.staying || self.stop_after || self.fading.is_some() {
+            return None;
+        }
+        let on = self.decoder.as_ref()?;
+        let format = on.format();
+        // No more than half of a short one, so that it is not still coming in
+        // when it has to go.
+        let longest = |frames: Option<u64>| {
+            let fade = u64::from(format.rate) * u64::from(self.crossfade_s);
+            frames.map_or(fade, |frames| fade.min(frames / 2))
+        };
+        let before = u64::from(self.from_ms) * u64::from(format.rate) / 1000;
+        let left = format.frames?.saturating_sub(before + self.frames);
+        if left == 0 || left > longest(format.frames) {
+            return None;
+        }
+        let mut order = self.order.clone();
+        if !order.go_on() || order.index() == self.order.index() {
+            return None;
+        }
+        let ahead = self.ahead.as_mut()?;
+        if (ahead.plays, ahead.index) != (self.plays, order.index()) {
+            return None;
+        }
+        let next = ahead.ready()?;
+        let kind = |of: Format| (of.rate, of.channels, of.wide());
+        if kind(next.format()) != kind(format) || on.leads_to(next) {
+            return None;
+        }
+        let fade = left.min(longest(next.format().frames));
+        // The next one is short: a moment later, then.
+        (fade == left).then_some(left as u32)
+    }
+
+    /// The track that is on fades out from here, and the one after it is the
+    /// one that is on.
+    fn fade(&mut self, frames: u32) {
+        let Some(leaving) = self.decoder.take() else {
+            return;
+        };
+        // All of it will have been heard.
+        self.frames += u64::from(frames);
+        self.broken = 0;
+        self.order.go_on();
+        self.close(End::Finished);
+        self.begin();
+        self.flowing = true;
+        self.fading = Some(Crossfade::new(leaving, frames));
+        self.open();
     }
 
     /// Opens the track that comes next, on a thread of its own, once the one
     /// on is near its end. Nothing if it is open or being opened already.
     fn look_ahead(&mut self) {
-        if self.ahead.is_some() || self.length_ms > self.position_ms().saturating_add(AHEAD_MS) {
+        let ahead_ms = AHEAD_MS + u32::from(self.crossfade_s) * 1000;
+        if self.ahead.is_some() || self.length_ms > self.position_ms().saturating_add(ahead_ms) {
             return;
         }
         // Where the order goes at the end, asked of a copy: going on can
@@ -707,7 +943,8 @@ impl Worker {
                 plays: self.plays,
                 index,
                 path,
-                opening,
+                opening: Some(opening),
+                opened: None,
             });
         }
     }
@@ -754,9 +991,16 @@ impl Worker {
         }
     }
 
+    /// What [`Request::StopAfter`] asked for is done.
+    fn stopped(&mut self) {
+        self.stop_after = false;
+        self.stops += 1;
+    }
+
     /// Silences what is playing.
     fn silence(&mut self) {
         self.flowing = false;
+        self.fading = None;
         if let Some(output) = self.output.as_mut() {
             let _ = output.pause();
         }
@@ -769,6 +1013,13 @@ impl Worker {
             Request::Mode(_)
                 | Request::Volume(_)
                 | Request::VolumeTo(_)
+                | Request::VolumeLimit(_)
+                | Request::Balance(_)
+                | Request::Mono(_)
+                | Request::Equalizer(_)
+                | Request::Crossfade(_)
+                | Request::FadeOut(_)
+                | Request::StopAfter(_)
                 | Request::Stay(_)
                 | Request::Step(_)
                 | Request::Edit { .. }
@@ -825,6 +1076,10 @@ impl Worker {
                     return true;
                 }
                 self.paused = !self.paused;
+                // Whoever pauses it is awake: it comes back as it was.
+                if let Some(quiet) = self.quiet.as_mut() {
+                    quiet.turn(true, COMES_BACK_MS);
+                }
                 if !self.paused {
                     self.error = None;
                 }
@@ -899,14 +1154,58 @@ impl Worker {
             }
             Request::Stay(on) => self.staying = on,
             Request::Mode(mode) => self.order.set_mode(mode),
-            Request::VolumeTo(step) => self.level_due |= self.volume.set(step),
+            Request::VolumeTo(step) => self.level_due |= self.heard().set(step),
+            Request::Mono(on) => self.mono = on.then(Mono::default),
+            Request::Equalizer(curve) => {
+                // With it a 16-bit song goes out as 24 bits. If the output is
+                // set up for the other, the song goes on from here with a new
+                // start. Otherwise it goes on unbroken.
+                let narrow = self.decoder.as_ref().map(|d| !d.format().wide());
+                let starts_again = narrow == Some(true)
+                    && self.setup.is_some()
+                    && curve.is_some() != self.equalizer.is_some();
+                match self.equalizer.as_mut() {
+                    Some(equalizer) if curve.is_some() || narrow == Some(false) => {
+                        equalizer.set(curve);
+                    }
+                    _ => self.equalizer = curve.map(Equalizer::new),
+                }
+                if starts_again {
+                    self.seek(self.position_ms());
+                }
+            }
+            Request::Crossfade(seconds) => self.crossfade_s = seconds,
+            Request::FadeOut(Some(ms)) => {
+                if self.loaded() && !self.paused {
+                    self.quiet
+                        .get_or_insert_with(|| Quiet::new(ms))
+                        .turn(false, ms);
+                }
+            }
+            Request::FadeOut(None) => {
+                if let Some(quiet) = self.quiet.as_mut() {
+                    quiet.turn(true, COMES_BACK_MS);
+                }
+            }
+            Request::StopAfter(on) => self.stop_after = on,
+            Request::Balance(balance) => {
+                self.level_due |= self.balance != balance;
+                self.balance = balance;
+            }
+            Request::VolumeLimit(step) => {
+                self.level_due |= self.volume.limit(step);
+                if let Some(other) = self.other.as_mut() {
+                    self.level_due |= other.volume.limit(step);
+                }
+            }
             Request::Volume(steps) => {
+                let volume = self.heard();
                 let mut changed = false;
                 for _ in 0..steps.unsigned_abs() {
                     changed |= if steps > 0 {
-                        self.volume.up()
+                        volume.up()
                     } else {
-                        self.volume.down()
+                        volume.down()
                     };
                 }
                 self.level_due |= changed;
@@ -954,6 +1253,12 @@ impl Worker {
             // With nothing to play, sleep until asked for something. A track
             // paused before it was opened waits for the pause to end.
             let idle = !self.loaded() || self.paused;
+            if self.stop_after && !self.loaded() {
+                // It has stopped without that.
+                self.stopped();
+                self.publish();
+            }
+            self.see_where();
             self.set_level();
             let request = if self.quitting.load(Ordering::Relaxed) {
                 Some(Request::Quit)
@@ -1038,10 +1343,30 @@ impl Worker {
             let step = match decoder.next_block() {
                 Ok(Some(samples)) => {
                     let frames = (samples.len() / channels) as u64;
-                    output
+                    let samples = match self.fading.as_mut() {
+                        Some(fading) => fading.mix(samples),
+                        None => samples,
+                    };
+                    let samples = match self.mono.as_mut() {
+                        Some(mono) if channels == 2 => mono.mix(samples),
+                        _ => samples,
+                    };
+                    let samples = match self.equalizer.as_mut() {
+                        Some(equalizer) => equalizer.shape(samples, self.rate, channels),
+                        None => samples,
+                    };
+                    let samples = match self.quiet.as_mut() {
+                        Some(quiet) => quiet.shape(samples, self.rate, channels),
+                        None => samples,
+                    };
+                    let written = output
                         .write(samples)
                         .map(|()| Some(frames))
-                        .map_err(|why| (true, why))
+                        .map_err(|why| (true, why));
+                    self.equalizer.take_if(|equalizer| equalizer.has_ended());
+                    self.fading.take_if(|fading| fading.has_ended());
+                    self.quiet.take_if(|quiet| quiet.is_over());
+                    written
                 }
                 Ok(None) => Ok(None),
                 Err(why) => Err((false, why)),
@@ -1050,6 +1375,17 @@ impl Worker {
                 Ok(Some(frames)) => {
                     self.frames += frames;
                     self.look_ahead();
+                    if let Some(quiet) = self.quiet.as_mut().filter(|quiet| quiet.is_gone()) {
+                        // What was to be heard has been, and what has not
+                        // been heard yet cannot be.
+                        quiet.turn(true, COMES_BACK_MS);
+                        self.paused = true;
+                        if let Some(output) = self.output.as_mut() {
+                            let _ = output.pause();
+                        }
+                    } else if let Some(frames) = self.fades_now() {
+                        self.fade(frames);
+                    }
                 }
                 Ok(None) if self.staying => {
                     // A place in it is being chosen: it is not to go away
@@ -1064,13 +1400,17 @@ impl Worker {
                     // The end of the track: on to the next, or stop.
                     self.broken = 0;
                     let goes_on = self.order.go_on();
-                    if !goes_on && !self.rested {
+                    if (!goes_on || self.stop_after) && !self.rested {
                         let _ = output.finish();
                     }
                     self.close(End::Finished);
                     if goes_on {
                         self.begin();
-                        self.flowing = true;
+                        self.flowing = !self.stop_after;
+                        self.paused = self.stop_after;
+                    }
+                    if self.stop_after {
+                        self.stopped();
                     }
                 }
                 Err((outputs, why)) => {

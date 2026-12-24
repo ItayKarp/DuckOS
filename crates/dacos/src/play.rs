@@ -124,7 +124,7 @@ fn run_on_card(options: &Options, volume: &mut Volume) -> Result<Vec<TrackReport
                 continue;
             };
             let press = if edge.down {
-                detector.down(button, now, Context::NowPlaying)
+                detector.down(button, now)
             } else {
                 detector.up(button)
             };

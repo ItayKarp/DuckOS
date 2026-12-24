@@ -23,18 +23,28 @@
 //! * [`keyboard`]: the keys on the screen that passwords and numbers are
 //!   typed with.
 //! * [`covers`]: album covers, asked for and collected when ready.
+//! * [`explained`]: what the settings do, for the panel that says so.
+//! * [`look`]: how large the text is, and the accent colour.
 //! * [`nav`]: the drill-down stack. [`nav::App`] takes commands and says which
 //!   transition the renderer should run.
 
+mod about;
 pub mod add_music;
+pub mod adventurousness;
 pub mod arrivals;
+pub mod balance;
 pub mod battery;
 pub mod bluetooth;
 pub mod catalog;
+pub mod charging;
 pub mod clock;
 pub mod covers;
+pub mod dac_filter;
+pub mod equalizer;
+pub mod explained;
 pub mod input;
 pub mod keyboard;
+pub mod look;
 pub mod nav;
 pub mod order;
 pub mod player;
@@ -43,17 +53,26 @@ pub mod taste;
 pub mod updates;
 pub mod wifi;
 
+pub use about::Space;
 pub use add_music::{AddMusic, FakeAddMusic, Picture};
-pub use arrivals::{Arrival, Arrivals};
+pub use adventurousness::Adventurousness;
+pub use arrivals::{Arrival, Arrivals, Found, Looked, Mixes};
+pub use balance::Balance;
 pub use bluetooth::{Bluetooth, FakeBluetooth, NoBluetooth};
 pub use catalog::Catalog;
+pub use charging::ChargeLimit;
 pub use clock::{Clock, FakeClock};
 pub use covers::{Cover, Covers};
-pub use input::{Button, Command, Context, Press, PressDetector};
+pub use dac_filter::DacFilter;
+pub use equalizer::{Curve, Equalizer};
+pub use explained::Explained;
+pub use input::{Button, Command, Context, DarkButtons, DoublePress, Press, PressDetector};
 pub use keyboard::{Key, Keyboard, Layer, Wanted};
+pub use look::{Accent, TextSize};
 pub use nav::{
-    App, Code, Effect, Ending, ListPage, Message, Page, Row, SCREEN_OFF_AFTER, Sideways, Switch,
-    Tone, light_for,
+    App, CROSSFADES, Code, DARK_S, Effect, Ending, ListPage, Mark, Message, POWER_OFF_AFTER, Page,
+    REST_S, Row, SCREEN_OFF_AFTER, SLEEP_AFTER, START_VOLUMES, Sideways, SleepAfter, Switch, Tone,
+    VOLUME_LIMITS, light_for,
 };
 pub use order::{Edit, GoesOn, Order, PlayMode, Rearranged};
 pub use player::{FakePlayer, PlayedFrom, Player, PlayerState};
