@@ -65,12 +65,19 @@ jobs:
       # release-please writes both afresh at every push, and this follows.
       # The commit is amended, not added to: the pull request stays one
       # commit however it is merged, and the build number counts from it.
+      # The pull requests are listed, not searched for by label: the search
+      # doesn't know one yet that was opened a second ago.
       - name: The whole release notes
         env:
           GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          MADE: ${{ steps.release.outputs.prs_created }}
         run: |
-          pr=$(gh pr list --label "autorelease: pending" --state open --json number,headRefName -q '.[0] // empty | "\(.number) \(.headRefName)"')
-          if [ -z "$pr" ]; then echo "no release pull request is open"; exit 0; fi
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --paginate -q '.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and (.head.ref | startswith("release-please--"))) | "\(.number) \(.head.ref)"' | head -n 1)
+          if [ -z "$pr" ]; then
+            if [ "$MADE" = true ]; then echo "::error::The release pull request was not found, so its notes are not complete. Run this again."; exit 1; fi
+            echo "no release pull request is open"
+            exit 0
+          fi
           number=${pr%% *}
           branch=${pr#* }
           gh auth setup-git
@@ -102,7 +109,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          next=$(gh pr list --label "autorelease: pending" --state open --json title -q '.[0].title // ""' | sed -n 's/.*release \([0-9][0-9.]*\)$/\1/p')
+          next=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" --paginate -q '.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and (.head.ref | startswith("release-please--"))) | .title' | head -n 1 | sed -n 's/.*release \([0-9][0-9.]*\)$/\1/p')
           if [ -z "$next" ]; then echo "no release pull request is open"; exit 0; fi
           last=$(jq -r '."."' .release-please-manifest.json)
           released=$(git log -1 --first-parent -m --format=%H -- .release-please-manifest.json)
