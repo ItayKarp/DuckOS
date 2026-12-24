@@ -24,11 +24,12 @@ use crate::input::{
     self, Button, Command, Context, DOUBLE_PRESS_MS, DarkButtons, DoublePress, Press,
 };
 use crate::keyboard::{Key, Keyboard, Wanted};
+use crate::kinds;
 use crate::look::{Accent, TextSize};
 use crate::order::{Edit, PlayMode};
 use crate::player::{PlayedFrom, Player, PlayerState};
 use crate::search::{Found, Near, Odds, Search};
-use crate::taste::{Said, Taste};
+use crate::taste::{self, Said, Taste};
 use crate::updates::{self, News, Stage, Trouble, Updates};
 use crate::wifi::{self, Lock, Wifi};
 use add_pages::{AddPage, Ask};
@@ -112,6 +113,9 @@ pub enum Tone {
     Heading,
 }
 
+/// The row that opens the kinds, and their page.
+const KIND_OF_MUSIC: &str = "Kind of Music";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Switch {
     Off,
@@ -159,6 +163,9 @@ enum Action {
     TextSize(TextSize),
     Accent(Accent),
     Adventurousness(Adventurousness),
+    /// What a song or its artist was said to be, on the last page of those
+    /// that ask.
+    SayKind(TrackId, Said),
     Filter(DacFilter),
     VolumeLimit(u8),
     StartVolume(Option<u8>),
@@ -329,6 +336,11 @@ enum Live {
     Updates,
     Notes(Vec<String>),
     Before,
+    /// The kinds of music a song can be said to be, or all songs of its
+    /// artist (`true`).
+    Kind(TrackId, bool),
+    /// Whether that is said of the song alone, or of its artist.
+    KindFor(TrackId, Option<u8>),
     /// The songs liked, the newest first.
     Liked,
     /// The queue, in the order it is played in.
@@ -3104,6 +3116,34 @@ impl App {
                 self.say(track, said);
                 self.back()
             }
+            Action::SayKind(track, said) => {
+                self.say(track, said);
+                self.said_kind(track, said);
+                // Past the pages that asked and the song's own, to where it
+                // was opened. Over Now Playing nothing is said in passing:
+                // there the song's page stays, and shows what it is now.
+                let asks = |page: &Page| {
+                    let live = page.list().and_then(|list| list.live.as_ref());
+                    matches!(live, Some(Live::Kind(..) | Live::KindFor(..)))
+                };
+                while self.stack.len() > 2 && self.stack.last().is_some_and(asks) {
+                    self.stack.pop();
+                }
+                let below = self.stack.len().checked_sub(2);
+                if below.is_some_and(|at| matches!(self.stack[at], Page::List(_))) {
+                    return self.back();
+                }
+                let now = match said {
+                    Said::SongIs(kind) | Said::ArtistIs(kind) => kind,
+                    _ => None,
+                };
+                if let Some(list) = self.stack.last_mut().and_then(Page::list_mut)
+                    && let Some(row) = list.rows.iter_mut().find(|r| r.title == KIND_OF_MUSIC)
+                {
+                    row.value = now.map_or("", |_| kinds::said(now)).to_string();
+                }
+                Effect::Popped
+            }
             Action::Queue(track, wish) => {
                 self.ask_queue(track, wish);
                 self.back()
@@ -3248,8 +3288,22 @@ impl App {
         let song = self.catalog.track(track);
         let artist = song.map_or(0, |t| t.artist);
         let name = self.catalog.artist_name(artist);
+        let kind_row = song.map(|_| {
+            let said = if artist_only {
+                taste.kind_of_artist(&self.catalog, track)
+            } else {
+                taste.kind_of(&self.catalog, track)
+            };
+            let ask = Live::Kind(track, artist_only);
+            let mut kind = plain(KIND_OF_MUSIC, Action::OpenLive(ask));
+            kind.chevron = true;
+            kind.value = said.map_or("", |_| kinds::said(said)).to_string();
+            kind
+        });
         let mut rows = Vec::new();
-        if !artist_only {
+        if artist_only {
+            rows.extend(kind_row);
+        } else {
             rows.push(if taste.likes(track) {
                 plain("Unlike", Action::Say(track, Said::Unlike))
             } else {
@@ -3261,6 +3315,7 @@ impl App {
                     Action::Say(track, Said::NotForMix(slot)),
                 ));
             }
+            rows.extend(kind_row);
             rows.push(if taste.hid_song(track) {
                 plain("Show This Song", Action::Say(track, Said::ShowSong))
             } else {
@@ -3561,6 +3616,29 @@ impl App {
 
     /// Says what a key did, if a list is on screen. Now Playing shows it by
     /// itself, and in the dark it would be said long after.
+    /// Says what a song or an artist is from now on.
+    fn said_kind(&mut self, track: TrackId, said: Said) {
+        let (name, kind) = match said {
+            Said::SongIs(kind) => (self.catalog.track(track).map(|t| t.title.clone()), kind),
+            Said::ArtistIs(kind) => (Some(self.artist_said_of(track)), kind),
+            _ => return,
+        };
+        let title = name.unwrap_or_default();
+        let text = match kind {
+            Some(_) => format!("{} from now on", kinds::said(kind)),
+            None => "DACOS decides again".to_string(),
+        };
+        self.told = Some((About::Done, Message { title, text }));
+    }
+
+    /// The name of the artist a kind is said of, on this song.
+    fn artist_said_of(&self, track: TrackId) -> String {
+        let artist = taste::artist_of(&self.catalog, track);
+        artist
+            .map_or("", |a| self.catalog.artist_name(a))
+            .to_string()
+    }
+
     fn say_done(&mut self, title: &str, text: &str) {
         if self.screen_on && matches!(self.page(), Page::List(_)) {
             let said = Message {
@@ -4262,6 +4340,41 @@ impl App {
                     rows.push(r);
                 }
                 (Live::Accent, "Accent Color".to_string(), rows)
+            }
+            Live::Kind(track, artist) => {
+                let now = if artist {
+                    self.taste.kind_of_artist(&self.catalog, track)
+                } else {
+                    self.taste.kind_of(&self.catalog, track)
+                };
+                let mut rows = Vec::new();
+                let all = std::iter::once(None).chain(kinds::by_name().into_iter().map(Some));
+                for kind in all {
+                    let action = if artist {
+                        Action::SayKind(track, Said::ArtistIs(kind))
+                    } else {
+                        Action::OpenLive(Live::KindFor(track, kind))
+                    };
+                    let mut r = plain(kinds::said(kind), action);
+                    if kind == now {
+                        r.tone = Tone::Action;
+                        focus = rows.len();
+                    }
+                    rows.push(r);
+                }
+                (Live::Kind(track, artist), KIND_OF_MUSIC.to_string(), rows)
+            }
+            Live::KindFor(track, kind) => {
+                let mut song = plain("Only This Song", Action::SayKind(track, Said::SongIs(kind)));
+                let title = self.catalog.track(track).map(|t| t.title.clone());
+                song.subtitle = title.unwrap_or_default();
+                let mut artist = plain(
+                    "All by This Artist",
+                    Action::SayKind(track, Said::ArtistIs(kind)),
+                );
+                artist.subtitle = self.artist_said_of(track);
+                let title = kinds::said(kind).to_string();
+                (Live::KindFor(track, kind), title, vec![song, artist])
             }
             Live::Adventurousness => {
                 let now = self.how_new.as_ref().map(|h| h.chosen);
@@ -7651,7 +7764,12 @@ mod tests {
         let artist = artist_of(&app, songs[0]);
         assert_eq!(
             titles(&app),
-            ["Unlike", "Hide This Song", &format!("Hide {artist}")]
+            [
+                "Unlike",
+                KIND_OF_MUSIC,
+                "Hide This Song",
+                &format!("Hide {artist}")
+            ]
         );
         assert_eq!(
             list(&app).title,
@@ -7757,8 +7875,8 @@ mod tests {
         let name = list(&app).rows[0].title.clone();
         assert_eq!(app.hold(0), Effect::Pushed);
         assert_eq!(list(&app).title, name);
-        assert_eq!(titles(&app), [format!("Hide {name}")]);
-        assert_eq!(app.activate(0), Effect::Popped);
+        assert_eq!(titles(&app), [KIND_OF_MUSIC, &format!("Hide {name}")]);
+        assert_eq!(app.activate(1), Effect::Popped);
         assert_eq!(list(&app).rows[0].tone, Tone::Muted);
         assert_eq!(list(&app).rows[1].tone, Tone::Normal);
 
@@ -7773,8 +7891,8 @@ mod tests {
         app.back();
         app.activate(row_titled(&app, "Artists"));
         app.hold(0);
-        assert_eq!(titles(&app), [format!("Show {name}")]);
-        app.activate(0);
+        assert_eq!(titles(&app), [KIND_OF_MUSIC, &format!("Show {name}")]);
+        app.activate(1);
         assert_eq!(list(&app).rows[0].tone, Tone::Normal);
     }
 
@@ -7813,6 +7931,72 @@ mod tests {
             .find(|r| r.track == Some(songs[0]))
             .unwrap();
         assert_eq!(row.tone, Tone::Normal);
+    }
+
+    #[test]
+    fn a_song_or_its_artist_is_said_to_be_of_another_kind() {
+        let mut app = app();
+        app.activate(row_titled(&app, "Songs"));
+        let song = list(&app).rows[0].track.unwrap();
+        let artist = app.catalog().track(song).unwrap().artist;
+        let name = app.catalog().artist_name(artist).to_string();
+        let kind = |app: &App, song| app.taste().kind_of(app.catalog(), song);
+
+        // From the song's page: the kinds by name, and then for whom.
+        app.hold(0);
+        assert_eq!(
+            app.activate(row_titled(&app, KIND_OF_MUSIC)),
+            Effect::Pushed
+        );
+        let rows = titles(&app);
+        assert_eq!(rows.len(), kinds::KINDS.len() + 1);
+        assert_eq!(rows[..3], ["Automatic", "Blues", "Brazilian"]);
+        assert_eq!(list(&app).focus, 0, "nothing was said yet");
+        app.activate(row_titled(&app, "Israeli"));
+        assert_eq!(titles(&app), ["Only This Song", "All by This Artist"]);
+        assert_eq!(list(&app).rows[1].subtitle, name);
+        assert_eq!(app.activate(0), Effect::Popped);
+        assert_eq!(list(&app).title, "Songs", "back where it began");
+        assert_eq!(kind(&app, song), Some(16));
+        let others: Vec<TrackId> = (app.catalog().tracks().iter())
+            .filter(|t| t.artist == artist && t.id != song)
+            .map(|t| t.id)
+            .collect();
+        assert!(!others.is_empty() && others.iter().all(|&t| kind(&app, t).is_none()));
+
+        // Its page says so, and the kind is found chosen.
+        app.hold(0);
+        let row = row_titled(&app, KIND_OF_MUSIC);
+        assert_eq!(list(&app).rows[row].value, "Israeli");
+        app.activate(row);
+        assert_eq!(list(&app).focus, row_titled(&app, "Israeli"));
+        app.activate(row_titled(&app, "Jazz"));
+        app.activate(1);
+        assert!(
+            others
+                .iter()
+                .chain([&song])
+                .all(|&t| kind(&app, t) == Some(8))
+        );
+
+        // From the artist's page it is of all of them at once, and so is
+        // taking it back.
+        app.back();
+        app.activate(row_titled(&app, "Artists"));
+        let at = row_titled(&app, &name);
+        app.hold(at);
+        app.activate(row_titled(&app, KIND_OF_MUSIC));
+        assert_eq!(list(&app).focus, row_titled(&app, "Jazz"));
+        assert_eq!(app.activate(0), Effect::Popped);
+        assert_eq!(list(&app).title, "Artists");
+        assert!(
+            others
+                .iter()
+                .chain([&song])
+                .all(|&t| kind(&app, t).is_none())
+        );
+        // Nothing of it hides a song.
+        assert!(!app.taste().hides(app.catalog(), song));
     }
 
     #[test]

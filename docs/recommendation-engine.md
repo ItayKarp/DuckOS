@@ -8,6 +8,8 @@ Draft v0.2 · 2026-12-18 · Part of the [DACOS PRD](PRD.md)
 
 **In one line:** the Mac listens to the music, the player decides what to play. A Mac companion (`dacos-sync`) computes audio embeddings once and writes about 14 MB of compact sidecar files per 50,000 tracks to the microSD. The player logs every play, turns that log into two scores per track (how much you want it now, and whether you finish it), clusters your albums into 3–6 tastes, and builds each mix from three pools (familiar, rediscover, unheard) in an estimated 5–15 s and about 2.5 MB of RAM per day.
 
+> **Mixes that keep to their kind (2026-12-24, on the player since that day): [mixes-plan.md](mixes-plan.md)** has the reasons and the measurements. It changed §2.4, §4.1 and §4.2.
+
 Everything on the player lives in the `dacos-rec` crate, a plain Rust library with no OS dependencies, so the identical code runs in the Mac replay harness.
 
 > **Implementation status (2026-12-18).** The event log (`crates/dacos-events`) and the **v0 engine** (`crates/dacos-rec`: scores, album clustering, three-pool mixes on tag similarity) are written and tested on synthetic libraries. Nothing has run on the device or on real listening history yet. §10 lists where the code differs from this document. **2026-12-19:** `dacos run` writes plays to the log on the card and builds the mixes from it (tested on the Mac; run once on the player the same day: four real plays logged and read back).
@@ -71,7 +73,7 @@ flowchart LR
 |---|---|---|
 | Metadata | Tags (`lofty`) | Artist, album artist, album, genre, year, duration, MusicBrainz IDs, ISRC |
 | Play events | `dacos audiod` | Start time, fraction listened, end reason, context, output route |
-| Explicit feedback | UI and buttons | ♥ like, hide track/artist, "not for this mix", discover save / dismiss |
+| Explicit feedback | UI and buttons | ♥ like, hide track/artist, "not for this mix", what kind of music a song or artist is, discover save / dismiss |
 | Audio embedding | Mac companion | 64-d int8 per track, from Discogs-EffNet |
 | Style labels | Mac companion | Top 3 of 400 Discogs styles per track; they name the mixes |
 | DSP features | Mac companion (player as fallback) | Tempo, key (Camelot), loudness, energy, separate intro and outro tempo/energy |
@@ -97,12 +99,12 @@ time         u32   Unix seconds (UTC) when the play started
 listened_s   u16   seconds actually heard
 duration_s   u16   track duration in seconds
 kind         u8    how the play ended: finished | skipped | replaced | stopped | failed | scrobbled
-                   or the feedback action: like | hide | not-for-mix | discover-save | …
+                   or the feedback action: like | hide | not-for-mix | song-is | artist-is | discover-save | …
 context      u8    low 4 bits: mix | album | artist | search | shuffle-all | playlist |
                    discover | radio | folder | queue; high 4 bits: experiment variant (0 = none)
 env          u8    output route (2 bits) · daypart (2 bits) · weekend · clock untrusted ·
                    imported · user started
-context_id   u8    mix slot, playlist number, …
+context_id   u8    mix slot, playlist number, kind of music (its number, 0 = automatic), …
 ```
 
 - **"Queue" is a song put into the queue by hand,** whatever that queue was started from. It counts as chosen, and says nothing about the mix it was put into.
@@ -148,7 +150,7 @@ So: **int8 weights (one scale for each output channel) with f32 activations lose
 
 **Model: Essentia Discogs-EffNet** (ONNX, 1280-d). It was built for similarity, it is a small CNN, and it comes with a 400-style Discogs classifier that names mixes for free. Licence: **CC BY-NC-SA 4.0** (v0.1 said NC-ND; that was wrong). Fine for a personal non-commercial project, a blocker for anything commercial. MAEST is the upgrade if style accuracy disappoints.
 
-**As built (2026-12-23), the player listens itself** (`crates/dacos-listen`, `crates/dacos/src/listening.rs`): four pieces of 2 s a song, on the cable, with the screen off and no music. It keeps 128 numbers of a song in `.dacos/sounds`: the 1,280 of the network along the directions in which it tells its 400 styles apart. The analyzer on the Mac below was not built; what only it would give (styles, tempo, energy, key, loudness) is still to come.
+**As built (2026-12-23), the player listens itself** (`crates/dacos-listen`, `crates/dacos/src/listening.rs`): four pieces of 2 s a song, on the cable, with the screen off and no music. It keeps 128 numbers of a song in `.dacos/sounds`: the 1,280 of the network along the directions in which it tells its 400 styles apart. The analyzer on the Mac below was not built; what only it would give (tempo, energy, key, loudness) is still to come. The styles are read back from the 128 numbers (below, §2.4).
 
 **`dacos-sync analyze`** (runs when music is copied; `ort` crate with the Core ML provider):
 
@@ -198,6 +200,19 @@ after all files:
 | **v1** | Cosine of the 64-d int8 vectors: `i8 × i8` accumulated in `i32` (maximum 64 × 127² ≈ 1.03 M, no overflow) |
 | **As built (2026-12-23)** | v0, and up to 0.6 more or less for sound: 128 numbers a song, made on the player, their direction from the middle of the library in `i8`; a cosine of 0.35 changes nothing, 0.8 adds all of it, and less than 0.35 takes away. Between albums sound weighs 0.8 beside the tags' 0.6. A song that was not listened to is compared as in v0 |
 | **v2** | v1 blended with co-play (sparse track edges; the artist-level part was brought forward into v0) |
+
+**The kind of a song (2026-12-24).** Likeness alone does not tell what music is: a soft rock song can be more like metal than a jazz singer is like the rest of the jazz. So each song also has a kind out of sixteen: Metal, Rock, Indie, Pop, Electronic, Downtempo, Hip-Hop, Jazz, Brazilian, Soul, Blues, Folk, Classical, World, Reggae and Israeli (`kinds.rs` in `dacos-daily`; the engine itself knows only numbers, `kinds.rs` in `dacos-rec`).
+
+- **By sound:** a table on the card, `.dacos/styles` (55 KB, made by `os/model/make.py` beside `model`), turns the 128 numbers back into the 400 styles, and those into the kinds. The shares of a song add up to 1.
+- **By tag:** an exact one ("Progressive Metal") adds 0.5 to its kind. A broad one ("Rock", "Pop", "Alternative") adds 0.05, or 0.3 if the song was not listened to and there is nothing else.
+- **By company:** half of it is the song's own, a quarter the mean of its album and a quarter that of its artist.
+- **Its kind** is the first of these, and it could **pass for** every kind that has at least 0.6 of what the first has. With hardly anything known it has none, and is treated as before.
+- **Israeli** is told by the language, which the network does not hear: an artist with a third of their songs in Hebrew letters or tagged so. Rap in Hebrew is Hip-Hop. With fewer songs than a mix needs they go by their sound.
+
+- **The listener's word goes before all of it (2026-12-24).** Kind of Music, on a song's or an artist's page, writes `song-is` or `artist-is` to the log with the number of the kind, so the numbers never change and a new kind comes last (`kinds.rs` in `dacos-ui-model`). The last word holds; one on a song goes before one on its artist. "Artist" is the artist of the album if the song's begins with that name ("Costa Verde, Mira Lund"). Such a song is of that kind alone, is let into its mix however it sounds, and is no witness about the songs around it. It takes effect at once: the day's mixes are made again and the music is grouped anew. (`corrections.rs` in `dacos-daily`.)
+- **Nothing is learnt from the sound of what is skipped.** The owner decided against it (2026-12-24): it is a wrong assumption that a skip says something about the sound.
+
+Without the table, or with one of another network, the tags decide.
 
 Brute force is fine: one query against 50,000 vectors is 3.2 M multiply-adds, an estimated 20–30 ms. No approximate-nearest-neighbour index is needed.
 
@@ -312,9 +327,11 @@ v0.1 clustered 500 individual tracks with randomly seeded k-means. That lets one
    In a library without tags, two albums by different artists are as alike as their artists are played together, and two albums by one artist are fully alike. In a tagged library co-play refines what the genres say: two artists of one genre who are never heard in the same sitting drift apart, and genre still counts for more. Between a tagged album and an untagged one the release years are left out: with the genres missing they would be most of the evidence, and an untagged album would look like every tagged album of its decade.
 
    **Genre families.** Tags are compared as whole names, so on their own "Vocal Jazz" and "Jazz" have nothing in common, nor "Nu Metal" and "Progressive Metal". The last word of a genre name is nearly always the kind of music, so a genre of several words belongs to the family named by its last word, when that word is itself a genre in the library or ends another of its genres ("Music" is never a family). A track carries its family as a further tag where its three tag slots leave room. "Vocal Jazz" then scores 0.71 against "Jazz" on genre, and two metal sub-genres 0.5. A word that ends only one genre ("Hop" where the only such genre is "Trip Hop") relates it to nothing and is not used. Added after the first real library, where 21 genres on 62 albums left most albums the only one of their kind.
+   **Of one kind only (2026-12-24).** An album is of the kind most of its songs are. Two albums of different kinds are never put together, whatever they share; two of one kind are at least 0.3 alike, and the rest is as above. The same holds when everything is grouped as well as it can be (point 4).
 3. **Algorithm:** average-linkage agglomerative clustering, activation-weighted. Deterministic, no initialisation.
 4. **Choosing K:** try each cut of the tree, dissolve clusters holding less than 8% of activation mass (see the next point for where their albums go), and keep the cut with 3…6 clusters that has the best **separation**: each album's similarity to its own cluster minus its similarity to the nearest other cluster, weighted by activation. (Within-cluster similarity alone always prefers the maximum six clusters, because sub-groups of one taste are tighter than the taste as a whole. Building v0 showed this.) **Pairs of albums by one artist are left out of this score.** They are always very alike, and counting them makes "one artist" look like the best-separated group there is; in a library without tags, where nothing else comes close, the clustering settled on one-artist groups until this was changed. A group of one artist now scores like a group of one album: it is not a taste.
    - **Nothing is forced into a cluster.** Two groups are merged, and an album from a dissolved cluster joins another, only if they are at least 0.12 alike on average: just above the most two albums can get for their release years alone. An album that is not that close to any cluster is **left out** of all of them, and its tracks are in no mix unless they pass the similarity floor against a mix's seeds on their own (an unclustered album by an artist of the mix does). Before this rule every album had to land somewhere: on the first real library, the albums that were the only one of their genre were shared out by release year, and "Israeli Rock" held Nina Simone, Tiësto and Stan Getz. An album left out scores zero in the separation, so a cut is not better for leaving more out.
+   - **Free slots** (2026-12-24) go to kinds that are in no cluster and have at least 20 songs by 4 artists, counting no more of an artist than a mix may have. First come those that would fill a mix best and those that are played: a tenth of the listening is worth half a mix. A kind gets none if its songs are finished less than three quarters as often as the listener's usual, or if it was heard less than half as often as chance would have it, once that is well over 20 plays. Without those two conditions half of the songs in the trial were not liked.
    - **More unrelated tastes than slots:** the six heaviest get the slots and the others get no mix. Two unrelated tastes are not put in one.
    - **When holding to the rule would leave less than half the mass in any cluster,** it is dropped for that clustering and everything is grouped as well as it can be. That is the library with no tags and listening that shows no pattern: nothing is known to belong together, and a few loose mixes of the listener's music are worth more than a few tiny strict ones.
 5. **Stability:**
@@ -323,11 +340,11 @@ v0.1 clustered 500 individual tracks with randomly seeded k-means. That lets one
    - Match new clusters to old slots by brute force over at most 720 permutations. The Hungarian algorithm is unnecessary.
    - A slot keeps its number and colour until its cluster dies.
 6. **Naming:** title = the one or two Discogs styles with the highest lift in the cluster, e.g. "Hard Bop · Modal". Subtitle = top three artists. Fallback: "Daily Mix N".
-   - **v0 uses the genre tags in the files** in place of detected styles. A genre's score is its share of the cluster's listening times its lift (how much more common it is in this cluster than across all clusters). It must be on at least a quarter of the cluster's listening, and untagged albums count against it, so that a few tagged albums cannot name a cluster of untagged ones.
-   - **A title is at most 18 characters,** which is what fits a row of the 240-pixel screen. A second genre is added only if it scores at least half as much as the first and the pair fits; otherwise the first stands alone ("Folk", not "Folk · Singer-Son…").
-   - Two clusters that come out with the same title are told apart by decade ("Rock · 70s", "Rock · 2010s") if their eras differ; otherwise the later slot is numbered.
-   - With no usable tags the title is "Daily Mix N", or "Library Mix N" during cold start, numbered by slot so it stays put.
-   - A slot keeps its title between weekly clusterings, so one album changing cluster never renames a mix. The subtitle is rebuilt daily from the artists with the most picks.
+   - **As built (2026-12-24), a name has to be true of the day's songs.** A genre tag is the title only if at least 80% of them carry it; of several, the one that sets the mix apart most. If the kind is known, the tag must be an exact one of that kind. Otherwise the title is the kind, "Metal". (Before, a quarter of the listening was enough, and "Metal" stood over a mix that was half something else.)
+   - **A title is at most 18 characters,** which is what fits a row of the 240-pixel screen. A second genre is added only if it too is on 80% of the songs and the pair fits; otherwise the first stands alone ("Folk", not "Folk · Singer-Son…").
+   - Two clusters that come out with the same title are told apart by decade ("Rock · 70s", "Rock · 2010s") if the middle of their songs differs; otherwise the later slot is numbered.
+   - With no usable tags and no kind the title is "Daily Mix N", or "Library Mix N" during cold start, numbered by slot so it stays put.
+   - A slot keeps its title between weekly clusterings as long as it is true, so one album changing cluster does not rename a mix. The subtitle is rebuilt daily from the artists with the most picks.
 7. Cutting the same tree one level deeper gives **sub-styles** for the calibration step below.
 
 Not chosen: HDBSCAN (cluster count uncontrollable), mixture models (random starts), Leiden on a graph (randomised, no verified Rust implementation). No published evidence compares clustering methods on one person's library, so the hysteresis margin and name stability are things to measure in replay.
@@ -361,6 +378,7 @@ for each cluster c, largest activation mass first:
 
 - **Kernel density instead of centroid distance** follows the real shape of the taste and stops the same "average" tracks winning daily.
 - **A candidate must resemble at least one seed** (similarity to its closest seed ≥ 0.2 on tag similarity). Unrelated music is never used as padding.
+- **It must be of the mix's kind (2026-12-24),** or could pass for it (§2.4), and it must fit the core: be at least 0.2 alike to 40% of the seeds, by their weight. For a song whose first kind is that of the mix, and where kinds are not known, 10% is enough. Before, one odd seed with 1% of the weight let in everything like itself. For this, two songs by one artist are compared by how they sound and not held alike for the name. A song that could pass for several mixes goes to the one it fits best. All of this holds for songs often played too.
 - **A pool that cannot fill its quota is made up from known music first.** The shortfall is filled from the Familiar, Filler and Rediscover pools under the normal caps, then with twice as many tracks allowed per album (the artist cap stays). Only what is still missing comes from Unheard beyond its quota. For a thin taste the artist cap is doubled too, as a last resort, and after that the mix is simply shorter.
 - **No artist has more than a third of the mix as it comes out** (rounded up; added 2026-12-19). The cap of 15% is a share of the planned 50 tracks, and a small library gives mixes of 10 to 25: on the owner's card 14 of 18 songs in the Rock mix were by one artist. What is beyond a third is taken out, the last picked first, which makes the mix shorter and not better filled: there is nothing else in that taste to put in. A duet counts towards the artist whose album it is on. A mix that ends with fewer than five tracks is not offered. If that leaves no mix at all (a listener of one artist, a handful of songs), neither rule is applied.
 - **Tracks that fit several clusters equally well are shared out between them** by track id. With tag-only similarity such ties are common: where everything is tagged "Rock", an unplayed album is exactly as close to every rock cluster, and giving them all to one cluster left the other mixes with nothing unheard.
@@ -415,7 +433,7 @@ Every pick stores `(reason code u8, reference id u24)`. The reference falls out 
 | DISCOVER_GAP | "An album by *artist* you don't have" |
 | DISCOVER_FRESH | "New release from *artist*" |
 
-**What v0 shows.** Now Playing has one line of about 24 characters for the reason, so the texts are shorter: "On repeat lately" · "Not played since Mar" (the year instead of the month once it is more than eleven months ago) · "New · artist you play" · "New · like *track*" · "New to you" · "Fits this mix". "Like *track*" is given only when that track has been played and is not the pick itself; in a mix built with no listening to go on (a Library Mix), where the seeds are a sample of unplayed tracks, the line is "New to you". The line appears for a track started from a mix and not for the same track started from an album or from Songs. With tag-only similarity every same-genre track is equally close to every seed, so "like *track*" usually names the mix's strongest track; it becomes meaningful with audio similarity.
+**What v0 shows.** Now Playing has one line of about 24 characters for the reason, so the texts are shorter: "On repeat lately" · "Not played since Mar" (the year instead of the month once it is more than eleven months ago) · "New · artist you play" · "New · like *track*" · "New to you" · "Fits this mix". "Like *track*" is given only when that track has been played and is not the pick itself; in a mix built with no listening to go on (a Library Mix), where the seeds are a sample of unplayed tracks, the line is "New to you". The line appears for a track started from a mix and not for the same track started from an album or from Songs. With tag-only similarity every same-genre track is equally close to every seed, so "like *track*" usually names the mix's strongest track; it becomes meaningful with audio similarity. Since 2026-12-24 the track named is the one most alike, and not the one that weighs most.
 
 ### 4.6 Cold start
 

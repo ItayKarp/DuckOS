@@ -13,7 +13,7 @@ use std::time::UNIX_EPOCH;
 
 use dacos_audio::{End, Played};
 use dacos_events::{Context, Daypart, Event, EventLog, Kind, Reader, Route};
-use dacos_ui_model::{PlayedFrom, Said};
+use dacos_ui_model::{PlayedFrom, Said, kinds};
 
 /// Plays from before this, on a clock that was never set, are logged all the
 /// same, marked, and the recommender does not date them.
@@ -92,9 +92,12 @@ pub fn feedback_for(track: u32, said: Said, time: u32, utc_offset_s: i32) -> Eve
         Said::HideArtist => Kind::HideArtist,
         Said::ShowArtist => Kind::UnhideArtist,
         Said::NotForMix(_) => Kind::NotForMix,
+        Said::SongIs(_) => Kind::SongIs,
+        Said::ArtistIs(_) => Kind::ArtistIs,
     };
     let (context, context_id) = match said {
         Said::NotForMix(slot) => (Context::Mix, slot),
+        Said::SongIs(kind) | Said::ArtistIs(kind) => (Context::None, kind.unwrap_or(0)),
         _ => (Context::None, 0),
     };
     let (daypart, weekend) = local_parts(time, utc_offset_s);
@@ -120,6 +123,8 @@ pub fn said(event: &Event) -> Option<(u32, Said)> {
         Kind::HideArtist => Said::HideArtist,
         Kind::UnhideArtist => Said::ShowArtist,
         Kind::NotForMix => Said::NotForMix(event.context_id),
+        Kind::SongIs => Said::SongIs((event.context_id > 0).then_some(event.context_id)),
+        Kind::ArtistIs => Said::ArtistIs((event.context_id > 0).then_some(event.context_id)),
         _ => return None,
     };
     Some((event.subject, said))
@@ -146,6 +151,8 @@ pub fn describe(event: &Event) -> String {
             Said::HideArtist => "its artist hidden".to_string(),
             Said::ShowArtist => "its artist shown again".to_string(),
             Said::NotForMix(slot) => format!("not for mix {slot}"),
+            Said::SongIs(kind) => format!("is {}", kinds::said(kind)),
+            Said::ArtistIs(kind) => format!("is by an artist who is {}", kinds::said(kind)),
         };
         return format!("track {track} {what}");
     }
@@ -393,6 +400,10 @@ mod tests {
             Said::HideArtist,
             Said::ShowArtist,
             Said::NotForMix(3),
+            Said::SongIs(Some(1)),
+            Said::SongIs(None),
+            Said::ArtistIs(Some(16)),
+            Said::ArtistIs(None),
         ];
         for said_now in all {
             let event = feedback_for(42, said_now, CLOCK_FLOOR + 100, 7_200);

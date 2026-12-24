@@ -10,7 +10,8 @@
 //! The network's weights are a file on the card, `.dacos/model`. Without it
 //! nothing is listened to, and the mixes are made from tags and listening
 //! alone. It is not part of DACOS: its licence is another
-//! (os/model/make.py).
+//! (os/model/make.py). The same goes for `.dacos/styles`, which tells what
+//! kinds of music the sounds are.
 
 // Off the player only the tests use most of this.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -19,11 +20,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use dacos_library::{LibIndex, Sounds};
+use dacos_library::{LibIndex, Sounds, Styles};
 use dacos_listen::{Heard, Listener};
 
 pub const MODEL: &str = "model";
 pub const SOUNDS: &str = "sounds";
+pub const STYLES: &str = "styles";
 
 /// The player has to be left alone for so long before it begins.
 const LEFT_ALONE: Duration = Duration::from_secs(60);
@@ -71,6 +73,15 @@ pub fn sounds(data: &Path) -> Sounds {
     Sounds::read(&data.join(SOUNDS)).unwrap_or_else(|why| {
         println!("sounds   how the songs sound cannot be read ({why})");
         Sounds::default()
+    })
+}
+
+/// What tells the kinds of music from how the songs sound. Without it the
+/// mixes go by the tags alone for that.
+pub fn styles(data: &Path) -> Styles {
+    Styles::read(&data.join(STYLES)).unwrap_or_else(|why| {
+        println!("sounds   the kinds of music cannot be read ({why})");
+        Styles::default()
     })
 }
 

@@ -188,6 +188,7 @@ Priority key: **P0** = needed for daily use, **P1** = soon after, **P2** = later
 | FR-MIX-5 | Works with tags and history only, before any audio analysis exists (v0). | P0 |
 | FR-MIX-6 | Works with zero history: Library Mixes from the whole collection. | P0 |
 | FR-MIX-7 | Feedback (skip, like, "not for this mix", hide) shapes the next refresh; "not for this mix" and hide act immediately. | P0 |
+| FR-MIX-13 | The listener can say what kind of music a song or an artist is. It goes before what DACOS works out, holds for good, and changes the day's mixes at once. | P1 |
 | FR-MIX-8 | With sidecars present: audio similarity, style-based mix names, and sequencing by tempo, energy arc and key. | P1 |
 | FR-MIX-9 | Each mix keeps its slot and name day to day. | P1 |
 | FR-MIX-10 | "Why this track?" explanation from the stored reason code. | P1 |

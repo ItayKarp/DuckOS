@@ -14,6 +14,12 @@ pub trait Similarity {
     fn track(&self, a: usize, b: usize) -> f32;
     /// Similarity of two albums, by album index.
     fn album(&self, a: usize, b: usize) -> f32;
+    /// Similarity of two tracks by what they are, whoever made them: that two
+    /// songs are by one artist, or on one album, does not make them alike.
+    /// Where there is nothing else to go by it is [`track`](Self::track).
+    fn alike(&self, a: usize, b: usize) -> f32 {
+        self.track(a, b)
+    }
 }
 
 /// Tag-only similarity (docs/recommendation-engine.md §2.4, starting values).
@@ -72,14 +78,9 @@ fn era_closeness(a: &Album, b: &Album, span: f32) -> f32 {
     (1.0 - f32::from(a.year.abs_diff(b.year)) / span).max(0.0)
 }
 
-impl Similarity for MetadataSimilarity<'_> {
-    fn track(&self, a: usize, b: usize) -> f32 {
-        if a == b || self.lib.album_of(a) == self.lib.album_of(b) {
-            return self.same_album;
-        }
-        if self.lib.artist_of(a) == self.lib.artist_of(b) {
-            return self.same_artist;
-        }
+impl MetadataSimilarity<'_> {
+    /// From the tags of two tracks alone.
+    fn tags(&self, a: usize, b: usize) -> f32 {
         let (ta, tb) = (&self.lib.tracks()[a], &self.lib.tracks()[b]);
         let mut s = 0.0;
         if ta.genres().any(|g| tb.genres().any(|h| h == g)) {
@@ -89,6 +90,18 @@ impl Similarity for MetadataSimilarity<'_> {
             s += self.same_decade;
         }
         s
+    }
+}
+
+impl Similarity for MetadataSimilarity<'_> {
+    fn track(&self, a: usize, b: usize) -> f32 {
+        if a == b || self.lib.album_of(a) == self.lib.album_of(b) {
+            return self.same_album;
+        }
+        if self.lib.artist_of(a) == self.lib.artist_of(b) {
+            return self.same_artist;
+        }
+        self.tags(a, b)
     }
 
     fn album(&self, a: usize, b: usize) -> f32 {
@@ -204,6 +217,19 @@ impl Similarity for BlendedSimilarity<'_> {
         let sound = sound.map_or(0.0, |cosine| self.track_sound * track_likeness(cosine));
         // Stays just under two tracks by one artist.
         (tags + coplay + sound).clamp(0.0, self.meta.same_artist - 0.01)
+    }
+
+    fn alike(&self, a: usize, b: usize) -> f32 {
+        if a == b || self.lib.artist_of(a) != self.lib.artist_of(b) {
+            return self.track(a, b);
+        }
+        match self.sound.and_then(|s| s.track(a, b)) {
+            Some(cosine) => {
+                let sound = self.track_sound * track_likeness(cosine);
+                (self.meta.tags(a, b) + sound).clamp(0.0, 1.0)
+            }
+            None => self.track(a, b),
+        }
     }
 
     fn album(&self, a: usize, b: usize) -> f32 {

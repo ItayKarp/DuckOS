@@ -52,8 +52,9 @@ pub const COLUMNS: [&str; 16] = [
 
 const META_PREFIX: &str = "#dacos-library";
 
-/// Last words of genre names that do not name a kind of music.
-const NOT_A_FAMILY: [&str; 1] = ["music"];
+/// Last words of genre names that do not name a kind of music: Trip Hop is no
+/// kind of Hip-Hop.
+const NOT_A_FAMILY: [&str; 2] = ["music", "hop"];
 
 /// One entry of the genre table.
 struct Genre {

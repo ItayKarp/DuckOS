@@ -44,6 +44,7 @@ pub mod equalizer;
 pub mod explained;
 pub mod input;
 pub mod keyboard;
+pub mod kinds;
 pub mod look;
 pub mod nav;
 pub mod order;

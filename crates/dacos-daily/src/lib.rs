@@ -23,10 +23,12 @@
 //!   can show real recommender output before any real data exists.
 //! * [`date`]: the little calendar arithmetic the above needs.
 
+pub mod corrections;
 pub mod covers;
 pub mod date;
 pub mod demo;
 pub mod job;
+pub mod kinds;
 pub mod names;
 pub mod today;
 pub mod view;

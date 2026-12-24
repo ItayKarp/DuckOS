@@ -5,21 +5,27 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use dacos_events::Event;
-use dacos_library::{Copies, LibIndex, LibTrack, Sounds};
+use dacos_library::{Copies, LibIndex, LibTrack, Sounds, Styles};
 use dacos_rec::{
     AlbumId, BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, DailyParams, Library, Reason,
-    ScoreParams, Scores, Slot, Sound, TrackId, build_daily,
+    ScoreParams, Scores, Slot, Sound, TrackId, build_daily, enough_for_a_mix,
 };
 
 use dacos_ui_model::Adventurousness;
 
+use crate::corrections::Corrections;
 use crate::date::DAY;
-use crate::names;
+use crate::kinds;
+use crate::names::{self, ToName};
 use crate::today::{Cluster, Inputs, Past, SavedMix, SavedPick, Today, Why};
 
 /// The day's mixes change at this local hour, so a late night still belongs
 /// to the day before (PRD FR-MIX-2).
 pub const DAY_STARTS_AT_HOUR: u32 = 4;
+
+/// Counted up whenever the rules by which the mixes are made change. Mixes
+/// and groups made by others are not kept, not even for the day.
+pub const RULES: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Params {
@@ -31,6 +37,8 @@ pub struct Params {
     pub recent_mixes: usize,
     /// How the songs sound, as far as DACOS has listened to them.
     pub sounds: Sounds,
+    /// What kinds of music those sounds are.
+    pub styles: Styles,
     /// Moves the split of `daily.mix`.
     pub adventurousness: Adventurousness,
 }
@@ -43,6 +51,7 @@ impl Default for Params {
             daily: DailyParams::default(),
             recent_mixes: 3,
             sounds: Sounds::default(),
+            styles: Styles::default(),
             adventurousness: Adventurousness::default(),
         }
     }
@@ -77,6 +86,9 @@ pub fn inputs_of(index: &LibIndex, events: &[Event], params: &Params) -> Inputs 
         library_tracks: index.tracks.iter().filter(|t| !t.missing).count() as u32,
         events: events.iter().filter(|e| !e.clock_untrusted).count() as u64,
         adventurousness: params.adventurousness,
+        rules: RULES,
+        styles: params.styles.network,
+        corrections: Corrections::read(index, events).mark(),
     }
 }
 
@@ -111,6 +123,18 @@ pub fn build(
     let sound = Sound::compute(&lib, params.sounds.numbers, |id| params.sounds.of(id));
     let sim = BlendedSimilarity::new(&lib, &coplay).with_sound(&sound);
 
+    let enough = |songs: &[usize]| enough_for_a_mix(&lib, songs, &params.daily);
+    // Not only what was said before today: it holds from the moment it is.
+    let corrections = Corrections::read(index, events);
+    let kinds = kinds::of_library(
+        index,
+        &lib,
+        &params.sounds,
+        &params.styles,
+        &corrections,
+        enough,
+    );
+
     // A saved result from a later day (the clock went back, or a preview of
     // another date) is not history.
     let prev = prev.filter(|p| p.day <= day);
@@ -119,7 +143,11 @@ pub fn build(
     // it is grouped again, and not only at the end of the week.
     let grouped_by = prev.map_or(0, |p| p.sounds);
     let heard = sound.known() as u32;
-    if heard > grouped_by + grouped_by / 4
+    let by_other_rules =
+        prev.is_some_and(|p| (p.inputs.rules, p.inputs.styles) != (RULES, params.styles.network));
+    // A kind may have got the songs for a mix by what the listener said.
+    let corrected = prev.is_some_and(|p| p.inputs.corrections != corrections.mark());
+    if (heard > grouped_by + grouped_by / 4 || by_other_rules || corrected)
         && let Some(state) = &mut prev_state
     {
         state.clustered_on = 0;
@@ -141,28 +169,44 @@ pub fn build(
         &lib,
         &scores,
         &sim,
+        &kinds,
         prev_state.as_ref(),
         &recent,
         day,
         &asked,
     );
 
-    // A slot keeps its title between full clusterings, so a mix does not
-    // change its name because one album moved.
-    let fresh = names::titles(&lib, &index.genre_names(), &scores, &daily.state);
+    // A slot keeps its title between full clusterings while it is true, so a
+    // mix does not change its name because a few songs are others.
+    let genre_names = index.genre_names();
+    let named: Vec<ToName> = daily
+        .mixes
+        .iter()
+        .filter(|mix| mix.slot != dacos_rec::NEW_MUSIC_SLOT)
+        .map(|mix| ToName {
+            slot: mix.slot,
+            kind: daily.kind_of(mix.slot),
+            songs: mix
+                .picks
+                .iter()
+                .filter_map(|p| lib.track_ix(p.track))
+                .collect(),
+        })
+        .collect();
+    let fresh = names::titles(&lib, &genre_names, daily.state.cold, &named);
     let title_of = |slot: u8| -> String {
+        if slot == dacos_rec::NEW_MUSIC_SLOT {
+            return names::NEW_MUSIC.to_string();
+        }
+        let Some(at) = named.iter().position(|m| m.slot == slot) else {
+            return names::fallback(slot, daily.state.cold);
+        };
         let kept = prev
             .filter(|p| !daily.reclustered && p.cold == daily.state.cold)
             .and_then(|p| p.mix(slot))
             .map(|m| m.title.clone())
-            .filter(|t| !t.is_empty());
-        kept.or_else(|| {
-            fresh
-                .iter()
-                .find(|(s, _)| *s == slot)
-                .map(|(_, t)| t.clone())
-        })
-        .unwrap_or_else(|| names::fallback(slot, daily.state.cold))
+            .filter(|t| !t.is_empty() && names::is_true(t, &lib, &genre_names, &named[at]));
+        kept.unwrap_or_else(|| fresh[at].clone())
     };
 
     let by_id: HashMap<TrackId, &LibTrack> = index.tracks.iter().map(|t| (t.id, t)).collect();

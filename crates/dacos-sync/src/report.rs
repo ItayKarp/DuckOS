@@ -108,6 +108,8 @@ fn feedback_name(kind: Kind) -> Option<&'static str> {
         Kind::HideArtist => "hide artist",
         Kind::UnhideArtist => "unhide artist",
         Kind::NotForMix => "not for this mix",
+        Kind::SongIs => "kind of a song",
+        Kind::ArtistIs => "kind of an artist",
         Kind::DiscoverSave => "discover: save",
         Kind::DiscoverDismiss => "discover: not for me",
         Kind::DiscoverGet => "discover: get it",

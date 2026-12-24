@@ -25,7 +25,7 @@
 //!   13      context        u8   low nibble: context kind; high nibble: experiment variant (0 = none)
 //!   14      env            u8   bits 0-1 output route · bits 2-3 daypart · bit 4 weekend
 //!                               bit 5 clock untrusted · bit 6 imported · bit 7 user started
-//!   15      context_id     u8   mix slot, playlist number, ...
+//!   15      context_id     u8   mix slot, playlist number, kind of music, ...
 //! ```
 //!
 //! # Compatibility rules
@@ -82,6 +82,12 @@ pub enum Kind {
     UnhideArtist,
     /// "Not for this mix": `context_id` is the mix slot.
     NotForMix,
+    /// What kind of music the song is, against what was made of it:
+    /// `context_id` is the number of the kind, 0 to go by the rest again.
+    SongIs,
+    /// The same of all songs of its artist, whom `subject` names as for
+    /// `HideArtist`.
+    ArtistIs,
     /// `subject` is a discovery pool item id.
     DiscoverSave,
     /// `subject` is a discovery pool item id.
@@ -114,6 +120,8 @@ impl Kind {
                 | Kind::HideArtist
                 | Kind::UnhideArtist
                 | Kind::NotForMix
+                | Kind::SongIs
+                | Kind::ArtistIs
         )
     }
 
@@ -132,6 +140,8 @@ impl Kind {
             Kind::HideArtist => 0x14,
             Kind::UnhideArtist => 0x15,
             Kind::NotForMix => 0x16,
+            Kind::SongIs => 0x17,
+            Kind::ArtistIs => 0x18,
             Kind::DiscoverSave => 0x20,
             Kind::DiscoverDismiss => 0x21,
             Kind::DiscoverGet => 0x22,
@@ -155,6 +165,8 @@ impl Kind {
             0x14 => Kind::HideArtist,
             0x15 => Kind::UnhideArtist,
             0x16 => Kind::NotForMix,
+            0x17 => Kind::SongIs,
+            0x18 => Kind::ArtistIs,
             0x20 => Kind::DiscoverSave,
             0x21 => Kind::DiscoverDismiss,
             0x22 => Kind::DiscoverGet,

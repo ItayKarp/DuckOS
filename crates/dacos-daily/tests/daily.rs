@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use dacos_daily::date::DAY;
 use dacos_daily::{Params, RefreshOptions, Today, build, catalog, demo, refresh};
-use dacos_events::Event;
+use dacos_events::{Event, Kind};
 use dacos_library::{LibIndex, Sounds};
 use dacos_rec::Pool;
 use dacos_ui_model::Adventurousness;
@@ -91,7 +91,8 @@ fn the_listeners_tastes_become_named_mixes() {
     let tracks = all_tracks(&today);
     assert_eq!(tracks.iter().collect::<HashSet<_>>().len(), tracks.len());
 
-    // The styles never played are in no mix.
+    // The styles never played are in no mix. There would be a place for one,
+    // but in months of listening they were not chosen once.
     for &track in &tracks {
         let genre = index.track(track).unwrap().genres[0].as_str();
         assert!(!["Ambient", "Post-Punk", "Techno"].contains(&genre));
@@ -382,12 +383,12 @@ fn music_that_is_like_nothing_else_is_left_out_of_the_mixes() {
             .all(|&t| !index.track(t).unwrap().artist.starts_with("Lone")),
     );
 
-    // Without the rule they are in the mixes.
+    // Nor are they without that rule: they are of other kinds of music.
     let mut forced = Params::default();
     forced.daily.cluster.min_link = 0.0;
     let before = build(&index, &[], None, NOON, 0, &forced);
     assert!(
-        all_tracks(&before)
+        !all_tracks(&before)
             .iter()
             .any(|&t| index.track(t).unwrap().artist.starts_with("Lone")),
     );
@@ -951,4 +952,222 @@ fn the_music_is_grouped_again_once_much_more_of_it_was_listened_to() {
         mixes.map(|m| (m.slot, first(&m.title))).collect()
     };
     assert_eq!(named(&whole), named(&first));
+}
+
+/// How a song sounds: how much there is in it of metal, of indie and of jazz.
+type Sounding = [i16; 3];
+const METAL: Sounding = [22_000, 0, 0];
+const INDIE: Sounding = [0, 22_000, 0];
+const JAZZ: Sounding = [0, 0, 22_000];
+
+/// What the owner's card has and what went wrong on it (2026-12-24): metal,
+/// a quiet band and Israeli singers, nearly all of it tagged "Rock". Metal is
+/// played most, and now and then something of the others.
+fn tagged_rock(days: u32) -> (LibIndex, Vec<Event>, Params) {
+    let mut tracks = Vec::new();
+    let mut sounds = dacos_library::Sounds::new(5, 3);
+    let mut add = |artist: &str, tag: &str, sound: Sounding, songs: u32| {
+        for n in 0..songs {
+            let id = tracks.len() as u32 + 1;
+            sounds.insert(id, &sound);
+            tracks.push(dacos_library::LibTrack {
+                id,
+                artist: artist.to_string(),
+                album: format!("{artist} {}", n / 4),
+                title: format!("{artist} {n}"),
+                disc: 1,
+                track: n as u16 + 1,
+                duration_s: 200,
+                year: 2001,
+                genres: vec![tag.to_string()],
+                ..dacos_library::LibTrack::default()
+            });
+        }
+    };
+    for (n, artist) in ["Anvil", "Bolt", "Chain", "Drill"].iter().enumerate() {
+        add(
+            artist,
+            if n < 2 { "Rock" } else { "Progressive Metal" },
+            METAL,
+            8,
+        );
+    }
+    for artist in ["Quiet", "Hush", "Lull", "Murmur"] {
+        add(artist, "Rock", INDIE, 8);
+    }
+    for artist in ["אבנר", "בועז", "גלעד", "דורון"] {
+        add(artist, "Rock", INDIE, 8);
+    }
+    for artist in ["Vee", "Wynn", "Yancey", "Zoot"] {
+        add(artist, "Jazz", JAZZ, 8);
+    }
+    let index = LibIndex::new(tracks);
+    let mut events = Vec::new();
+    for day in 1..=days {
+        let mut played: Vec<u32> = (0..5).map(|n| (day * 7 + n * 9) % 32).collect();
+        // One song of a quiet band and one of a singer between the loud ones.
+        played.push(32 + day % 4);
+        played.push(64 + day % 4);
+        for (n, ix) in played.into_iter().enumerate() {
+            let time = NOON - day * DAY + n as u32 * 200;
+            events.push(Event::play(ix + 1, time, 200, 200, Kind::Finished));
+        }
+    }
+    let params = Params {
+        sounds,
+        styles: dacos_library::Styles::one_each(5, &["Metal", "Indie", "Jazz"], &[0, 1, 2]),
+        ..Params::default()
+    };
+    (index, events, params)
+}
+
+fn artists_of(index: &LibIndex, today: &Today, title: &str) -> HashSet<String> {
+    let mix = today.mixes.iter().find(|m| m.title == title);
+    let mix = mix.unwrap_or_else(|| {
+        let titles: Vec<&str> = today.mixes.iter().map(|m| m.title.as_str()).collect();
+        panic!("no {title} in {titles:?}")
+    });
+    let artist = |id: u32| index.track(id).unwrap().artist.clone();
+    mix.picks.iter().map(|p| artist(p.track)).collect()
+}
+
+#[test]
+fn a_broad_tag_does_not_make_two_albums_one_taste() {
+    let (index, events, params) = tagged_rock(10);
+    let today = build(&index, &events, None, NOON, 0, &params);
+    let of = |title: &str| {
+        let mut artists: Vec<String> = artists_of(&index, &today, title).into_iter().collect();
+        artists.sort_unstable();
+        artists
+    };
+    assert_eq!(of("Metal"), ["Anvil", "Bolt", "Chain", "Drill"]);
+    assert_eq!(of("Indie"), ["Hush", "Lull", "Murmur", "Quiet"]);
+    assert_eq!(of("Israeli"), ["אבנר", "בועז", "גלעד", "דורון"]);
+    // Not played yet, and there is a place and enough of it.
+    assert_eq!(of("Jazz"), ["Vee", "Wynn", "Yancey", "Zoot"]);
+    assert_eq!(today.mixes.len(), 4);
+
+    // By the tags alone, as before, "Rock" is all one thing.
+    let deaf = Params {
+        styles: Default::default(),
+        sounds: Default::default(),
+        ..params
+    };
+    let before = build(&index, &events, None, NOON, 0, &deaf);
+    assert!(!before.mixes.iter().any(|m| m.title == "Indie"));
+}
+
+#[test]
+fn a_mix_is_shorter_rather_than_filled_with_another_kind() {
+    let (index, events, params) = tagged_rock(10);
+    let today = build(&index, &events, None, NOON, 0, &params);
+    // Four artists with eight songs each: 32 at most, where a mix has 50.
+    for mix in &today.mixes {
+        assert!(
+            (10..=32).contains(&mix.picks.len()),
+            "{}: {}",
+            mix.title,
+            mix.picks.len()
+        );
+        assert_eq!(
+            artists_of(&index, &today, &mix.title).len(),
+            4,
+            "{}",
+            mix.title
+        );
+    }
+}
+
+#[test]
+fn mixes_made_by_older_rules_are_made_anew_at_once() {
+    let (index, events, params) = tagged_rock(10);
+    let mut old = build(&index, &events, None, NOON, 0, &params);
+    assert_eq!(old.inputs.rules, dacos_daily::job::RULES);
+    assert_eq!(old.inputs.styles, 5);
+    let clusters = old.clusters.clone();
+
+    // As yesterday's rules left it: one group with everything in it.
+    old.inputs.rules = 0;
+    let all: Vec<u32> = clusters.iter().flat_map(|c| c.anchors.clone()).collect();
+    old.clusters.truncate(1);
+    old.clusters[0].anchors = all;
+    let old = Today::parse(&old.to_text()).unwrap();
+    assert_eq!((old.inputs.rules, old.inputs.styles), (0, 5));
+    let next = build(&index, &events, Some(&old), NOON + DAY, 0, &params);
+    assert_eq!(next.clustered_on, next.day);
+    assert_eq!(next.mixes.len(), 4);
+
+    // The day after they stand for their week again.
+    let later = build(&index, &events, Some(&next), NOON + 2 * DAY, 0, &params);
+    assert_eq!(later.clustered_on, next.clustered_on);
+}
+
+#[test]
+fn a_kind_that_was_never_chosen_in_a_long_time_has_no_mix() {
+    for (days, there) in [(10, true), (60, false)] {
+        let (index, events, params) = tagged_rock(days);
+        let today = build(&index, &events, None, NOON, 0, &params);
+        assert_eq!(
+            today.mixes.iter().any(|m| m.title == "Jazz"),
+            there,
+            "{days} days"
+        );
+        assert!(today.mixes.iter().any(|m| m.title == "Israeli"));
+    }
+}
+
+#[test]
+fn a_kind_that_was_tried_and_not_liked_has_no_mix() {
+    let (index, mut events, params) = tagged_rock(10);
+    for (n, song) in (97..=112).enumerate() {
+        let time = NOON - DAY - 60 * n as u32;
+        let mut tried = Event::play(song, time, 12, 200, Kind::Skipped);
+        tried.user_started = true;
+        events.push(tried);
+    }
+    events.sort_by_key(|e| e.time);
+    let today = build(&index, &events, None, NOON, 0, &params);
+    assert!(!today.mixes.iter().any(|m| m.title == "Jazz"));
+}
+
+#[test]
+fn what_the_listener_says_a_song_is_holds_at_once() {
+    let (index, mut events, params) = tagged_rock(10);
+    let today = build(&index, &events, None, NOON, 0, &params);
+    let of = |today: &Today, title: &str| artists_of(&index, today, title);
+    assert!(of(&today, "Metal").contains("Anvil"));
+
+    // "Anvil is Indie", said today, a minute after the mixes were made.
+    let number = |name: &str| {
+        let at = dacos_daily::kinds::NAMES.iter().position(|n| *n == name);
+        at.unwrap() as u8 + 1
+    };
+    let says = |song: u32, record: Kind, kind: &str| Event {
+        context_id: number(kind),
+        ..Event::feedback(song, NOON + 60, record)
+    };
+    events.push(says(1, Kind::ArtistIs, "Indie"));
+    let next = build(&index, &events, Some(&today), NOON + 120, 0, &params);
+    assert_ne!(next.inputs, today.inputs, "so that they are made again");
+    assert!(!of(&next, "Metal").contains("Anvil"));
+    assert!(of(&next, "Indie").contains("Anvil"), "however it sounds");
+    assert_eq!(Today::parse(&next.to_text()).unwrap(), next);
+
+    // The others have kept their places.
+    let slot =
+        |today: &Today, title: &str| today.mixes.iter().find(|m| m.title == title).unwrap().slot;
+    for title in ["Metal", "Indie", "Israeli"] {
+        assert_eq!(slot(&next, title), slot(&today, title), "{title}");
+    }
+
+    // One song of another band alone.
+    events.push(says(9, Kind::SongIs, "Israeli"));
+    let last = build(&index, &events, Some(&next), NOON + 180, 0, &params);
+    let has = |title: &str, id: u32| {
+        let mix = last.mixes.iter().find(|m| m.title == title).unwrap();
+        mix.picks.iter().any(|p| p.track == id)
+    };
+    assert!(!has("Metal", 9) && of(&last, "Metal").contains("Bolt"));
+    let israeli = of(&last, "Israeli");
+    assert!(israeli.len() >= 4 && !of(&last, "Indie").contains("Bolt"));
 }

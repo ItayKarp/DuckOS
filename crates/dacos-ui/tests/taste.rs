@@ -160,10 +160,47 @@ fn like_and_hide_by_touch() {
         panic!("the song's page is a list");
     };
     let titles: Vec<&str> = menu.rows.iter().map(|r| r.title.as_str()).collect();
-    assert_eq!(titles, ["Unlike", "Hide This Song", "Hide Costa Verde"]);
+    assert_eq!(
+        titles,
+        [
+            "Unlike",
+            "Kind of Music",
+            "Hide This Song",
+            "Hide Costa Verde"
+        ]
+    );
+
+    // What it is: the kinds, and for whom.
+    tap(&mut ui, row(1));
+    assert_eq!(page_title(&ui), "Kind of Music");
+    check(&ui, "taste_kinds", &mut failures);
+    tap(&mut ui, row(3));
+    check(&ui, "taste_kind_for", &mut failures);
+    // The rows have two lines here.
+    tap(&mut ui, (100.0, 150.0));
+    // On the song's page it says what it is now, and in passing.
+    assert_eq!(page_title(&ui), SONGS[0]);
+    check(&ui, "taste_kind_said", &mut failures);
+    let of = |ui: &Ui, song| ui.app().taste().kind_of(ui.app().catalog(), song);
+    assert!(
+        of(&ui, 1).is_some() && of(&ui, 1) == of(&ui, 4),
+        "of the artist"
+    );
+    for _ in 0..500 {
+        ui.advance(16);
+    }
+    check(&ui, "taste_menu_kind", &mut failures);
 
     // Hidden, the song is left at once for the next.
-    tap(&mut ui, row(1));
+    let Page::List(menu) = ui.app().page() else {
+        panic!("the song's page is a list");
+    };
+    // The focus is still on what was chosen last.
+    assert_eq!(menu.rows[menu.focus + 1].title, "Hide This Song");
+    ui.walk(Button::Next, Press::Short);
+    ui.advance(16);
+    ui.walk(Button::Play, Press::Short);
+    settle(&mut ui);
     assert_eq!(page_title(&ui), "Now Playing");
     assert_eq!(ui.app().player_state().track, Some(2));
 
@@ -199,9 +236,14 @@ fn like_and_hide_by_touch() {
     let Page::List(menu) = ui.app().page() else {
         panic!("the song's page is a list");
     };
-    // Under Play Next, Add to Queue and Like.
-    assert_eq!(menu.rows[3].title, "Show This Song");
-    tap(&mut ui, row(3));
+    // Under Play Next, Add to Queue, Like and Kind of Music.
+    assert_eq!(menu.rows[4].title, "Show This Song");
+    for _ in 0..4 {
+        ui.walk(Button::Next, Press::Short);
+        ui.advance(16);
+    }
+    ui.walk(Button::Play, Press::Short);
+    settle(&mut ui);
     assert_eq!(page_title(&ui), "Glass Season");
     let Page::List(album) = ui.app().page() else {
         panic!("an album is a list");

@@ -16,6 +16,7 @@
 //! clustered_on <day>
 //! sounds <songs whose sound was known then>
 //! inputs <library next_id> <library tracks> <events>
+//! rules <number of the rules> <the network of the table of styles> <mark of the corrections>
 //! cluster <slot> <track id> <track id> ...
 //! left_out <track id> <track id> ...
 //! mix <slot> <title> <subtitle>
@@ -93,6 +94,12 @@ pub struct Inputs {
     pub events: u64,
     /// How new they were asked to be.
     pub adventurousness: Adventurousness,
+    /// The rules they were made by ([`crate::job::RULES`]), and the network
+    /// whose table of styles there was. 0 in files from before either.
+    pub rules: u32,
+    pub styles: u32,
+    /// [`crate::corrections::Corrections::mark`]
+    pub corrections: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -190,6 +197,9 @@ impl Today {
         if i.adventurousness != Adventurousness::default() {
             let _ = writeln!(out, "adventurousness\t{}", i.adventurousness.word());
         }
+        if (i.rules, i.styles, i.corrections) != (0, 0, 0) {
+            let _ = writeln!(out, "rules\t{}\t{}\t{}", i.rules, i.styles, i.corrections);
+        }
         for c in &self.clusters {
             let _ = writeln!(out, "cluster\t{}\t{}", c.slot, ids(&c.anchors));
         }
@@ -264,6 +274,11 @@ impl Today {
                     let word = f.get(1).copied().unwrap_or("");
                     today.inputs.adventurousness =
                         Adventurousness::from_word(word).unwrap_or_default();
+                }
+                "rules" => {
+                    today.inputs.rules = num(1)? as u32;
+                    today.inputs.styles = num(2)? as u32;
+                    today.inputs.corrections = num(3).unwrap_or(0) as u32;
                 }
                 "cluster" => today.clusters.push(Cluster {
                     slot: num(1)? as u8,
@@ -356,6 +371,9 @@ mod tests {
                 library_tracks: 1_250,
                 events: 2_711,
                 adventurousness: Adventurousness::Familiar,
+                rules: 2,
+                styles: 7,
+                corrections: 11,
             },
             clusters: vec![
                 Cluster {

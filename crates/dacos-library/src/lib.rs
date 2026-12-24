@@ -21,9 +21,11 @@ pub mod libindex;
 pub mod normalize;
 pub mod scan;
 pub mod sounds;
+pub mod styles;
 pub mod tags;
 
 pub use copies::Copies;
 pub use libindex::{LibIndex, LibTrack};
 pub use scan::{ScanOptions, ScanReport, scan, take_in};
 pub use sounds::Sounds;
+pub use styles::Styles;

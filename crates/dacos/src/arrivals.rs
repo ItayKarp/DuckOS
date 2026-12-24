@@ -7,7 +7,8 @@
 //!
 //! The same thread builds the mixes of a new day, at 04:00 or as soon after it
 //! as the player is awake and its clock is right, and those of the same day
-//! again when Settings asks for more or less new music in them.
+//! again when Settings asks for more or less new music in them, or the
+//! listener has said what kind of music a song is.
 //!
 //! It looks through the whole card when Settings asks for it, for songs that
 //! were copied there, or taken away.
@@ -20,7 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -61,6 +62,10 @@ pub struct Library {
     pub ahead: Arc<AtomicI32>,
     /// How new the mixes are to be, as Settings has it now.
     pub asked: Arc<Mutex<Adventurousness>>,
+    /// Counted up when the listener has said what a song is, once that is in
+    /// the log; and how many of them the mixes have.
+    pub corrected: Arc<AtomicU32>,
+    pub corrections: u32,
 }
 
 /// The library with new songs in it, or a new day's mixes.
@@ -197,17 +202,21 @@ impl Library {
         *self.asked.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Settings has asked for other mixes than there are. With a clock that
+    /// Settings has asked for other mixes than there are, or a song was said
+    /// to be of another kind. With a clock that
     /// has lost the time the last ones stay, and this waits for it.
     pub(crate) fn is_asked_otherwise(&self, now: u32) -> bool {
         let kept = now < CLOCK_FLOOR && self.today.built_at >= CLOCK_FLOOR;
-        !kept && self.asked() != self.today.inputs.adventurousness
+        let corrected = self.corrected.load(Ordering::Relaxed) != self.corrections;
+        !kept && (corrected || self.asked() != self.today.inputs.adventurousness)
     }
 
     /// Builds the mixes of the day it is, from all that was heard before it.
     /// Without the library or the log, those there are stay. Nothing if they
     /// come out as they were.
     pub(crate) fn mixes_again(&mut self, now: u32) -> Result<Option<News>, String> {
+        // Before the log is read: what is said from here on is for the next time.
+        let corrected = self.corrected.load(Ordering::Relaxed);
         let index = LibIndex::read(&self.file)?;
         let events = playlog::read(&self.data.join("events.log"))?;
         let offset = self.ahead.load(Ordering::Relaxed);
@@ -215,6 +224,7 @@ impl Library {
         println!("  the mixes again, {}", asked.word());
         let today = todays_mixes(&index, &events, &self.data, now, offset, asked);
         drop(events);
+        self.corrections = corrected;
         let before = std::mem::replace(&mut self.today, today);
         let mixes = if before.day != self.today.day {
             Mixes::NewDay
@@ -448,6 +458,8 @@ mod tests {
             ids: Ids::default(),
             ahead: Arc::default(),
             asked: Arc::default(),
+            corrected: Arc::default(),
+            corrections: 0,
         };
         (music, index, library)
     }
@@ -785,6 +797,8 @@ mod tests {
             ids: Ids::default(),
             ahead: Arc::default(),
             asked: Arc::default(),
+            corrected: Arc::default(),
+            corrections: 0,
         };
         let shown = begin(&mut library, &index, 0);
         drop(index);

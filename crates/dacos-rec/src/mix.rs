@@ -10,6 +10,7 @@
 //! v0 orders a mix by anchors and artist spacing only. Tempo, energy and key
 //! sequencing arrive with the audio features in v1.
 
+use crate::kinds::{Kind, Kinds, NO_KIND};
 use crate::library::{ArtistId, Library, TrackId};
 use crate::rng::{self, Rng};
 use crate::scores::{Scores, TrackScore};
@@ -36,6 +37,12 @@ pub struct MixParams {
     /// padding. Measured against the closest seed, not the average, because a
     /// cluster can hold several styles and a track only has to fit one.
     pub min_similarity: f32,
+    /// … and to so large a share of the seeds, by their weight, that it fits
+    /// the mix and not one odd song of it …
+    pub min_fit: f32,
+    /// … or to this share, if it is of the mix's kind before all others, or
+    /// nothing is known of the kinds.
+    pub min_fit_of_kind: f32,
     /// Top tracks of a cluster that define its taste.
     pub seeds: usize,
     /// Candidates kept per cluster after ranking by taste: this many heard
@@ -95,6 +102,8 @@ impl Default for MixParams {
             unheard_floor: 0.15,
             kappa: 4.0,
             min_similarity: 0.2,
+            min_fit: 0.4,
+            min_fit_of_kind: 0.1,
             seeds: 60,
             shortlist: 1500,
             noise: 0.1,
@@ -150,7 +159,7 @@ impl MixParams {
         (self.size - unheard - rediscover, rediscover, unheard)
     }
 
-    fn artist_cap(&self) -> usize {
+    pub(crate) fn artist_cap(&self) -> usize {
         self.artist_cap_min
             .max((self.size as f32 * self.artist_cap_share) as usize)
     }
@@ -206,6 +215,8 @@ pub struct ClusterInput<'a> {
     pub slot: u8,
     /// Album indices in the cluster.
     pub albums: &'a [u32],
+    /// The kind of music the mix is of, if that is known.
+    pub kind: Kind,
 }
 
 struct Cand {
@@ -229,6 +240,8 @@ struct Assigned {
     best_seed: u32,
     /// Similarity to the closest seed.
     nearest: f32,
+    /// Share of the seeds it is like, by weight, is large enough.
+    fits: bool,
 }
 
 const NO_CLUSTER: u8 = u8::MAX;
@@ -246,10 +259,12 @@ fn is_unheard(t: &TrackScore) -> bool {
 ///
 /// `recent` lists, per slot, the tracks of that slot's last few mixes. `day`
 /// seeds all randomness: the same inputs on the same day give the same mixes.
+#[allow(clippy::too_many_arguments)]
 pub fn build_mixes<S: Similarity>(
     lib: &Library,
     scores: &Scores,
     sim: &S,
+    kinds: &Kinds,
     clusters: &[ClusterInput<'_>],
     recent: &[(u8, Vec<TrackId>)],
     day: u32,
@@ -268,11 +283,20 @@ pub fn build_mixes<S: Similarity>(
     }
     let hidden: Vec<bool> = (0..n).map(|ix| scores.is_hidden(lib, ix)).collect();
 
+    // A song may be in a mix of its kind. Of one whose kind is not known the
+    // same goes for the mixes of which it is not known either.
+    let may_be_in = |ix: usize, kind: Kind| match kind {
+        NO_KIND => kinds.song(ix).main == NO_KIND,
+        kind => kinds.song(ix).is(kind),
+    };
+
     // 1. Seeds: the tracks that define each cluster's taste, with weights summing to 1.
     let mut members: Vec<Vec<u32>> = vec![Vec::new(); clusters.len()];
     for ix in 0..n {
         let c = album_cluster[lib.album_of(ix)];
-        if c != NO_CLUSTER && !hidden[ix] {
+        // A song of another kind does not speak for the mix, though its album
+        // is in it.
+        if c != NO_CLUSTER && !hidden[ix] && may_be_in(ix, clusters[c as usize].kind) {
             members[c as usize].push(ix as u32);
         }
     }
@@ -291,7 +315,8 @@ pub fn build_mixes<S: Similarity>(
             cluster: NO_CLUSTER,
             taste: 0.0,
             best_seed: 0,
-            nearest: 0.0
+            nearest: 0.0,
+            fits: false,
         };
         n
     ];
@@ -300,31 +325,58 @@ pub fn build_mixes<S: Similarity>(
         if hidden[ix] {
             continue;
         }
-        // A track on a clustered album stays with its album.
-        let home = album_cluster[lib.album_of(ix)];
+        // A track on a clustered album stays with its album. A song that may
+        // be in mixes of several kinds goes where it fits best of them, and
+        // its album only says which of two mixes of one kind it is for.
+        let mut home = album_cluster[lib.album_of(ix)];
+        if home != NO_CLUSTER && !may_be_in(ix, clusters[home as usize].kind) {
+            home = NO_CLUSTER;
+        }
         options.clear();
         for (c, cluster_seeds) in seeds.iter().enumerate() {
-            if home != NO_CLUSTER && home as usize != c {
+            let kind = clusters[c].kind;
+            let elsewhere = home != NO_CLUSTER
+                && home as usize != c
+                && (kind == NO_KIND || clusters[home as usize].kind == kind);
+            if elsewhere || !may_be_in(ix, kind) {
                 continue;
             }
             let mut taste = 0.0f32;
-            let mut top = (0u32, 0.0f32);
+            // The song it is most like by what it is, itself aside: the one to name.
+            let mut top = (0u32, -1.0f32);
             let mut nearest = 0.0f32;
+            // Weight of the other seeds, and of those among them it is like.
+            let (mut others, mut like) = (0.0f32, 0.0f32);
             for &(seed, weight) in cluster_seeds {
                 let s = sim.track(ix, seed as usize).clamp(0.0, 1.0);
                 let term = weight * lut[(s * 255.0 + 0.5) as usize];
                 taste += term;
                 nearest = nearest.max(s);
-                if term > top.1 {
-                    top = (seed, term);
+                if seed as usize == ix {
+                    continue;
+                }
+                let alike = sim.alike(ix, seed as usize);
+                others += weight;
+                if alike >= params.min_similarity {
+                    like += weight;
+                }
+                if alike > top.1 {
+                    top = (seed, alike);
                 }
             }
+            let least = if kinds.song(ix).main == kind {
+                params.min_fit_of_kind
+            } else {
+                params.min_fit
+            };
+            let said = kinds.song(ix).said;
             if taste > 0.0 {
                 options.push(Assigned {
                     cluster: c as u8,
                     taste,
                     best_seed: top.0,
-                    nearest,
+                    nearest: if said { 1.0 } else { nearest },
+                    fits: said || like >= least * others,
                 });
             }
         }
@@ -369,7 +421,7 @@ pub fn build_mixes<S: Similarity>(
             min_size: 1,
             ..params.clone()
         };
-        return build_mixes(lib, scores, sim, clusters, recent, day, &params);
+        return build_mixes(lib, scores, sim, kinds, clusters, recent, day, &params);
     }
     mixes.sort_by_key(|m| m.slot);
     mixes
@@ -443,7 +495,7 @@ fn build_one<S: Similarity>(
         .iter()
         .enumerate()
         .filter(|&(ix, a)| {
-            if a.cluster != cluster || a.nearest < params.min_similarity {
+            if a.cluster != cluster || a.nearest < params.min_similarity || !a.fits {
                 return false;
             }
             let t = &scores.tracks[ix];

@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -83,6 +83,8 @@ pub struct RealPlayer {
     /// Which of them it was last seen to play.
     round_seen: u64,
     log: Option<PlayLog>,
+    /// Counted up for what has the mixes made again ([`Library::corrected`]).
+    corrected: Arc<AtomicU32>,
     /// How long until what could not be written to it is tried again.
     log_again_ms: Option<u32>,
     /// Seconds local time is ahead of UTC: it follows the clock.
@@ -203,6 +205,7 @@ impl RealPlayer {
             rounds: VecDeque::new(),
             round_seen: 0,
             log: None,
+            corrected: Arc::default(),
             log_again_ms: None,
             ahead: Arc::default(),
             order: Arc::default(),
@@ -415,6 +418,12 @@ impl RealPlayer {
         self
     }
 
+    /// Counts what is said of the kinds of songs, for the mixes.
+    pub fn counting(mut self, corrected: Arc<AtomicU32>) -> RealPlayer {
+        self.corrected = corrected;
+        self
+    }
+
     /// Writes every play to `log` from here on.
     pub fn logging_to(mut self, log: PlayLog, ahead: Arc<AtomicI32>) -> RealPlayer {
         self.log = Some(log);
@@ -435,6 +444,9 @@ impl RealPlayer {
         if written.is_ok() {
             println!("  logged: {}", playlog::describe(&event));
         }
+        if matches!(said, Said::SongIs(_) | Said::ArtistIs(_)) {
+            self.corrected.fetch_add(1, Ordering::Relaxed);
+        }
         self.log_went(written);
     }
 
@@ -445,6 +457,7 @@ impl RealPlayer {
             Ok(()) => {
                 if self.log_again_ms.take().is_some() {
                     println!("  the listening log can be written again; it has what waited");
+                    self.corrected.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Err(why) => {
@@ -1111,6 +1124,7 @@ pub fn todays_mixes(
     let started = Instant::now();
     let params = Params {
         sounds: crate::listening::sounds(data),
+        styles: crate::listening::styles(data),
         adventurousness: asked,
         ..Params::default()
     };
@@ -1303,7 +1317,10 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
                 asked: Arc::new(Mutex::new(adventurousness(
                     &data_folder(options).join(HOW_NEW),
                 ))),
+                corrected: Arc::default(),
+                corrections: 0,
             };
+            let corrected = library.corrected.clone();
             let asked = library.asked.clone();
             let shown = arrivals::begin(&mut library, &index, now);
             // Set by the radio code while headphones are connected; read by
@@ -1368,7 +1385,7 @@ pub fn run(options: &Options) -> Result<crate::fbdemo::Report, String> {
             service.send(Request::Equalizer(equalizer.curve()));
             let mut player = RealPlayer::new(service, paths_of(&index, &options.music));
             if let Some(log) = log {
-                player = player.logging_to(log, ahead);
+                player = player.logging_to(log, ahead).counting(corrected);
             }
             player = player.remembering_mode(data_folder(options).join("play-mode"));
             if index_kept {
@@ -3133,6 +3150,8 @@ mod tests {
             ids: Ids::default(),
             ahead: Arc::default(),
             asked: Arc::default(),
+            corrected: Arc::default(),
+            corrections: 0,
         };
         assert!(!library.is_new_day(lost));
         assert!(!library.is_new_day(evening + 60), "it was not off for long");
@@ -3172,6 +3191,8 @@ mod tests {
             ids: Ids::default(),
             ahead: Arc::default(),
             asked: Arc::default(),
+            corrected: Arc::default(),
+            corrections: 0,
         };
         assert!(!library.is_asked_otherwise(evening + 60));
 
@@ -3196,6 +3217,60 @@ mod tests {
         *library.asked.lock().unwrap() = adventurousness(&how_new);
         library.mixes_again(evening + 180).unwrap().unwrap();
         assert_eq!(library.today.mixes, first.mixes);
+        let _ = std::fs::remove_dir_all(data.parent().unwrap());
+    }
+
+    #[test]
+    fn mixes_are_made_again_at_once_when_a_song_is_said_to_be_another_kind() {
+        let index = dacos_daily::demo::library();
+        let data = folder("run-kinds").join(".dacos");
+        let evening = 1_797_976_800;
+        std::fs::create_dir_all(&data).unwrap();
+        let mut log = PlayLog::open(&data.join("events.log")).unwrap();
+        for event in &dacos_daily::demo::history(&index, evening) {
+            log.write(event).unwrap();
+        }
+        let first = start_from(index.clone(), true, &data, evening, 0).today;
+        let file = data.join("library.tsv");
+        index.write(&file).unwrap();
+        let mut library = Library {
+            music: data.clone(),
+            file,
+            data: data.clone(),
+            today: first.clone(),
+            ids: Ids::default(),
+            ahead: Arc::default(),
+            asked: Arc::default(),
+            corrected: Arc::default(),
+            corrections: 0,
+        };
+        let service = Service::spawn(
+            || Ok(Box::new(Quiet) as Box<dyn Output>),
+            Volume::new(20, 40),
+        );
+        let mut player = RealPlayer::new(service, HashMap::new())
+            .logging_to(log, Arc::default())
+            .counting(library.corrected.clone());
+
+        // A like is for tomorrow. What a song is holds from now on.
+        let mix = &first.mixes[0];
+        let song = mix.picks[0].track;
+        player.tell(song, Said::Like);
+        assert!(!library.is_asked_otherwise(evening + 60));
+        player.tell(song, Said::SongIs(Some(13)));
+        assert!(library.is_asked_otherwise(evening + 60));
+        library.mixes_again(evening + 60).unwrap().unwrap();
+        assert!(!library.is_asked_otherwise(evening + 90), "once");
+        let there = |today: &Today| {
+            let mix = today.mix(mix.slot).unwrap();
+            mix.picks.iter().any(|p| p.track == song)
+        };
+        assert!(there(&first) && !there(&library.today));
+
+        // At the next start it is still so, and the interface knows it.
+        let start = start_from(index.clone(), true, &data, evening + 120, 0);
+        assert_eq!(start.today, library.today);
+        assert!(start.said.contains(&(song, Said::SongIs(Some(13)))));
         let _ = std::fs::remove_dir_all(data.parent().unwrap());
     }
 

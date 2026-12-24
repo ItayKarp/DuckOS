@@ -19,7 +19,7 @@ use dacos_rec::mix::Pool;
 use dacos_rec::reward::classify_all;
 use dacos_rec::rng::{self, Rng};
 use dacos_rec::{
-    BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, DailyParams, Library,
+    BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, DailyParams, Kinds, Library,
     MetadataSimilarity, Mix, Outcome, ScoreParams, Scores, Similarity, TrackId, build_daily,
 };
 
@@ -325,6 +325,7 @@ pub fn replay(lib: &Library, events: &[Event], options: &ReplayOptions) -> Resul
             lib,
             &scores,
             &sim,
+            &Kinds::none(),
             state.as_ref(),
             &recent_flat,
             date / DAY,

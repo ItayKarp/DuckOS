@@ -37,6 +37,11 @@ pub struct ClusterParams {
     /// tags, and listening that shows no pattern), a few loose groups of
     /// the listener's music are worth more than a few tiny strict ones.
     pub min_covered_share: f32,
+    /// Free slots go to kinds of music with at least this many songs for a
+    /// mix, counting no more of an artist than a mix may have …
+    pub spare_songs: usize,
+    /// … by at least this many artists.
+    pub spare_artists: usize,
 }
 
 impl Default for ClusterParams {
@@ -52,6 +57,8 @@ impl Default for ClusterParams {
             unseen_mass_share: 0.25,
             min_link: 0.12,
             min_covered_share: 0.5,
+            spare_songs: 20,
+            spare_artists: 4,
         }
     }
 }

@@ -9,8 +9,9 @@ use std::io::Cursor;
 use dacos_events::{Context, Event, Kind, Reader, Writer};
 use dacos_rec::rng::Rng;
 use dacos_rec::{
-    BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, Daily, DailyParams, Library,
-    MetadataSimilarity, Mix, NEW_MUSIC_SLOT, Pool, Reason, ScoreParams, Scores, Track, build_daily,
+    BlendedSimilarity, ClusterState, CoPlay, CoPlayParams, Daily, DailyParams, Kinds, Library,
+    MetadataSimilarity, Mix, NEW_MUSIC_SLOT, OfSong, Pool, Reason, ScoreParams, Scores, Similarity,
+    Track, build_daily, enough_for_a_mix,
 };
 
 const NOW: u32 = 1_800_000_000;
@@ -100,7 +101,16 @@ fn run(lib: &Library, events: Vec<Event>, prev: Option<&ClusterState>, day: u32)
     let now = day * DAY + DAY / 2;
     let scores = Scores::compute(lib, events, now, &ScoreParams::default());
     let sim = MetadataSimilarity::new(lib);
-    build_daily(lib, &scores, &sim, prev, &[], day, &DailyParams::default())
+    build_daily(
+        lib,
+        &scores,
+        &sim,
+        &Kinds::none(),
+        prev,
+        &[],
+        day,
+        &DailyParams::default(),
+    )
 }
 
 fn all_tracks(mixes: &[Mix]) -> Vec<u32> {
@@ -272,7 +282,16 @@ fn a_short_shortlist_does_not_crowd_out_unheard_tracks() {
     let sim = MetadataSimilarity::new(&lib);
     let mut params = DailyParams::default();
     params.mix.shortlist = 60;
-    let daily = build_daily(&lib, &scores, &sim, None, &[], TODAY, &params);
+    let daily = build_daily(
+        &lib,
+        &scores,
+        &sim,
+        &Kinds::none(),
+        None,
+        &[],
+        TODAY,
+        &params,
+    );
     assert!(!daily.mixes.is_empty());
     for mix in &daily.mixes {
         let unheard = mix.picks.iter().filter(|p| p.pool == Pool::Unheard).count();
@@ -477,7 +496,16 @@ fn recent_mixes_limit_repeats() {
     let scores = Scores::compute(&lib, events, now, &ScoreParams::default());
     let sim = MetadataSimilarity::new(&lib);
     let params = DailyParams::default();
-    let first = build_daily(&lib, &scores, &sim, None, &[], TODAY, &params);
+    let first = build_daily(
+        &lib,
+        &scores,
+        &sim,
+        &Kinds::none(),
+        None,
+        &[],
+        TODAY,
+        &params,
+    );
 
     // Same day, same scores, but told that this exact mix was just served.
     let recent: Vec<(u8, Vec<u32>)> = first
@@ -489,6 +517,7 @@ fn recent_mixes_limit_repeats() {
         &lib,
         &scores,
         &sim,
+        &Kinds::none(),
         Some(&first.state),
         &recent,
         TODAY,
@@ -855,7 +884,16 @@ fn run_blended(lib: &Library, events: &[Event], prev: Option<&ClusterState>, day
         &CoPlayParams::default(),
     );
     let sim = BlendedSimilarity::new(lib, &coplay);
-    build_daily(lib, &scores, &sim, prev, &[], day, &DailyParams::default())
+    build_daily(
+        lib,
+        &scores,
+        &sim,
+        &Kinds::none(),
+        prev,
+        &[],
+        day,
+        &DailyParams::default(),
+    )
 }
 
 #[test]
@@ -1007,6 +1045,7 @@ fn large_library_timing() {
         &lib,
         &scores,
         &sim,
+        &Kinds::none(),
         None,
         &[],
         TODAY,
@@ -1209,4 +1248,91 @@ fn a_card_just_filled_is_not_new_music() {
     let daily = run(&Library::new(tracks), history(7, 2), None, TODAY);
     assert!(new_music(&daily).is_none());
     assert!(!daily.mixes.is_empty());
+}
+
+/// Songs are alike if they are of one group, whatever album they are on.
+struct Alike(Vec<u32>);
+
+impl Similarity for Alike {
+    fn track(&self, a: usize, b: usize) -> f32 {
+        if self.0[a] == self.0[b] { 0.6 } else { 0.0 }
+    }
+    fn album(&self, a: usize, b: usize) -> f32 {
+        // The albums of ten songs each; the odd one is held to be like the
+        // rest, as a tag in common made it.
+        let of = |album: usize| self.0[album * 10];
+        if of(a) == of(b) || a.max(b) <= 5 {
+            0.6
+        } else {
+            0.0
+        }
+    }
+}
+
+#[test]
+fn one_odd_album_does_not_open_the_mix_to_its_neighbours() {
+    // Albums 0 to 4 are the mix, 5 is the odd one in it, 6 to 9 are like the
+    // odd one only. All could pass for the kind, and those last four are
+    // another before all else.
+    let track = |id: u32| Track {
+        id: id + 1,
+        artist: id / 10,
+        album: id / 10,
+        genres: [0; 3],
+        year: 0,
+        duration_s: 240,
+        added: NOW - 400 * DAY,
+        hidden: false,
+    };
+    let lib = Library::new((0..100).map(track).collect());
+    let sim = Alike((0..100).map(|n| u32::from(n >= 50)).collect());
+    let song = |n: u32| OfSong::new(if n < 60 { 1 } else { 2 }, [1]);
+    let mut events = Vec::new();
+    for day in 2..30u32 {
+        for n in 0..6u32 {
+            let at = if n < 5 { n * 10 + day % 5 } else { 50 };
+            if n < 5 || day == 3 {
+                let time = NOW - day * DAY + n * 300;
+                events.push(Event::play(at + 1, time, 240, 240, Kind::Finished));
+            }
+        }
+    }
+    let scores = Scores::compute(&lib, events, NOW, &ScoreParams::default());
+    let neighbours = |min_fit: f32| {
+        let mut params = DailyParams::default();
+        params.mix.min_fit = min_fit;
+        params.cluster.max_clusters = 1;
+        params.cluster.min_clusters = 1;
+        let kinds = Kinds::new(&lib, (0..100).map(song).collect());
+        let daily = build_daily(&lib, &scores, &sim, &kinds, None, &[], NOW / DAY, &params);
+        let mix = daily
+            .mixes
+            .iter()
+            .find(|m| daily.kind_of(m.slot) == 1)
+            .unwrap();
+        assert!(mix.picks.iter().any(|p| p.track <= 50));
+        mix.picks.iter().filter(|p| p.track > 60).count()
+    };
+    assert_eq!(neighbours(DailyParams::default().mix.min_fit), 0);
+    assert!(neighbours(0.0) > 5, "this is what the rule keeps out");
+}
+
+#[test]
+fn songs_with_too_few_artists_get_no_mix_of_their_own() {
+    let lib = library();
+    let params = DailyParams::default();
+    let of = |artists: std::ops::Range<usize>| -> Vec<usize> {
+        (0..lib.len())
+            .filter(|&ix| artists.contains(&lib.credited_artist_of(ix)))
+            .collect()
+    };
+    assert!(enough_for_a_mix(&lib, &of(0..4), &params));
+    assert!(
+        !enough_for_a_mix(&lib, &of(0..3), &params),
+        "120 songs, but by three"
+    );
+    assert!(
+        !enough_for_a_mix(&lib, &[0, 40, 80, 120], &params),
+        "four songs"
+    );
 }

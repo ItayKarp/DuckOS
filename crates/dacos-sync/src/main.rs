@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dacos_daily::date::parse_date;
 use dacos_daily::{Params, RefreshOptions, demo, refresh};
 use dacos_events::{Event, Reader, Writer};
-use dacos_library::{ScanOptions, Sounds, scan};
+use dacos_library::{ScanOptions, Sounds, Styles, scan};
 use dacos_rec::RewardParams;
 use dacos_sync::history::{self, Play, Source};
 use dacos_sync::import::{ImportOptions, ImportReport, import, library_from_plays};
@@ -42,8 +42,8 @@ USAGE
       Skip rates and listening time from an event log.
 
   dacos-sync mixes [--library <library.tsv> [--events <events.log>...]]
-                   [--state <today.tsv>] [--sounds <sounds>] [--date YYYY-MM-DD]
-                   [--utc-offset <hours>]
+                   [--state <today.tsv>] [--sounds <sounds> [--styles <styles>]]
+                   [--date YYYY-MM-DD] [--utc-offset <hours>]
       Print today's mixes with the reason for every track. With --state the
       mixes are kept in that file until tomorrow (the simulator reads the same
       file); --force builds them again. --date shows another day and saves
@@ -76,6 +76,7 @@ struct Args {
     json: Option<PathBuf>,
     state: Option<PathBuf>,
     sounds: Option<PathBuf>,
+    styles: Option<PathBuf>,
     date: Option<String>,
     utc_offset_hours: f32,
     weeks: Option<usize>,
@@ -113,6 +114,7 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--json" => args.json = Some(value("a file")?.into()),
             "--state" => args.state = Some(value("a file")?.into()),
             "--sounds" => args.sounds = Some(value("a file")?.into()),
+            "--styles" => args.styles = Some(value("a file")?.into()),
             "--date" => args.date = Some(value("a date")?),
             "--utc-offset" => args.utc_offset_hours = number(value("hours")?)?,
             "--weeks" => args.weeks = Some(number(value("a number")?)? as usize),
@@ -479,6 +481,10 @@ fn run_mixes(args: &Args) -> Result<(), String> {
             sounds: match &args.sounds {
                 Some(path) => Sounds::read(path)?,
                 None => Sounds::default(),
+            },
+            styles: match &args.styles {
+                Some(path) => Styles::read(path)?,
+                None => Styles::default(),
             },
             ..Params::default()
         },

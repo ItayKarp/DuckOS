@@ -5,9 +5,10 @@
 //! so that tomorrow's mixes follow it. This is the interface's own copy, for
 //! the heart on Now Playing, the greyed rows, and the queues it makes today.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::catalog::{ArtistId, Catalog, TrackId};
+use crate::kinds::is_led_by;
 
 /// Something said about a song, or about its artist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +22,11 @@ pub enum Said {
     ShowArtist,
     /// The song is not to come up in this mix again.
     NotForMix(u8),
+    /// The kind of music it is, by its number in [`crate::kinds`]; `None` is
+    /// for DACOS to go by itself again.
+    SongIs(Option<u8>),
+    /// The same of all songs of its artist.
+    ArtistIs(Option<u8>),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -31,6 +37,21 @@ pub struct Taste {
     hidden_artists: HashSet<ArtistId>,
     /// (mix slot, song).
     not_for_mix: HashSet<(u8, TrackId)>,
+    /// What songs and artists were said to be.
+    songs_are: HashMap<TrackId, u8>,
+    artists_are: HashMap<ArtistId, u8>,
+}
+
+/// Whose song it is when a kind is said of the artist: the album's, if the
+/// song's own begins with that name ("Costa Verde, Mira Lund"), or else the
+/// song's. The job that makes the mixes has the same rule
+/// (`dacos_daily::corrections`).
+pub fn artist_of(catalog: &Catalog, track: TrackId) -> Option<ArtistId> {
+    let song = catalog.track(track)?;
+    let owner = catalog.album(song.album)?.artist;
+    let name = |artist| catalog.artist_name(artist).to_lowercase();
+    let led = is_led_by(&name(song.artist), &name(owner));
+    Some(if led { owner } else { song.artist })
 }
 
 impl Taste {
@@ -69,7 +90,31 @@ impl Taste {
             Said::NotForMix(slot) => {
                 self.not_for_mix.insert((slot, track));
             }
+            Said::SongIs(kind) => {
+                self.songs_are.remove(&track);
+                self.songs_are.extend(kind.map(|kind| (track, kind)));
+            }
+            Said::ArtistIs(kind) => {
+                let Some(artist) = artist_of(catalog, track) else {
+                    return;
+                };
+                self.songs_are.remove(&track);
+                self.artists_are.remove(&artist);
+                self.artists_are.extend(kind.map(|kind| (artist, kind)));
+            }
         }
+    }
+
+    /// The kind the song was said to be, by itself or with its artist.
+    pub fn kind_of(&self, catalog: &Catalog, track: TrackId) -> Option<u8> {
+        let song = self.songs_are.get(&track).copied();
+        song.or_else(|| self.kind_of_artist(catalog, track))
+    }
+
+    /// The kind all songs of its artist were said to be.
+    pub fn kind_of_artist(&self, catalog: &Catalog, track: TrackId) -> Option<u8> {
+        let artist = artist_of(catalog, track)?;
+        self.artists_are.get(&artist).copied()
     }
 
     /// Follows a library that has changed: what was said of a song that is a
@@ -87,6 +132,7 @@ impl Taste {
         liked.reverse();
         self.liked = liked;
         self.hidden = self.hidden.iter().map(|&t| now(t)).collect();
+        self.songs_are = self.songs_are.iter().map(|(&t, &k)| (now(t), k)).collect();
         self.not_for_mix = self
             .not_for_mix
             .iter()

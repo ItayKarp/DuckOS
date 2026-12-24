@@ -20,7 +20,7 @@
 //!
 //! ```
 //! use dacos_events::{Context, Event, Kind};
-//! use dacos_rec::{build_daily, DailyParams, Library, MetadataSimilarity, ScoreParams, Scores, Track};
+//! use dacos_rec::{build_daily, DailyParams, Kinds, Library, MetadataSimilarity, ScoreParams, Scores, Track};
 //!
 //! // Four albums by four artists in two genres.
 //! let tracks: Vec<Track> = (0..40u32)
@@ -43,14 +43,14 @@
 //!
 //! let scores = Scores::compute(&lib, [play], now, &ScoreParams::default());
 //! let sim = MetadataSimilarity::new(&lib);
-//! let today = build_daily(&lib, &scores, &sim, None, &[], now / 86_400, &DailyParams::default());
+//! let today = build_daily(&lib, &scores, &sim, &Kinds::none(), None, &[], now / 86_400, &DailyParams::default());
 //!
 //! // One play is not a history yet, so these are "Library Mixes".
 //! assert!(today.state.cold);
 //! assert!(!today.mixes.is_empty());
 //! ```
 //!
-//! Not yet (see the roadmap in the design doc): style-based mix names, calibration on sub-styles, tempo/energy/key
+//! Not yet (see the roadmap in the design doc): calibration on sub-styles, tempo/energy/key
 //! sequencing, track-level co-play, the per-track weekly exposure cap, the
 //! "listening days" fallback for an untrusted clock, and discovery.
 
@@ -58,6 +58,7 @@ pub mod cluster;
 pub mod coplay;
 pub mod daily;
 pub mod fresh;
+pub mod kinds;
 pub mod library;
 pub mod mix;
 pub mod reward;
@@ -68,8 +69,9 @@ pub mod sound;
 
 pub use cluster::{ClusterParams, ClusterState, Slot};
 pub use coplay::{CoPlay, CoPlayParams};
-pub use daily::{Daily, DailyParams, build_daily};
+pub use daily::{Daily, DailyParams, build_daily, enough_for_a_mix};
 pub use fresh::{FreshParams, NEW_MUSIC_SLOT};
+pub use kinds::{Kind, Kinds, NO_KIND, OfSong};
 pub use library::{Album, AlbumId, ArtistId, GenreId, Library, Track, TrackId};
 pub use mix::{Mix, MixParams, Pick, Pool, Reason};
 pub use reward::{Outcome, Reward, RewardParams};
