@@ -805,7 +805,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dacos"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-audio",
  "dacos-bt",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-audio"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-ui-model",
  "libc",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-bt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-audio",
  "dacos-ui-model",
@@ -840,7 +840,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-daily"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-events",
  "dacos-library",
@@ -850,11 +850,11 @@ dependencies = [
 
 [[package]]
 name = "dacos-events"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "dacos-fetch"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-library",
  "dacos-ui-model",
@@ -867,7 +867,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-library"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-events",
  "dacos-rec",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-listen"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "cc",
  "dacos-audio",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-net"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-ui-model",
  "libc",
@@ -896,14 +896,14 @@ dependencies = [
 
 [[package]]
 name = "dacos-rec"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-events",
 ]
 
 [[package]]
 name = "dacos-sim"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-daily",
  "dacos-events",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-sync"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-daily",
  "dacos-events",
@@ -932,7 +932,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytemuck",
  "dacos-ui-model",
@@ -945,7 +945,7 @@ dependencies = [
 
 [[package]]
 name = "dacos-ui-model"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dacos-library",
 ]
