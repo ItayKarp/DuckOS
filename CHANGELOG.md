@@ -1,5 +1,195 @@
 # Changelog
 
+## [0.6.0](https://github.com/ItayKarp/DuckOS/compare/v0.5.0...v0.6.0) (2026-12-24)
+
+### ⚠ BREAKING CHANGES
+
+* **audio:** Previous, Next and Play no longer move through lists or choose from them. Use your finger on the screen for that. No picture: it is what the buttons do
+
+### Highlights
+
+#### Say what kind of music a song or an artist is
+
+When DACOS has a song wrong, you can put it right yourself. Hold a finger on the song in any list, or on the heart while it plays, and choose Kind of Music.
+
+- Pick one of sixteen kinds, for only this song or for all by its artist. Held on an artist in Artists, it is for all their songs.
+- Your word goes before everything DACOS works out: the song is only in mixes of the kind you chose.
+- Today's mixes are made again at once, and the song that is on plays on.
+- It is remembered for good. Automatic, at the top, takes it back.
+
+| <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/fb6d1ec637f1c774e052387366344ad285012411/crates/dacos-ui/tests/golden/taste_kinds.png" width="200" alt="The kinds to choose from"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/fb6d1ec637f1c774e052387366344ad285012411/crates/dacos-ui/tests/golden/taste_kind_for.png" width="200" alt="For the song, or for the artist"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/fb6d1ec637f1c774e052387366344ad285012411/crates/dacos-ui/tests/golden/taste_kind_said.png" width="200" alt="It says what it is from now on"> |
+| :---: | :---: | :---: |
+| The kinds to choose from | For the song, or for the artist | It says what it is from now on |
+
+<sub>([fb6d1ec](https://github.com/ItayKarp/DuckOS/commit/fb6d1ec637f1c774e052387366344ad285012411))</sub>
+
+#### A sleep timer
+
+Pauses the music by itself, after 10 minutes to 2 hours or at the end of the song. It gets quieter over the last 30 seconds. It is in Settings and in the menu of the song that is on, and both say how much time is left.
+
+| <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/sleep_timer_30.png" width="200" alt="Half an hour, and what is left of it"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/fb6d1ec637f1c774e052387366344ad285012411/crates/dacos-ui/tests/golden/sleep_timer_song_menu.png" width="200" alt="In the menu of the song"> |
+| :---: | :---: |
+| Half an hour, and what is left of it | In the menu of the song |
+
+<sub>([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))</sub>
+
+#### Choose the size of the text and the accent colour
+
+Settings, Display has both, and each changes at once.
+
+- Text Size is Small, Normal or Large, in the lists and in the player.
+- Accent Color is one of eight, for what is selected or playing.
+
+| <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/look_large_songs.png" width="200" alt="Songs with large text"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/look_purple_panel.png" width="200" alt="The panel in purple"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/look_blue_colors.png" width="200" alt="The eight colours"> |
+| :---: | :---: | :---: |
+| Songs with large text | The panel in purple | The eight colours |
+
+<sub>([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))</sub>
+
+#### An equaliser with presets you can save and name
+
+Settings, Sound, Equalizer changes how the music sounds: Bass Boost, Less Bass, Clearer Voices, Softer Treble, or a preset of your own.
+
+- Make up to 20 presets, each with a name you give it. A new one begins as the one that was on.
+- Move five sliders with your finger, or ten if you want to be exact, and hear the change at once.
+- Off leaves the music exactly as it is in the file.
+
+| <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/equalizer_sliders.png" width="200" alt="Five sliders for a preset of your own"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/equalizer_ten.png" width="200" alt="Ten sliders to be exact"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/settings_equalizer.png" width="200" alt="The presets"> |
+| :---: | :---: | :---: |
+| Five sliders for a preset of your own | Ten sliders to be exact | The presets |
+
+<sub>([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))</sub>
+
+#### A charge limit that learns when you listen
+
+A battery that is not kept full wears out more slowly. Settings, Charge Limit stops charging at 80%, or is Smart.
+
+- Smart holds the battery at 80% and fills it up just before the time you usually listen. It learns that from a week of your own listening.
+- The player runs from the cable while the charge is held.
+
+| <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/charge_limit_smart.png" width="200" alt="The choices"> | <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/charge_limit_settings.png" width="200" alt="In Settings"> |
+| :---: | :---: |
+| The choices | In Settings |
+
+<sub>([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))</sub>
+
+### Also new
+
+#### Mixes
+
+- **Choose how adventurous your mixes are** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Adventurousness says how much of your mixes is music you have but have not played yet. Another choice makes today's mixes again.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/settings_adventurousness.png" width="200" alt="The three choices"><br><sub>The three choices</sub>
+- **Israeli music has a mix of its own** ([fb6d1ec](https://github.com/ItayKarp/DuckOS/commit/fb6d1ec637f1c774e052387366344ad285012411))<br>Songs in Hebrew, or tagged Israeli, make a mix of their own, once there are 20 of them by 4 artists. Hebrew rap goes to Hip-Hop.
+
+  - An artist who writes their songs in English letters may not be recognised. Kind of Music puts that right for all their songs.
+- **Mixes by how the songs sound** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>DACOS can listen to your songs and put together those that sound alike, also songs you have hardly played. It does so while the player is on the cable with the screen off and no music on, and stops when you need it.
+
+  - It needs a file that is not part of DACOS yet, because of its licence. How you will get it is not decided. Without it the mixes are as before.
+
+#### Library
+
+- **Scan the card for songs while DACOS runs** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Songs you copy to the card no longer wait for the next start. Settings, Scan for Songs looks through the card and says how many are new or gone. New ones are in your lists at once, and in the mixes from the next day.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/scan_found.png" width="200" alt="Twelve new songs were found"><br><sub>Twelve new songs were found</sub>
+
+#### Screens and touch
+
+- **About says how full the card is** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, About shows the version, the free space on the card, the battery, and how many songs, albums and artists you have.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/about.png" width="200" alt="The page About"><br><sub>The page About</sub>
+- **Choose which buttons work with the screen off** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Screen-Off Buttons leaves all of them, only the volume, or none, for a player in a pocket. Power always works.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/dark_buttons.png" width="200" alt="The three choices"><br><sub>The three choices</sub>
+- **Count the hours to 12 or to 24** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Date & Time, 24-Hour Time switches between 20:07 and 8:07 PM.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/hours_12.png" width="200" alt="Hours to twelve"><br><sub>Hours to twelve</sub>
+- **Hold a setting to read what it does** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Hold a finger on a setting whose name does not say it all, and a panel tells you what it does, what you will notice and where it does nothing.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/explained_crossfade.png" width="200" alt="What Crossfade does"><br><sub>What Crossfade does</sub>
+- **Press Play twice to like the song or shuffle** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Double Press gives a second quick press of Play a job, also with the screen off. It is Off until you choose something.
+
+  - Like Song only ever likes, so pressing it again takes nothing away.
+  - While it is on, a single press waits about a third of a second.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/double_press.png" width="200" alt="What pressing Play twice does"><br><sub>What pressing Play twice does</sub>
+- **Put every setting back to how it began** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Reset Settings asks first and then does it. Your music, likes, history, sound presets, Wi-Fi networks and Bluetooth devices stay.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/reset_asked.png" width="200" alt="It asks first"><br><sub>It asks first</sub>
+- **The battery without its figure** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Display, Battery Percent takes the figure out of the battery.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/battery_percentage_off.png" width="200" alt="Only the battery"><br><sub>Only the battery</sub>
+
+#### Sound
+
+- **Balance and Mono** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Sound, Balance turns the left or the right side down, for ears or headphones that are not equally loud. Mono plays both sides in both ears, for listening with one.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/settings_balance_left.png" width="200" alt="A little to the left"><br><sub>A little to the left</sub>
+- **Choose the DAC's filter, or NOS** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Sound has the four filters of the DAC, and a switch for NOS, which turns its smoothing off. Both are for wired headphones, and the difference is small.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/settings_dac_filter.png" width="200" alt="The four filters"><br><sub>The four filters</sub>
+- **Fade songs into each other** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Sound, Crossfade lets a song fade out while the next one fades in, over 2 to 12 seconds. Songs that follow each other on an album still play as they were made.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/settings_crossfade.png" width="200" alt="How long the fade is"><br><sub>How long the fade is</sub>
+- **Go on with the next album** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Sound, After an Album plays the artist's next album when one ends, and then the next artist's. Until you choose it, the music stops there as before.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/settings_after_an_album.png" width="200" alt="Stop, or the next album"><br><sub>Stop, or the next album</sub>
+- **Limit the volume, and choose where it starts** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Sound has both.
+
+  - Volume Limit is the loudest the volume keys and the bar can go.
+  - Starting Volume is how loud the player is when you turn it on: where you left it, but never above 40, or a level of your choice.
+  - The headphone sockets and Bluetooth each remember their own volume.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/settings_volume_limit.png" width="200" alt="The loudest it can go"><br><sub>The loudest it can go</sub>
+- **See when a song is bit-perfect** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Now Playing says Bit-Perfect when the song reaches the DAC exactly as it is in the file.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/now_playing_bit_perfect.png" width="200" alt="The words under the bar"><br><sub>The words under the bar</sub>
+
+#### Starting and updating
+
+- **Choose when the player turns itself off** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Settings, Auto Power Off goes from 5 minutes to 6 hours, or Never. It counts while no music plays and nobody touches the player, and not on the cable. It is 30 minutes until you choose, as before.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/power_off_after.png" width="200" alt="How long it waits"><br><sub>How long it waits</sub>
+
+### Fixed
+
+#### Mixes
+
+- **A clock that lost the time no longer replaces your mixes** ([18492df](https://github.com/ItayKarp/DuckOS/commit/18492df4636cef3d4a20874f6539faf80af8a5a9))<br>If the player's clock had lost the time, for example after the battery ran empty, DACOS made mixes for a day in 2020 and saved them over yours. Now your last mixes stay, and the new ones are made as soon as the clock is right, from Wi-Fi or set by hand.
+
+  - A player that was off at 04:00, for a night or for a week, has its new mixes when DACOS starts. It did before, and is tested now.
+- **A mix keeps to its kind of music** ([fb6d1ec](https://github.com/ItayKarp/DuckOS/commit/fb6d1ec637f1c774e052387366344ad285012411))<br>Singers and soft rock came up in Metal, because a tag as broad as "Rock" was enough to let them in, and with them everything that sounds like them. Now a song has to be of the mix's kind and like most of what is in it.
+
+  - A mix may be shorter than 50 songs. It is no longer filled up with something else.
+  - Its name is true of at least 80% of its songs.
+  - There can be more mixes: a kind you have enough of, and do not skip more than the rest, gets a free place.
+  - "New · like" names the song that is really the closest.
+  - The mixes change once, on the day you get this.
+
+  It works best with the file that lets DACOS hear how songs sound, and a second one beside it. Neither is part of DACOS yet, because of the licence. Without them the mixes go by the tags.
+
+#### Library
+
+- **A card that went read-only is made writable again** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>After a single wrong reading the player could stop writing to the card, and from then on it kept no plays or likes. DACOS now notices within seconds and puts it right, and says so if it cannot. What you played and liked meanwhile is kept.
+
+  <img src="https://raw.githubusercontent.com/ItayKarp/DuckOS/8416d88ec425bc6acf6767e9ae26522dd027b52e/crates/dacos-ui/tests/golden/card_message.png" width="200" alt="If it cannot be put right"><br><sub>If it cannot be put right</sub>
+
+#### Screens and touch
+
+- **The Always-On Song no longer stays when the screen is turned on** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>It was seen once. Two faults that could cause it are put right.
+- **Two rows in Settings that did nothing are gone** ([8416d88](https://github.com/ItayKarp/DuckOS/commit/8416d88ec425bc6acf6767e9ae26522dd027b52e))<br>Output had nothing to choose on this player, and Buttons did nothing.
+
+### Faster
+
+#### Everything else
+
+- **More memory left free for music and downloads** ([18492df](https://github.com/ItayKarp/DuckOS/commit/18492df4636cef3d4a20874f6539faf80af8a5a9))<br>DACOS now leaves about 31 MB of the player's memory free, where it was about 25 MB before, measured on the player.
+
+  - Bluetooth shuts down fully once it has been off for a minute. Switched on after that, it takes about 5 seconds to be ready, where it took one.
+  - Memory that downloads and new mixes have used is given back while the screen is off.
+  - Two programs of the original player that DACOS has no use for are ended.
+  - If DACOS crashes while Bluetooth is shut down, Bluetooth is started again by itself.
+
 ## [0.5.0](https://github.com/ItayKarp/DuckOS/compare/v0.4.1...v0.5.0) (2026-12-23)
 
 ### Highlights
